@@ -139,7 +139,6 @@
   .item-btn:hover { background: rgba(255, 255, 255, .045); color: var(--text); }
   .item-btn.on { background: var(--amber-soft); border-color: rgba(255, 198, 92, .32); color: var(--text); }
   .item-btn .ib-name { display: block; font-size: 12.5px; font-weight: 650; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  .item-btn .ib-id { font-family: var(--mono); font-size: 10.5px; color: var(--muted); margin-right: 6px; }
   .item-btn .ib-meta { display: flex; justify-content: space-between; gap: 8px; margin-top: 3px; font-size: 10.5px; color: var(--muted); font-family: var(--mono); }
   .item-btn.on .ib-meta { color: rgba(232, 238, 247, .7); }
   .side-empty { padding: 18px 8px; text-align: center; color: var(--muted); font-size: 12px; }
@@ -968,7 +967,7 @@
       const it = model.items[id];
       const nm = it.name || ('物品 ' + id);
       return '<button type="button" class="item-btn' + (id === state.activeId ? ' on' : '') + '" data-item="' + esc(id) + '" title="' + esc(nm + ' · ' + id) + '">' +
-        '<span class="ib-name"><span class="ib-id">' + esc(id) + '</span>' + esc(nm) + '</span>' +
+        '<span class="ib-name">' + esc(nm) + '</span>' +
         '<span class="ib-meta"><span>' + fmtInt(it.totalN) + ' 笔</span><span>' + fmtMD(it.lastDay) + '</span></span>' +
         '</button>';
     }).join('');
