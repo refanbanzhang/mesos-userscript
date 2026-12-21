@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         mesos.watch 新上架监控（30秒刷新 + 多物品 + 浏览器通知）
 // @namespace    https://mesos.watch/
-// @version      3.3.0
+// @version      3.4.0
 // @updateURL    https://raw.githubusercontent.com/refanbanzhang/mesos-userscript/main/mesos-new-listing-monitor.user.js
 // @downloadURL  https://raw.githubusercontent.com/refanbanzhang/mesos-userscript/main/mesos-new-listing-monitor.user.js
 // @description  打开页面后直接在右下角显示监控面板（默认不开启，点「开启监控」开始）；面板可拖动标题栏移动、拖动右下角调整大小并自动记住位置和大小。定时刷新在售列表保持“出现”最新在前；自己勾选要监控哪些物品标签页，也可手动添加物品 ID；每个物品独立设置价格上限（留空 = 不限）、数量下限、装备可升级次数下限和攻击力下限（只通知单价低于该物品上限、数量不少于下限、剩余可升级次数与攻击力均不少于要求的新上架）；发现新上架时发送浏览器通知（通知正文带物品名、可升级次数与攻击力），点击通知或面板里的「新上架位置」可看原站房间小地图和红点定位，并有「推送历史」查看所有被推送过的新上架位置图；检查间隔可自定义。
@@ -25,7 +25,7 @@
   window.__mwNewMonitorLoaded = true;
   // 运行标记：在控制台输入 document.documentElement.dataset.mwNm 可确认脚本是否真的执行了
   try { document.documentElement.setAttribute('data-mw-nm', '1'); } catch (e) { /* ignore */ }
-  const VERSION = '3.3.0';
+  const VERSION = '3.4.0';
 
   // ======================= 配置 =======================
   const CFG = {
@@ -672,8 +672,60 @@
   }
 
   // ======================= 最近成交：合适的买入价 =======================
-  // 从最近成交列表（侧栏 #sdsList / 详情 #psList）的每行“单价”列读价格，
-  // 取第 25 百分位（偏低成交价）并向下取整，作为参考买入价；只读当前显示的成交，仅供参考。
+  // 从最近成交列表（侧栏 #sdsList / 详情 #psList）的每行“单价”列按显示顺序读价格
+  // （站点“最新的在前”），给出两档参考：
+  //   买入上限 = 卖出参考价（时间加权中位数）− 目标利润 − 手续费，向下取整；
+  //   捡漏价   = 25% 分位（偏低成交价）向下取整；
+  // 并比较“近一半 vs 较早一半”的中位数判断近段是否走低。只读当前显示的成交，仅供参考。
+  const BUY_PROFIT_MARGIN = 5000;   // 旧版固定 5k 空间（保留兼容字段 margin / profitPrice）
+  const BUY_TARGET_PCT = 0.12;      // 默认目标净利润率：卖出参考价的 12%
+  const BUY_FEE_PCT = 0;            // 默认手续费率：0%（可用 __mwNM.setBuyConfig 调整）
+  const BUY_TREND_EPS = 0.02;       // 近段中位数比早段低/高 2% 以上才标记走低/走高
+  const BUY_RECENCY_DECAY = 0.85;   // 卖出参考价的时间权重衰减：第 i 新（0 起）权重 0.85^i
+  const LS_BUYCFG = 'mw-nm-buycfg-v1'; // 目标利润率 / 手续费率设置 { targetPct, feePct }
+
+  function clampPct(v, max) {
+    let n = Number(v);
+    if (!isFinite(n)) return null;
+    if (n > 1) n = n / 100; // 传 12 也按 12% 处理
+    return Math.min(max, Math.max(0, n));
+  }
+
+  let buyCfgCache = null;
+  function getBuyConfig() {
+    if (!buyCfgCache) {
+      const cfg = { targetPct: BUY_TARGET_PCT, feePct: BUY_FEE_PCT };
+      try {
+        const raw = localStorage.getItem(LS_BUYCFG);
+        if (raw) {
+          const o = JSON.parse(raw) || {};
+          const t = (o.targetPct == null) ? null : clampPct(o.targetPct, 0.9);
+          const f = (o.feePct == null) ? null : clampPct(o.feePct, 0.5);
+          if (t != null) cfg.targetPct = t;
+          if (f != null) cfg.feePct = f;
+        }
+      } catch (e) { /* ignore */ }
+      buyCfgCache = cfg;
+    }
+    return { targetPct: buyCfgCache.targetPct, feePct: buyCfgCache.feePct };
+  }
+
+  function setBuyConfig(o) {
+    const cur = getBuyConfig();
+    if (o && o.targetPct != null) {
+      const t = clampPct(o.targetPct, 0.9);
+      if (t != null) cur.targetPct = t;
+    }
+    if (o && o.feePct != null) {
+      const f = clampPct(o.feePct, 0.5);
+      if (f != null) cur.feePct = f;
+    }
+    buyCfgCache = cur;
+    try { localStorage.setItem(LS_BUYCFG, JSON.stringify(cur)); } catch (e) { /* ignore */ }
+    try { updateBuyPriceUI(); } catch (e) { /* ignore */ }
+    return getBuyConfig();
+  }
+
   function recentSalePrices(listEl, rowSel) {
     const out = [];
     if (!listEl) return out;
@@ -694,10 +746,34 @@
     return sorted[lo] + (sorted[hi] - sorted[lo]) * (pos - lo);
   }
 
-  // 5k 盈利空间：按「合适的买入价」作为可卖出参考价，再减去 5,000 得到仍能赚 5k 的买入上限。
-  const BUY_PROFIT_MARGIN = 5000;
+  function priceStep(v) {
+    return v >= 10000 ? 1000 : (v >= 1000 ? 100 : 1);
+  }
 
-  function calcSuitableBuyPrice(prices) {
+  function floorToStep(v, step) {
+    return Math.floor(v / step) * step;
+  }
+
+  // 时间加权中位数：ordered 是显示顺序（最新的在前），越靠前权重越高（0.85^i）
+  function weightedMedianOrdered(ordered) {
+    if (!ordered || !ordered.length) return null;
+    const items = [];
+    let total = 0;
+    for (let i = 0; i < ordered.length; i++) {
+      const w = Math.pow(BUY_RECENCY_DECAY, i);
+      items.push({ p: ordered[i], w: w });
+      total += w;
+    }
+    items.sort(function (a, b) { return a.p - b.p; });
+    let acc = 0;
+    for (const it of items) {
+      acc += it.w;
+      if (acc >= total / 2) return it.p;
+    }
+    return items[items.length - 1].p;
+  }
+
+  function calcSuitableBuyPrice(prices, opts) {
     const arr = [];
     if (prices) {
       for (const raw of prices) {
@@ -706,21 +782,73 @@
       }
     }
     if (!arr.length) return null;
-    arr.sort(function (a, b) { return a - b; });
-    const n = arr.length;
-    const p25 = percentileSorted(arr, 0.25);
-    const step = p25 >= 10000 ? 1000 : (p25 >= 1000 ? 100 : 1);
-    const price = Math.floor(p25 / step) * step || Math.min.apply(null, arr);
+    const cfg = getBuyConfig();
+    if (opts) {
+      if (opts.targetPct != null) {
+        const t = clampPct(opts.targetPct, 0.9);
+        if (t != null) cfg.targetPct = t;
+      }
+      if (opts.feePct != null) {
+        const f = clampPct(opts.feePct, 0.5);
+        if (f != null) cfg.feePct = f;
+      }
+    }
+    const ordered = arr.slice(); // 显示顺序：最新的在前
+    const sorted = arr.slice().sort(function (a, b) { return a - b; });
+    const n = sorted.length;
+    const p25 = percentileSorted(sorted, 0.25);
+    const step = priceStep(p25);
+    const price = floorToStep(p25, step) || sorted[0];
+    // 卖出参考价：时间加权中位数；按它卖出并扣掉目标利润、手续费，得到买入上限
+    const exitRef = weightedMedianOrdered(ordered);
+    const targetProfit = Math.round(exitRef * cfg.targetPct);
+    const fee = Math.round(exitRef * cfg.feePct);
+    const rawCeiling = exitRef - targetProfit - fee;
+    let ceiling = null;
+    let ceilingStep = 0;
+    if (rawCeiling > 0) {
+      ceilingStep = priceStep(rawCeiling);
+      ceiling = floorToStep(rawCeiling, ceilingStep);
+    }
+    // 近段走势：列表前半（较新）vs 后半（较早）的中位数；至少 4 笔才判断
+    let recentMedian = null, olderMedian = null, trend = null, trendPct = null;
+    if (n >= 4) {
+      const cut = Math.ceil(n / 2);
+      const recent = ordered.slice(0, cut).sort(function (a, b) { return a - b; });
+      const older = ordered.slice(cut).sort(function (a, b) { return a - b; });
+      recentMedian = percentileSorted(recent, 0.5);
+      olderMedian = percentileSorted(older, 0.5);
+      if (olderMedian > 0) {
+        trendPct = recentMedian / olderMedian - 1;
+        trend = trendPct <= -BUY_TREND_EPS ? 'down' : (trendPct >= BUY_TREND_EPS ? 'up' : 'flat');
+      }
+    }
     return {
       price: price,
+      bargainPrice: price,
       p25: p25,
-      median: percentileSorted(arr, 0.5),
+      median: percentileSorted(sorted, 0.5),
       n: n,
-      min: arr[0],
-      max: arr[n - 1],
+      min: sorted[0],
+      max: sorted[n - 1],
       step: step,
+      // 旧版固定 5k 空间字段（保留兼容）
       margin: BUY_PROFIT_MARGIN,
       profitPrice: price > BUY_PROFIT_MARGIN ? price - BUY_PROFIT_MARGIN : null,
+      // 新版：按目标利润算的买入上限 + 走势
+      exitRef: exitRef,
+      targetPct: cfg.targetPct,
+      feePct: cfg.feePct,
+      targetProfit: targetProfit,
+      fee: fee,
+      ceiling: ceiling,
+      ceilingStep: ceilingStep,
+      spreadOk: ceiling != null && price <= ceiling,
+      profitAtCeiling: ceiling != null ? exitRef - ceiling : null,
+      trend: trend,
+      trendPct: trendPct,
+      recentMedian: recentMedian,
+      olderMedian: olderMedian,
     };
   }
 
@@ -728,15 +856,59 @@
     return (v == null || !isFinite(Number(v))) ? '—' : fmtMesos(Number(v));
   }
 
-  function buyPriceTitle(res, display) {
-    if (!res) return '合适的买入价：暂无成交数据（5k 盈利空间需先有成交价）';
-    const roundTxt = res.step === 1000 ? '1,000' : (res.step === 100 ? '100' : '1');
-    const base = '合适的买入价 ' + display + '：按下方最近 ' + res.n + ' 笔成交价的 25% 分位（偏低成交价，约四分之一成交不高于它）向下取整到 ' + roundTxt +
-      (res.n < 5 ? '；样本较少，仅供参考' : '') + '。';
-    const profit = res.profitPrice != null
-      ? '5k 盈利空间：按 ' + display + ' 卖出仍赚 5,000 的买入价为 ' + fmtBuyPrice(res.profitPrice) + '（' + display + ' − 5k）。'
-      : '5k 盈利空间：参考价不足 5k，留不出 5k 盈利空间。';
-    return base + profit + '仅为参考，不保证能成交。';
+  function fmtBuyPct(p) {
+    if (p == null || !isFinite(p)) return '—';
+    return (Math.round(p * 1000) / 10) + '%';
+  }
+
+  function fmtBuyPctSigned(p) {
+    if (p == null || !isFinite(p)) return '—';
+    const v = Math.round(p * 1000) / 10;
+    return (v > 0 ? '+' : '') + v + '%';
+  }
+
+  function fmtBuyMoney(v) {
+    const n = Math.round(Number(v));
+    return isFinite(n) ? String(n).replace(/\B(?=(\d{3})+(?!\d))/g, ',') : '—';
+  }
+
+  function stepLabel(step) {
+    return step === 1000 ? '1,000' : (step === 100 ? '100' : '1');
+  }
+
+  function buyPriceTitle(res) {
+    if (!res) return '合适的买入价：暂无成交数据（先有成交价才能算买入上限和捡漏价）';
+    const exitDisplay = fmtBuyPrice(res.exitRef);
+    const ceilDisplay = fmtBuyPrice(res.ceiling);
+    const bargainDisplay = fmtBuyPrice(res.bargainPrice);
+    const targetTxt = fmtBuyPct(res.targetPct);
+    const sampleTxt = res.n < 5 ? '；样本较少，仅供参考' : '';
+    let t = '合适的买入价（目标利润 ' + targetTxt + (res.feePct > 0 ? '，手续费 ' + fmtBuyPct(res.feePct) : '') + '）：';
+    if (res.ceiling != null) {
+      const rawCeiling = res.exitRef - res.targetProfit - res.fee;
+      t += '买入上限 ' + ceilDisplay + ' = 卖出参考价 ' + exitDisplay + '（时间加权中位数，越新权重越高）− 目标利润 ' +
+        targetTxt + '（' + fmtBuyMoney(res.targetProfit) + '）' +
+        (res.feePct > 0 ? ' − 手续费 ' + fmtBuyPct(res.feePct) + '（' + fmtBuyMoney(res.fee) + '）' : '') +
+        ' = ' + fmtBuyMoney(rawCeiling) + '，向下取整到 ' + stepLabel(res.ceilingStep) + '。';
+    } else {
+      t += '买入上限 —：卖出参考价过低或目标利润过高，算不出正的买入上限。';
+    }
+    t += '捡漏价 ' + bargainDisplay + '：按下方最近 ' + res.n + ' 笔成交价的 25% 分位（偏低成交价，约四分之一成交不高于它）向下取整到 ' + stepLabel(res.step) + sampleTxt + '。';
+    if (res.ceiling != null && !res.spreadOk) {
+      t += '空间不足：25% 分位 ' + bargainDisplay + ' 高于买入上限 ' + ceilDisplay + '，按正常低价买入达不到 ' + targetTxt + ' 目标利润，只有不高于 ' + ceilDisplay + ' 的挂单才算捡漏。';
+    } else if (res.ceiling != null) {
+      t += '空间充足：捡漏价 ' + bargainDisplay + ' 不高于买入上限 ' + ceilDisplay + '，按此低价买入可超过目标利润。';
+    }
+    if (res.trend === 'down') {
+      t += '近段走低：近一半成交中位 ' + fmtBuyPrice(res.recentMedian) + ' 低于较早一半 ' + fmtBuyPrice(res.olderMedian) + '（' + fmtBuyPctSigned(res.trendPct) + '），买入后可能继续下跌，可等更低再收。';
+    } else if (res.trend === 'up') {
+      t += '近段走高：近一半成交中位 ' + fmtBuyPrice(res.recentMedian) + ' 高于较早一半 ' + fmtBuyPrice(res.olderMedian) + '（' + fmtBuyPctSigned(res.trendPct) + '）。';
+    } else if (res.trend === 'flat') {
+      t += '近段平稳：近一半成交中位 ' + fmtBuyPrice(res.recentMedian) + ' 与较早一半 ' + fmtBuyPrice(res.olderMedian) + ' 基本持平。';
+    } else {
+      t += '走势：成交不足 4 笔，暂不判断近段走势。';
+    }
+    return t + '仅为参考，不保证能成交。';
   }
 
   function makeBuyBox(doc, id) {
@@ -745,8 +917,11 @@
     box.id = id;
     box.setAttribute('data-mw-nm-buy', '1');
     box.setAttribute('role', 'note');
-    box.innerHTML = '<span class="mw-nm-buy-k">合适的买入价</span><b class="mw-nm-buy-v">—</b>' +
-      '<span class="mw-nm-buy-p"><span class="mw-nm-buy-pk">5k盈利空间</span><b class="mw-nm-buy-pv">—</b></span>';
+    box.innerHTML = '<span class="mw-nm-buy-top"><span class="mw-nm-buy-k">买入上限</span>' +
+      '<span class="mw-nm-buy-flags"><span class="mw-nm-buy-flag mw-nm-buy-trend" hidden>↓走低</span>' +
+      '<span class="mw-nm-buy-flag mw-nm-buy-thin" hidden>空间不足</span></span></span>' +
+      '<b class="mw-nm-buy-v">—</b>' +
+      '<span class="mw-nm-buy-p"><span class="mw-nm-buy-pk">捡漏价</span><b class="mw-nm-buy-pv">—</b></span>';
     return box;
   }
 
@@ -761,20 +936,39 @@
       host.appendChild(box);
     }
     const res = calcSuitableBuyPrice(recentSalePrices(listEl, rowSel));
-    const display = fmtBuyPrice(res ? res.price : null);
-    const profitDisplay = fmtBuyPrice(res ? res.profitPrice : null);
-    const sig = [display, res ? res.n : 0, res ? Math.round(res.p25 * 100) : 0, res ? res.step : 0, profitDisplay].join('|');
+    const ceilingDisplay = fmtBuyPrice(res ? res.ceiling : null);
+    const bargainDisplay = fmtBuyPrice(res ? res.bargainPrice : null);
+    const thin = !!(res && res.ceiling != null && !res.spreadOk);
+    const down = !!(res && res.trend === 'down');
+    const sig = [ceilingDisplay, bargainDisplay, res ? res.n : 0, res ? Math.round(res.p25 * 100) : 0,
+      res && res.exitRef != null ? Math.round(res.exitRef * 100) : 0,
+      res ? Math.round(res.targetPct * 1000) : 0, res ? Math.round(res.feePct * 1000) : 0,
+      res ? res.trend : '', thin ? '1' : '0', res ? res.step : 0].join('|');
     if (box.getAttribute('data-sig') === sig) return;
     box.setAttribute('data-sig', sig);
     box.setAttribute('data-n', String(res ? res.n : 0));
     box.setAttribute('data-p25', res ? String(Math.round(res.p25)) : '');
-    box.setAttribute('data-profit', res && res.profitPrice != null ? String(res.profitPrice) : '');
-    box.setAttribute('data-margin', String(res ? res.margin : 5000));
+    box.setAttribute('data-bargain', res ? String(res.bargainPrice) : '');
+    box.setAttribute('data-exit', res && res.exitRef != null ? String(res.exitRef) : '');
+    box.setAttribute('data-ceiling', res && res.ceiling != null ? String(res.ceiling) : '');
+    box.setAttribute('data-target-pct', res ? String(Math.round(res.targetPct * 1000) / 10) : '');
+    box.setAttribute('data-fee-pct', res ? String(Math.round(res.feePct * 1000) / 10) : '');
+    box.setAttribute('data-trend', res && res.trend ? res.trend : '');
+    box.setAttribute('data-spread-ok', thin ? '0' : (res && res.spreadOk ? '1' : '0'));
+    box.setAttribute('data-margin', String(res ? res.margin : BUY_PROFIT_MARGIN));
     const val = box.querySelector('.mw-nm-buy-v');
-    if (val) val.textContent = display;
+    if (val) val.textContent = ceilingDisplay;
+    const p = box.querySelector('.mw-nm-buy-p');
+    if (p) p.classList.toggle('thin', thin);
+    const pk = box.querySelector('.mw-nm-buy-pk');
+    if (pk) pk.textContent = thin ? '25%分位' : '捡漏价';
     const pv = box.querySelector('.mw-nm-buy-pv');
-    if (pv) pv.textContent = profitDisplay;
-    const title = buyPriceTitle(res, display);
+    if (pv) pv.textContent = bargainDisplay;
+    const trendEl = box.querySelector('.mw-nm-buy-trend');
+    if (trendEl) trendEl.hidden = !down;
+    const thinEl = box.querySelector('.mw-nm-buy-thin');
+    if (thinEl) thinEl.hidden = !thin;
+    const title = buyPriceTitle(res);
     box.title = title;
     box.setAttribute('aria-label', title);
   }
@@ -2752,16 +2946,23 @@
       '#mw-nm-locpop .mw-nm-hist-go{flex:0 0 auto;font-size:11.5px;font-weight:600;color:var(--mw-nm-acc);white-space:nowrap}',
       '#mw-nm-locpop .mw-nm-locempty{padding:22px 12px;border:1px dashed rgba(255,255,255,.18);border-radius:10px;background:rgba(255,255,255,.04);color:rgba(235,235,245,.62);font-size:12px;line-height:1.6;text-align:center}',
       '#tbl .tr.mw-nm-new{background:linear-gradient(90deg,rgba(var(--mw-nm-acc-rgb),.16),rgba(var(--mw-nm-acc-rgb),0) 72%)!important;box-shadow:inset 3px 0 0 var(--mw-nm-acc)}',
-      // 最近成交标题右上角「合适的买入价」（侧栏 .hp-h + 详情 #pSales .ch）
-      '.mw-nm-buy{display:flex;flex-direction:column;align-items:flex-end;justify-content:center;gap:1px;min-width:96px;padding:5px 10px 5px 11px;border-radius:10px;background:linear-gradient(135deg,rgba(255,198,92,.17),rgba(255,198,92,.07));box-shadow:inset 0 0 0 1px rgba(255,198,92,.4),0 1px 2px rgba(0,0,0,.16);line-height:1.15;white-space:nowrap;text-align:right;flex:0 0 auto;font-family:var(--ui,-apple-system,BlinkMacSystemFont,"SF Pro Text","PingFang SC","Helvetica Neue",Arial,sans-serif);cursor:help}',
+      // 最近成交标题右上角「合适的买入价」（侧栏 .hp-h + 详情 #pSales .ch）：买入上限 + 捡漏价 + 走低/空间不足标记
+      '.mw-nm-buy{display:flex;flex-direction:column;align-items:flex-end;justify-content:center;gap:1px;min-width:100px;padding:5px 10px 5px 11px;border-radius:10px;background:linear-gradient(135deg,rgba(255,198,92,.17),rgba(255,198,92,.07));box-shadow:inset 0 0 0 1px rgba(255,198,92,.4),0 1px 2px rgba(0,0,0,.16);line-height:1.15;white-space:nowrap;text-align:right;flex:0 0 auto;font-family:var(--ui,-apple-system,BlinkMacSystemFont,"SF Pro Text","PingFang SC","Helvetica Neue",Arial,sans-serif);cursor:help}',
       '.hp-h > .mw-nm-buy{grid-column:2;grid-row:1 / span 2;justify-self:end;align-self:center}',
       '#pSales .ch > .mw-nm-buy{margin-left:auto}',
+      '.mw-nm-buy .mw-nm-buy-top{display:flex;align-items:center;justify-content:flex-end;gap:4px;max-width:100%}',
       '.mw-nm-buy .mw-nm-buy-k{font-size:10.5px;font-weight:600;color:var(--ink3,#8d97a8);letter-spacing:.01em}',
+      '.mw-nm-buy .mw-nm-buy-flags{display:inline-flex;align-items:center;gap:3px}',
+      '.mw-nm-buy .mw-nm-buy-flag{display:inline-flex;align-items:center;padding:1px 4px;border-radius:4px;font-size:9px;font-weight:700;line-height:1.25;letter-spacing:.01em}',
+      '.mw-nm-buy .mw-nm-buy-flag[hidden]{display:none}',
+      '.mw-nm-buy .mw-nm-buy-trend{color:#ffb454;background:rgba(255,154,60,.16);box-shadow:inset 0 0 0 1px rgba(255,154,60,.36)}',
+      '.mw-nm-buy .mw-nm-buy-thin{color:#ff8f8f;background:rgba(255,110,110,.15);box-shadow:inset 0 0 0 1px rgba(255,110,110,.36)}',
       '.mw-nm-buy .mw-nm-buy-v{font:800 17px/1.1 var(--ui,-apple-system,BlinkMacSystemFont,"SF Pro Text","PingFang SC","Helvetica Neue",Arial,sans-serif);color:var(--gold,#ffc65c);font-variant-numeric:tabular-nums;letter-spacing:-.01em}',
       '.mw-nm-buy .mw-nm-buy-p{display:flex;align-items:baseline;gap:4px;margin-top:1px;padding-top:1px;border-top:1px solid rgba(255,198,92,.22)}',
       '.mw-nm-buy .mw-nm-buy-pk{font-size:10px;font-weight:600;color:var(--ink3,#8d97a8);letter-spacing:.01em}',
       '.mw-nm-buy .mw-nm-buy-pv{font:800 12px/1.15 var(--ui,-apple-system,BlinkMacSystemFont,"SF Pro Text","PingFang SC","Helvetica Neue",Arial,sans-serif);color:#8ee6b0;font-variant-numeric:tabular-nums;letter-spacing:-.01em}',
-      '@media(max-width:560px){.mw-nm-buy{min-width:0;padding:4px 8px}.mw-nm-buy .mw-nm-buy-k{font-size:10px}.mw-nm-buy .mw-nm-buy-v{font-size:15px}.mw-nm-buy .mw-nm-buy-pk{font-size:9.5px}.mw-nm-buy .mw-nm-buy-pv{font-size:11px}}',
+      '.mw-nm-buy .mw-nm-buy-p.thin .mw-nm-buy-pk,.mw-nm-buy .mw-nm-buy-p.thin .mw-nm-buy-pv{color:var(--ink3,#8d97a8)}',
+      '@media(max-width:560px){.mw-nm-buy{min-width:0;padding:4px 8px}.mw-nm-buy .mw-nm-buy-k{font-size:10px}.mw-nm-buy .mw-nm-buy-flag{font-size:8.5px;padding:0 3px}.mw-nm-buy .mw-nm-buy-v{font-size:15px}.mw-nm-buy .mw-nm-buy-pk{font-size:9.5px}.mw-nm-buy .mw-nm-buy-pv{font-size:11px}}',
     ].join('\n');
     (doc.head || doc.documentElement).appendChild(st);
   }
@@ -3930,6 +4131,8 @@
     fmtBuyPrice: fmtBuyPrice,
     recentSalePrices: recentSalePrices,
     updateBuyPriceUI: updateBuyPriceUI,
+    buyConfig: getBuyConfig,
+    setBuyConfig: setBuyConfig,
     alerts: function () { return state.alerts.slice(); },
     clearAlerts: clearAlerts,
     history: function () { return state.history.slice(); },
