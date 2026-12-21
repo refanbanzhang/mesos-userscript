@@ -1094,6 +1094,12 @@
       const arr = Array.isArray(rawItems[x.id]) ? rawItems[x.id] : x.buckets.map(bucketToRow);
       for (const r of arr) rows.push({ id: x.id, row: r });
     }
+    // 最近时间的记录排在最前
+    const rowTime = function (r) {
+      const ts = Array.isArray(r) ? Number(r[0]) : Number(r && r.ts);
+      return isFinite(ts) ? ts : 0;
+    };
+    rows.sort(function (a, b) { return (rowTime(b.row) - rowTime(a.row)) || String(a.id).localeCompare(String(b.id)); });
     const totalRows = rows.length;
     const pageSize = state.listPageSize || 50;
     const totalPages = Math.max(1, Math.ceil(totalRows / pageSize));
@@ -1203,7 +1209,7 @@
         '</div>';
       tableHtml =
         '<div class="card">' +
-          '<div class="card-head"><div><h3>成交桶记录</h3><p>每条对应 mw-prices.json 的 items 数组一行：<code>[ts, res, n, un, p, u]</code>；时间为浏览器本地时区</p></div><span class="badge muted">' + pageSize + ' / 页</span></div>' +
+          '<div class="card-head"><div><h3>成交桶记录</h3><p>按时间倒序（最近在前）· 每条对应 mw-prices.json 的 items 数组一行：<code>[ts, res, n, un, p, u]</code>；时间为浏览器本地时区</p></div><span class="badge muted">' + pageSize + ' / 页</span></div>' +
           '<div class="table-wrap"><table class="data-table">' +
             '<thead><tr>' +
               (all ? '<th>物品</th>' : '') +
