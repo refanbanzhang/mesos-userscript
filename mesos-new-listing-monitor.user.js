@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         mesos.watch 新上架监控（30秒刷新 + 多物品 + 浏览器通知）
 // @namespace    https://mesos.watch/
-// @version      3.4.0
+// @version      3.5.0
 // @updateURL    https://raw.githubusercontent.com/refanbanzhang/mesos-userscript/main/mesos-new-listing-monitor.user.js
 // @downloadURL  https://raw.githubusercontent.com/refanbanzhang/mesos-userscript/main/mesos-new-listing-monitor.user.js
 // @description  打开页面后直接在右下角显示监控面板（默认不开启，点「开启监控」开始）；面板可拖动标题栏移动、拖动右下角调整大小并自动记住位置和大小。定时刷新在售列表保持“出现”最新在前；自己勾选要监控哪些物品标签页，也可手动添加物品 ID；每个物品独立设置价格上限（留空 = 不限）、数量下限、装备可升级次数下限和攻击力下限（只通知单价低于该物品上限、数量不少于下限、剩余可升级次数与攻击力均不少于要求的新上架）；发现新上架时发送浏览器通知（通知正文带物品名、可升级次数与攻击力），点击通知或面板里的「新上架位置」可看原站房间小地图和红点定位，并有「推送历史」查看所有被推送过的新上架位置图；检查间隔可自定义。
@@ -25,7 +25,7 @@
   window.__mwNewMonitorLoaded = true;
   // 运行标记：在控制台输入 document.documentElement.dataset.mwNm 可确认脚本是否真的执行了
   try { document.documentElement.setAttribute('data-mw-nm', '1'); } catch (e) { /* ignore */ }
-  const VERSION = '3.4.0';
+  const VERSION = '3.5.0';
 
   // ======================= 配置 =======================
   const CFG = {
@@ -674,15 +674,16 @@
   // ======================= 最近成交：合适的买入价 =======================
   // 从最近成交列表（侧栏 #sdsList / 详情 #psList）的每行“单价”列按显示顺序读价格
   // （站点“最新的在前”），给出两档参考：
-  //   买入上限 = 卖出参考价（时间加权中位数）− 目标利润 − 手续费，向下取整；
+  //   买入上限 = (卖出参考价（时间加权中位数）− 手续费) ÷ (1 + 目标收益率)，向下取整；
+  //              目标收益率按买入价（成本）计：卖价 = 买价 × (1 + 目标收益率)，默认 25%；
   //   捡漏价   = 25% 分位（偏低成交价）向下取整；
   // 并比较“近一半 vs 较早一半”的中位数判断近段是否走低。只读当前显示的成交，仅供参考。
   const BUY_PROFIT_MARGIN = 5000;   // 旧版固定 5k 空间（保留兼容字段 margin / profitPrice）
-  const BUY_TARGET_PCT = 0.12;      // 默认目标净利润率：卖出参考价的 12%
+  const BUY_TARGET_PCT = 0.25;      // 默认目标收益率：相对买入价（成本）25%，即卖价 = 买价 × 1.25
   const BUY_FEE_PCT = 0;            // 默认手续费率：0%（可用 __mwNM.setBuyConfig 调整）
   const BUY_TREND_EPS = 0.02;       // 近段中位数比早段低/高 2% 以上才标记走低/走高
   const BUY_RECENCY_DECAY = 0.85;   // 卖出参考价的时间权重衰减：第 i 新（0 起）权重 0.85^i
-  const LS_BUYCFG = 'mw-nm-buycfg-v1'; // 目标利润率 / 手续费率设置 { targetPct, feePct }
+  const LS_BUYCFG = 'mw-nm-buycfg-v2'; // 目标收益率 / 手续费率设置 { targetPct, feePct }（v2：targetPct 相对买入价）
 
   function clampPct(v, max) {
     let n = Number(v);
@@ -799,17 +800,25 @@
     const p25 = percentileSorted(sorted, 0.25);
     const step = priceStep(p25);
     const price = floorToStep(p25, step) || sorted[0];
-    // 卖出参考价：时间加权中位数；按它卖出并扣掉目标利润、手续费，得到买入上限
+    // 卖出参考价：时间加权中位数。
+    // 目标收益率按买入价（成本）计：卖价 = 买价 × (1 + targetPct)，且卖价 ≤ 净卖出参考价（扣手续费）
+    // → 买入上限 = (exitRef − fee) / (1 + targetPct)，向下取整；任何 ≤ 上限的买入价都保证 ≥ 目标收益率
     const exitRef = weightedMedianOrdered(ordered);
-    const targetProfit = Math.round(exitRef * cfg.targetPct);
     const fee = Math.round(exitRef * cfg.feePct);
-    const rawCeiling = exitRef - targetProfit - fee;
+    const netExit = exitRef - fee;
+    const rawCeiling = netExit > 0 ? netExit / (1 + cfg.targetPct) : 0;
     let ceiling = null;
     let ceilingStep = 0;
     if (rawCeiling > 0) {
       ceilingStep = priceStep(rawCeiling);
       ceiling = floorToStep(rawCeiling, ceilingStep);
     }
+    // 目标利润 = 按买入上限买入、按目标收益率卖出所需的利润额
+    const targetProfit = ceiling != null ? Math.round(ceiling * cfg.targetPct) : 0;
+    // 按捡漏价买入时的目标卖价、毛利与收益率（按参考价卖出）
+    const targetSellAtBargain = Math.round(price * (1 + cfg.targetPct));
+    const profitAtBargain = netExit - price;
+    const roiAtBargain = price > 0 ? (netExit - price) / price : null;
     // 近段走势：列表前半（较新）vs 后半（较早）的中位数；至少 4 笔才判断
     let recentMedian = null, olderMedian = null, trend = null, trendPct = null;
     if (n >= 4) {
@@ -841,10 +850,14 @@
       feePct: cfg.feePct,
       targetProfit: targetProfit,
       fee: fee,
+      netExit: netExit,
       ceiling: ceiling,
       ceilingStep: ceilingStep,
       spreadOk: ceiling != null && price <= ceiling,
-      profitAtCeiling: ceiling != null ? exitRef - ceiling : null,
+      targetSellAtBargain: targetSellAtBargain,
+      profitAtBargain: profitAtBargain,
+      roiAtBargain: roiAtBargain,
+      profitAtCeiling: ceiling != null ? exitRef - fee - ceiling : null,
       trend: trend,
       trendPct: trendPct,
       recentMedian: recentMedian,
@@ -883,21 +896,28 @@
     const bargainDisplay = fmtBuyPrice(res.bargainPrice);
     const targetTxt = fmtBuyPct(res.targetPct);
     const sampleTxt = res.n < 5 ? '；样本较少，仅供参考' : '';
-    let t = '合适的买入价（目标利润 ' + targetTxt + (res.feePct > 0 ? '，手续费 ' + fmtBuyPct(res.feePct) : '') + '）：';
+    const feeTxt = res.feePct > 0 ? '，手续费 ' + fmtBuyPct(res.feePct) : '';
+    let t = '合适的买入价（在捡漏价上再赚 ' + targetTxt + feeTxt + '）：';
     if (res.ceiling != null) {
-      const rawCeiling = res.exitRef - res.targetProfit - res.fee;
-      t += '买入上限 ' + ceilDisplay + ' = 卖出参考价 ' + exitDisplay + '（时间加权中位数，越新权重越高）− 目标利润 ' +
-        targetTxt + '（' + fmtBuyMoney(res.targetProfit) + '）' +
+      const rawCeiling = (res.netExit != null ? res.netExit : res.exitRef - res.fee) / (1 + res.targetPct);
+      t += '买入上限 ' + ceilDisplay + ' = (卖出参考价 ' + exitDisplay + '（时间加权中位数，越新权重越高）' +
         (res.feePct > 0 ? ' − 手续费 ' + fmtBuyPct(res.feePct) + '（' + fmtBuyMoney(res.fee) + '）' : '') +
-        ' = ' + fmtBuyMoney(rawCeiling) + '，向下取整到 ' + stepLabel(res.ceilingStep) + '。';
+        ') ÷ ' + (Math.round((1 + res.targetPct) * 100) / 100) +
+        ' = ' + fmtBuyMoney(rawCeiling) + '，向下取整到 ' + stepLabel(res.ceilingStep) +
+        '；按买入价赚 ' + targetTxt + ' 即卖价须达到买价的 ' + (Math.round((1 + res.targetPct) * 100) / 100) + ' 倍，买入价不高于 ' + ceilDisplay + ' 才能达成。';
     } else {
-      t += '买入上限 —：卖出参考价过低或目标利润过高，算不出正的买入上限。';
+      t += '买入上限 —：卖出参考价过低，算不出正的买入上限。';
     }
     t += '捡漏价 ' + bargainDisplay + '：按下方最近 ' + res.n + ' 笔成交价的 25% 分位（偏低成交价，约四分之一成交不高于它）向下取整到 ' + stepLabel(res.step) + sampleTxt + '。';
+    if (res.targetSellAtBargain != null) {
+      t += '按捡漏价 ' + bargainDisplay + ' 买入，要赚 ' + targetTxt + ' 需卖到 ' + fmtBuyMoney(res.targetSellAtBargain) +
+        '；按参考价 ' + exitDisplay + ' 卖出' +
+        (res.roiAtBargain != null ? '实得 ' + fmtBuyPctSigned(res.roiAtBargain) + '（' + fmtBuyMoney(res.profitAtBargain) + '）' : '') + '。';
+    }
     if (res.ceiling != null && !res.spreadOk) {
-      t += '空间不足：25% 分位 ' + bargainDisplay + ' 高于买入上限 ' + ceilDisplay + '，按正常低价买入达不到 ' + targetTxt + ' 目标利润，只有不高于 ' + ceilDisplay + ' 的挂单才算捡漏。';
+      t += '空间不足：捡漏价 ' + bargainDisplay + ' 高于买入上限 ' + ceilDisplay + '，按捡漏价买入达不到 ' + targetTxt + ' 收益；想赚 ' + targetTxt + ' 需买入价不高于 ' + ceilDisplay + '（即比捡漏价还低）。';
     } else if (res.ceiling != null) {
-      t += '空间充足：捡漏价 ' + bargainDisplay + ' 不高于买入上限 ' + ceilDisplay + '，按此低价买入可超过目标利润。';
+      t += '空间充足：捡漏价 ' + bargainDisplay + ' 不高于买入上限 ' + ceilDisplay + '，按捡漏价买入再卖到 ' + fmtBuyMoney(res.targetSellAtBargain) + ' 可达成 ' + targetTxt + ' 收益。';
     }
     if (res.trend === 'down') {
       t += '近段走低：近一半成交中位 ' + fmtBuyPrice(res.recentMedian) + ' 低于较早一半 ' + fmtBuyPrice(res.olderMedian) + '（' + fmtBuyPctSigned(res.trendPct) + '），买入后可能继续下跌，可等更低再收。';
@@ -940,7 +960,9 @@
     const bargainDisplay = fmtBuyPrice(res ? res.bargainPrice : null);
     const thin = !!(res && res.ceiling != null && !res.spreadOk);
     const down = !!(res && res.trend === 'down');
-    const sig = [ceilingDisplay, bargainDisplay, res ? res.n : 0, res ? Math.round(res.p25 * 100) : 0,
+    const targetSellDisplay = fmtBuyPrice(res ? res.targetSellAtBargain : null);
+    const roiBargain = res && res.roiAtBargain != null ? Math.round(res.roiAtBargain * 1000) / 10 : null;
+    const sig = [ceilingDisplay, bargainDisplay, targetSellDisplay, res ? res.n : 0, res ? Math.round(res.p25 * 100) : 0,
       res && res.exitRef != null ? Math.round(res.exitRef * 100) : 0,
       res ? Math.round(res.targetPct * 1000) : 0, res ? Math.round(res.feePct * 1000) : 0,
       res ? res.trend : '', thin ? '1' : '0', res ? res.step : 0].join('|');
@@ -953,6 +975,8 @@
     box.setAttribute('data-ceiling', res && res.ceiling != null ? String(res.ceiling) : '');
     box.setAttribute('data-target-pct', res ? String(Math.round(res.targetPct * 1000) / 10) : '');
     box.setAttribute('data-fee-pct', res ? String(Math.round(res.feePct * 1000) / 10) : '');
+    box.setAttribute('data-target-sell', res && res.targetSellAtBargain != null ? String(res.targetSellAtBargain) : '');
+    box.setAttribute('data-roi-bargain', roiBargain != null ? String(roiBargain) : '');
     box.setAttribute('data-trend', res && res.trend ? res.trend : '');
     box.setAttribute('data-spread-ok', thin ? '0' : (res && res.spreadOk ? '1' : '0'));
     box.setAttribute('data-margin', String(res ? res.margin : BUY_PROFIT_MARGIN));
