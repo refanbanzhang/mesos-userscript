@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         mesos.watch 新上架监控（30秒刷新 + 多物品 + 浏览器通知）
 // @namespace    https://mesos.watch/
-// @version      3.10.0
+// @version      3.11.0
 // @updateURL    https://raw.githubusercontent.com/refanbanzhang/mesos-userscript/main/mesos-new-listing-monitor.user.js
 // @downloadURL  https://raw.githubusercontent.com/refanbanzhang/mesos-userscript/main/mesos-new-listing-monitor.user.js
 // @description  打开页面后直接在右下角显示监控面板（默认不开启，点「开启监控」开始）；面板可拖动标题栏移动、拖动右下角调整大小并自动记住位置和大小。定时刷新在售列表保持“出现”最新在前；自己勾选要监控哪些物品标签页，也可手动添加物品 ID；每个物品独立设置价格上限（留空 = 不限）、数量下限、装备可升级次数下限和攻击力下限（只通知单价低于该物品上限、数量不少于下限、剩余可升级次数与攻击力均不少于要求的新上架）；发现新上架时发送浏览器通知（通知正文带物品名、可升级次数与攻击力），点击通知或面板里的「新上架位置」可看原站房间小地图和红点定位，并有「推送历史」查看所有被推送过的新上架位置图；检查间隔可自定义。
@@ -25,7 +25,7 @@
   window.__mwNewMonitorLoaded = true;
   // 运行标记：在控制台输入 document.documentElement.dataset.mwNm 可确认脚本是否真的执行了
   try { document.documentElement.setAttribute('data-mw-nm', '1'); } catch (e) { /* ignore */ }
-  const VERSION = '3.10.0';
+  const VERSION = '3.11.0';
 
   // ======================= 配置 =======================
   const CFG = {
@@ -124,8 +124,13 @@
   let observer = null;
   let observerTimer = 0;
   let highlightTimer = 0;
-  let locPopEl = null;     // 位置弹窗（#mw-nm-locpop，挂在 body 上）
+  let locPopEl = null;     // 位置弹窗（#mw-nm-locpop，挂在当前界面所在文档的 body 上）
   let locPopKeyHandler = null;
+  let popWin = null;       // 独立窗口的 window（面板弹到单独浏览器窗口时非空；此时 panel 指向弹窗里的面板）
+  let pageUnloading = false; // 主页面正在刷新/关闭：把独立窗口一起关掉，不再重建页面面板
+  const POP_WIN_NAME = 'mw-nm-popout';
+  const POP_WIN_W = 760;
+  const POP_WIN_H = 860;
 
   // ======================= 工具函数 =======================
   const norm = (s) => String(s == null ? '' : s).replace(/\s+/g, ' ').trim();
@@ -500,6 +505,21 @@
   function pageWin() {
     try { if (typeof unsafeWindow !== 'undefined' && unsafeWindow) return unsafeWindow; } catch (e) { /* ignore */ }
     return window;
+  }
+
+  // 是否打开着独立窗口（面板在主页面之外的小窗口里）
+  function isPopout() {
+    if (!popWin) return false;
+    try { return !popWin.closed; } catch (e) { return false; }
+  }
+
+  // 当前界面所在的 window / document：独立窗口打开时是弹窗的，否则是主页面的
+  function uiWin() {
+    return isPopout() ? popWin : window;
+  }
+
+  function uiDoc() {
+    return uiWin().document;
   }
 
   function getLive() {
@@ -2091,7 +2111,7 @@
     const cfg = getGistCfg();
     const tk = panel.querySelector('[data-el="gistToken"]');
     const gi = panel.querySelector('[data-el="gistId"]');
-    const ae = document.activeElement;
+    const ae = (panel.ownerDocument || document).activeElement;
     if (tk && ae !== tk) tk.value = cfg.token || '';
     if (gi && ae !== gi) gi.value = cfg.gistId || '';
   }
@@ -2754,7 +2774,11 @@
       startAlertSound();
       n.onclick = function () {
         stopRingRepeat();
-        try { window.focus(); n.close(); } catch (e) { /* ignore */ }
+        try {
+          if (isPopout() && !popWin.closed) popWin.focus();
+          else window.focus();
+          n.close();
+        } catch (e) { /* ignore */ }
         if (typeof onClick === 'function') {
           try { onClick(); } catch (e) { /* ignore */ }
         }
@@ -2799,22 +2823,23 @@
   // 生成一张房间小地图（面板卡片 / 放大弹窗共用）；有坐标时用红点标出店铺位置
   function makeMapFigure(rec, opts) {
     opts = opts || {};
-    const fig = document.createElement('figure');
+    const doc = uiDoc();
+    const fig = doc.createElement('figure');
     fig.className = 'mw-nm-mmap' + (opts.small ? ' sm' : '') + (opts.big ? ' big' : '');
     const room = rec ? rec.room : null;
     const url = roomMapUrl(room);
     if (!url) {
-      const ph = document.createElement('div');
+      const ph = doc.createElement('div');
       ph.className = 'mw-nm-mmap-none';
       ph.textContent = (rec && rec.loc) ? String(rec.loc) : '暂无房间位置图';
       fig.appendChild(ph);
       return fig;
     }
     const b = roomBounds(room);
-    const pic = document.createElement('div');
+    const pic = doc.createElement('div');
     pic.className = 'mw-nm-mmap-pic';
     pic.style.aspectRatio = (b[2] - b[0]) + ' / ' + (b[3] - b[1]);
-    const img = document.createElement('img');
+    const img = doc.createElement('img');
     img.src = (location.origin && location.origin !== 'null' ? location.origin : '') + url;
     img.alt = '房间 ' + Number(room) + ' 地图';
     img.loading = 'lazy';
@@ -2823,7 +2848,7 @@
     pic.appendChild(img);
     const dot = roomDotPct(room, rec ? rec.x : null, rec ? rec.y : null);
     if (dot) {
-      const d = document.createElement('i');
+      const d = doc.createElement('i');
       d.className = 'mw-nm-mmap-dot';
       d.style.left = dot.left + '%';
       d.style.top = dot.top + '%';
@@ -3299,7 +3324,7 @@
 
   // 面板位置卡片 / 历史行 / 大图卡片 / 统计行共用的「买到 · 没买到」按钮组
   function makeMarkControls(rec, opts) {
-    const wrap = document.createElement('div');
+    const wrap = uiDoc().createElement('div');
     wrap.className = 'mw-nm-marks' + (opts && opts.big ? ' big' : '') + (opts && opts.row ? ' row' : '');
     wrap.setAttribute('data-mark-uid', rec.uid);
     fillMarkControls(wrap, rec);
@@ -3325,10 +3350,11 @@
 
   function fillMarkControls(wrap, rec) {
     const uid = rec.uid;
+    const doc = wrap.ownerDocument || uiDoc();
     wrap.innerHTML = '';
     const p = getPurchase(uid);
     const mk = function (tag, cls, text, act, title) {
-      const el = document.createElement(tag);
+      const el = doc.createElement(tag);
       if (cls) el.className = cls;
       if (act) el.setAttribute('data-act', act);
       el.setAttribute('data-uid', uid);
@@ -3338,7 +3364,7 @@
       return el;
     };
     const input = function (field, cls, value, mode, label) {
-      const ip = document.createElement('input');
+      const ip = doc.createElement('input');
       ip.type = 'text';
       ip.className = 'mw-nm-mark-in ' + cls;
       ip.setAttribute('data-mark-field', field);
@@ -3450,25 +3476,26 @@
 
   // 面板「新上架位置」里的一张卡片（缩略地图 + 卖家/物品/价格/房间 + 买到/没买到标记）
   function makeAlertCard(a) {
-    const wrap = document.createElement('div');
+    const doc = uiDoc();
+    const wrap = doc.createElement('div');
     wrap.className = 'mw-nm-loccard-wrap';
     wrap.setAttribute('data-uid', a.uid);
-    const btn = document.createElement('button');
+    const btn = doc.createElement('button');
     btn.type = 'button';
     btn.className = 'mw-nm-loccard';
     btn.setAttribute('data-act', 'openLoc');
     btn.setAttribute('data-uid', a.uid);
     btn.title = '点击查看大图位置';
     btn.appendChild(makeMapFigure(a, { small: true }));
-    const info = document.createElement('span');
+    const info = doc.createElement('span');
     info.className = 'mw-nm-locinfo';
-    const l1 = document.createElement('b');
+    const l1 = doc.createElement('b');
     l1.className = 'mw-nm-locseller';
     l1.textContent = a.seller;
-    const l2 = document.createElement('span');
+    const l2 = doc.createElement('span');
     l2.className = 'mw-nm-locitem';
     l2.textContent = (a.itemName ? a.itemName + ' · ' : '') + alertPrice(a) + (alertQty(a) ? ' × ' + alertQty(a) : '');
-    const l3 = document.createElement('span');
+    const l3 = doc.createElement('span');
     l3.className = 'mw-nm-locwhere';
     l3.textContent = [alertRoomText(a), agoText(a.seenAt ? Number(a.seenAt) : Math.floor(a.at / 1000))].filter(Boolean).join(' · ');
     info.appendChild(l1);
@@ -3486,7 +3513,7 @@
 
   // 位置弹窗里的一张位置大图卡片（房间地图 + 红点 + 卖家/物品/价格×数量/房间/时间 + 原站打开）
   function makeBigLocCard(a, i, many) {
-    const doc = document;
+    const doc = uiDoc();
     const card = doc.createElement('div');
     card.className = 'mw-nm-locbig' + (many ? ' many' : '');
     card.setAttribute('data-uid', a.uid || '');
@@ -3530,33 +3557,34 @@
 
   // 推送历史列表里的一行（时间 + 卖家/物品/价格×数量/房间 + 买到/没买到标记 + 位置图入口；点主体看那条的房间地图 + 红点）
   function makeHistoryRow(a) {
-    const row = document.createElement('div');
+    const doc = uiDoc();
+    const row = doc.createElement('div');
     row.className = 'mw-nm-histrow';
     row.setAttribute('data-uid', a.uid);
-    const btn = document.createElement('button');
+    const btn = doc.createElement('button');
     btn.type = 'button';
     btn.className = 'mw-nm-histmain';
     btn.setAttribute('data-act', 'histOpen');
     btn.setAttribute('data-uid', a.uid);
     btn.title = '点击查看这条推送的房间位置图';
-    const tm = document.createElement('span');
+    const tm = doc.createElement('span');
     tm.className = 'mw-nm-hist-time';
     tm.textContent = fmtWhen(a.at);
-    const main = document.createElement('span');
+    const main = doc.createElement('span');
     main.className = 'mw-nm-hist-main';
-    const l1 = document.createElement('b');
+    const l1 = doc.createElement('b');
     l1.className = 'mw-nm-hist-seller';
     l1.textContent = a.seller || '未知卖家';
-    const l2 = document.createElement('span');
+    const l2 = doc.createElement('span');
     l2.className = 'mw-nm-hist-item';
     l2.textContent = (a.itemName ? a.itemName + ' · ' : '') + alertPrice(a) + (alertQty(a) ? ' × ' + alertQty(a) : '');
-    const l3 = document.createElement('span');
+    const l3 = doc.createElement('span');
     l3.className = 'mw-nm-hist-where';
     l3.textContent = alertRoomText(a) || '房间未知';
     main.appendChild(l1);
     main.appendChild(l2);
     main.appendChild(l3);
-    const go = document.createElement('span');
+    const go = doc.createElement('span');
     go.className = 'mw-nm-hist-go';
     go.textContent = '位置图 ›';
     btn.appendChild(tm);
@@ -3568,7 +3596,7 @@
   }
 
   function makeLocCloseBtn() {
-    const x = document.createElement('button');
+    const x = uiDoc().createElement('button');
     x.type = 'button';
     x.className = 'mw-nm-locx';
     x.setAttribute('data-act', 'closeLoc');
@@ -3791,7 +3819,7 @@
   function openLocPopBox(mode, recs, fromHistory) {
     stopRingRepeat();
     closeLocationPop();
-    const doc = document;
+    const doc = uiDoc();
     const ov = doc.createElement('div');
     ov.id = 'mw-nm-locpop';
     ov.setAttribute('role', 'dialog');
@@ -3851,9 +3879,10 @@
   }
 
   function closeLocationPop() {
+    const popDoc = (locPopEl && locPopEl.ownerDocument) || null;
     if (locPopEl && locPopEl.parentNode) locPopEl.parentNode.removeChild(locPopEl);
     if (locPopKeyHandler) {
-      try { document.removeEventListener('keydown', locPopKeyHandler, true); } catch (e) { /* ignore */ }
+      try { (popDoc || document).removeEventListener('keydown', locPopKeyHandler, true); } catch (e) { /* ignore */ }
       locPopKeyHandler = null;
     }
     locPopEl = null;
@@ -4407,8 +4436,16 @@
     const lin = function (c) { c = c / 255; return c <= 0.03928 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4); };
     const lum = 0.2126 * lin(p.r) + 0.7152 * lin(p.g) + 0.0722 * lin(p.b);
     const on = lum > 0.28 ? '#14100a' : '#ffffff';
-    const root = document.documentElement || document.body;
-    if (root) {
+    // 主页面根元素（网站「新上架」行高亮用）与独立窗口根元素（面板用）都写一份
+    const roots = [document.documentElement || document.body];
+    if (isPopout()) {
+      try {
+        const pd = popWin.document;
+        if (pd && pd.documentElement) roots.push(pd.documentElement);
+      } catch (e) { /* ignore */ }
+    }
+    roots.forEach(function (root) {
+      if (!root) return;
       const set = function (k, v) { root.style.setProperty(k, v); };
       set('--mw-nm-acc', p.hex);
       set('--mw-nm-acc-rgb', [p.r, p.g, p.b].join(','));
@@ -4417,7 +4454,7 @@
       set('--mw-nm-acc-on', on);
       set('--mw-nm-acc-hi', 'rgb(' + hi.join(',') + ')');
       set('--mw-nm-bg-rgb', bg.join(','));
-    }
+    });
     syncThemeUI();
   }
 
@@ -4475,9 +4512,10 @@
   function buildThemeSwatches(el) {
     const box = el.querySelector('[data-el="swatches"]');
     if (!box) return;
+    const doc = el.ownerDocument || uiDoc();
     box.innerHTML = '';
     THEME_PRESETS.forEach(function (t) {
-      const b = document.createElement('button');
+      const b = doc.createElement('button');
       b.type = 'button';
       b.className = 'mw-nm-swatch';
       b.setAttribute('data-act', 'themePick');
@@ -4498,6 +4536,7 @@
     st.id = 'mw-nm-style';
     st.textContent = [
       ':root{--mw-nm-acc:#ffc65c;--mw-nm-acc-rgb:255,198,92;--mw-nm-acc-ink:rgb(255,233,193);--mw-nm-acc-ink-rgb:255,233,193;--mw-nm-acc-on:#14100a;--mw-nm-acc-hi:rgb(255,211,128);--mw-nm-bg-rgb:65,58,45}',
+      'html.mw-nm-popdoc,html.mw-nm-popdoc body{margin:0;padding:0;height:100%;overflow:hidden;background:rgb(var(--mw-nm-bg-rgb))}',
       '#mw-nm-panel,#mw-nm-fab{font-family:-apple-system,BlinkMacSystemFont,"SF Pro Text","SF Pro Display","PingFang SC","Helvetica Neue",Arial,sans-serif;-webkit-font-smoothing:antialiased;letter-spacing:0;text-align:left}',
       '#mw-nm-panel *,#mw-nm-fab *{box-sizing:border-box}',
       '#mw-nm-panel ::-webkit-scrollbar,#mw-nm-locpop ::-webkit-scrollbar{width:9px;height:9px}',
@@ -4507,6 +4546,11 @@
       '#mw-nm-panel{position:fixed;right:16px;bottom:16px;z-index:99999;box-sizing:border-box;display:flex;flex-direction:column;width:960px;max-width:calc(100vw - 12px);max-height:calc(100vh - 12px);overflow:hidden;border-radius:12px;color:#f5f5f7;background:rgb(var(--mw-nm-bg-rgb));border:1px solid rgba(var(--mw-nm-acc-rgb),.42);box-shadow:0 0 0 .5px rgba(0,0,0,.55),0 24px 56px rgba(0,0,0,.52),0 6px 18px rgba(0,0,0,.32),inset 0 1px 0 rgba(255,255,255,.1);font-size:13px;line-height:1.5}',
       '#mw-nm-panel[data-min="1"]{display:none!important}',
       '#mw-nm-panel[data-closed="1"]{display:none!important}',
+      // 独立窗口模式：面板铺满弹窗（浏览器窗口边框负责移动/缩放），隐藏最小化/最大化/右下角拖拽柄
+      '#mw-nm-panel[data-popout="1"]{position:fixed;left:0;top:0;right:0;bottom:0;width:auto;height:auto;max-width:none;max-height:none;border-radius:0;border:0;box-shadow:none}',
+      '#mw-nm-panel[data-popout="1"] .mw-nm-head{cursor:default}',
+      '#mw-nm-panel[data-popout="1"] .mw-nm-min,#mw-nm-panel[data-popout="1"] .mw-nm-zoom,#mw-nm-panel[data-popout="1"] .mw-nm-resize{display:none!important}',
+      '#mw-nm-panel[data-popout="1"] .mw-nm-set{border-radius:0}',
       '#mw-nm-panel.mw-nm-dragging{user-select:none;-webkit-user-select:none}',
       '#mw-nm-panel .mw-nm-head{position:relative;display:flex;align-items:center;gap:8px;flex:0 0 auto;height:40px;padding:0 12px;margin-bottom:0;border-bottom:1px solid rgba(0,0,0,.35);box-shadow:inset 0 -1px 0 rgba(255,255,255,.07);background:linear-gradient(180deg,rgba(255,255,255,.085),rgba(255,255,255,.025));cursor:move;user-select:none;-webkit-user-select:none;touch-action:none}',
       '#mw-nm-panel .mw-nm-lights{display:flex;align-items:center;gap:8px;flex:0 0 auto;position:relative;z-index:2}',
@@ -4812,9 +4856,12 @@
 
   // ======================= 面板位置 / 大小（标题栏拖动、右下角缩放、记住） =======================
   function viewSize() {
+    const w = uiWin();
+    let d = document;
+    try { d = w.document || document; } catch (e) { /* ignore */ }
     return {
-      w: Math.max(1, window.innerWidth || document.documentElement.clientWidth || 1024),
-      h: Math.max(1, window.innerHeight || document.documentElement.clientHeight || 768),
+      w: Math.max(1, w.innerWidth || (d.documentElement && d.documentElement.clientWidth) || 1024),
+      h: Math.max(1, w.innerHeight || (d.documentElement && d.documentElement.clientHeight) || 768),
     };
   }
 
@@ -4833,6 +4880,7 @@
 
   // 面板当前实际生效的宽度（没有保存几何时用默认宽度，但不超过视口）
   function panelEffectiveWidth() {
+    if (isPopout()) return Math.max(CFG.panelMinWidth, Math.round(viewSize().w));
     const v = viewSize();
     const m = CFG.panelMargin;
     const maxW = Math.max(CFG.panelMinWidth, v.w - m * 3);
@@ -4850,6 +4898,20 @@
   // 把记住的位置/大小应用到面板上（panelGeom 为空 = 默认右下角、宽度用 CSS 默认值、高度自适应）
   function applyGeom() {
     if (!panel) return;
+    if (isPopout()) {
+      // 独立窗口：面板铺满弹窗，不套用页面里记住的位置/大小
+      panel.style.left = '';
+      panel.style.top = '';
+      panel.style.right = '';
+      panel.style.bottom = '';
+      panel.style.width = '';
+      panel.style.height = '';
+      panel.removeAttribute('data-geom');
+      panel.setAttribute('data-popout', '1');
+      applyPanelCols();
+      return;
+    }
+    panel.removeAttribute('data-popout');
     if (!panelGeom) {
       panel.style.left = '';
       panel.style.top = '';
@@ -4900,7 +4962,7 @@
   }
 
   function toggleZoom() {
-    if (!panel) return false;
+    if (!panel || isPopout()) return false;
     if (state.zoomed) {
       state.zoomed = false;
       panelGeom = zoomRestore;
@@ -4979,6 +5041,7 @@
     const head = el.querySelector('.mw-nm-head');
     const grip = el.querySelector('.mw-nm-resize');
     const onDown = function (ev, mode) {
+      if (isPopout()) return;
       if (ev.button != null && ev.button !== 0) return;
       if (mode === 'move' && ev.target && ev.target.closest && ev.target.closest('button,input,a,select,textarea')) return;
       ev.preventDefault();
@@ -5010,6 +5073,7 @@
       head.addEventListener('pointerdown', function (ev) { onDown(ev, 'move'); });
       // macOS 习惯：双击标题栏空白处 最大化 / 还原
       head.addEventListener('dblclick', function (ev) {
+        if (isPopout()) return;
         if (ev.target && ev.target.closest && ev.target.closest('button,input,a,select,textarea')) return;
         toggleZoom();
       });
@@ -5038,11 +5102,11 @@
 
   // 逐物品条件输入框（价≤ / 量≥ / 升≥ / 攻≥），和标签页勾选 / 手动物品行放在同一行
   function makeItemFilterControls(id, name) {
-    const wrap = document.createElement('span');
+    const wrap = uiDoc().createElement('span');
     wrap.className = 'mw-nm-itemfilter';
-    const l1 = document.createElement('i');
+    const l1 = wrap.ownerDocument.createElement('i');
     l1.textContent = '价≤';
-    const ip = document.createElement('input');
+    const ip = wrap.ownerDocument.createElement('input');
     ip.type = 'text';
     ip.className = 'p';
     ip.setAttribute('data-item-id', id);
@@ -5051,9 +5115,10 @@
     ip.setAttribute('autocomplete', 'off');
     ip.setAttribute('spellcheck', 'false');
     ip.setAttribute('aria-label', name + ' 的单独价格上限');
-    const l2 = document.createElement('i');
+    const idoc = wrap.ownerDocument;
+    const l2 = idoc.createElement('i');
     l2.textContent = '量≥';
-    const iq = document.createElement('input');
+    const iq = idoc.createElement('input');
     iq.type = 'text';
     iq.className = 'q';
     iq.setAttribute('data-item-id', id);
@@ -5062,9 +5127,9 @@
     iq.setAttribute('autocomplete', 'off');
     iq.setAttribute('spellcheck', 'false');
     iq.setAttribute('aria-label', name + ' 的单独数量下限');
-    const l3 = document.createElement('i');
+    const l3 = idoc.createElement('i');
     l3.textContent = '升≥';
-    const is = document.createElement('input');
+    const is = idoc.createElement('input');
     is.type = 'text';
     is.className = 's';
     is.setAttribute('data-item-id', id);
@@ -5073,9 +5138,9 @@
     is.setAttribute('autocomplete', 'off');
     is.setAttribute('spellcheck', 'false');
     is.setAttribute('aria-label', name + ' 的装备可升级次数下限');
-    const l4 = document.createElement('i');
+    const l4 = idoc.createElement('i');
     l4.textContent = '攻≥';
-    const ia = document.createElement('input');
+    const ia = idoc.createElement('input');
     ia.type = 'text';
     ia.className = 'a';
     ia.setAttribute('data-item-id', id);
@@ -5085,7 +5150,7 @@
     ia.setAttribute('spellcheck', 'false');
     ia.setAttribute('aria-label', name + ' 的装备攻击力下限');
     [ [l1, ip], [l2, iq], [l3, is], [l4, ia] ].forEach(function (pair) {
-      const g = document.createElement('span');
+      const g = idoc.createElement('span');
       g.className = 'mw-nm-iff';
       g.appendChild(pair[0]);
       g.appendChild(pair[1]);
@@ -5191,20 +5256,20 @@
         idsBox.innerHTML = '';
         state.manualIds.forEach(function (id) {
           const nm = resolveItemName(id);
-          const row = document.createElement('div');
+          const row = doc.createElement('div');
           row.className = 'mw-nm-manualrow mw-nm-perrow';
           row.setAttribute('data-item-id', id);
           row.setAttribute('data-manual', '1');
-          const tag = document.createElement('span');
+          const tag = doc.createElement('span');
           tag.className = 'mw-nm-manualtag';
           tag.textContent = '手动';
-          const nameEl = document.createElement('span');
+          const nameEl = doc.createElement('span');
           nameEl.className = 'mw-nm-pername';
           nameEl.textContent = nm === ('物品 ' + id) ? id : nm;
           row.appendChild(tag);
           row.appendChild(nameEl);
           row.appendChild(makeItemFilterControls(id, nm));
-          const x = document.createElement('button');
+          const x = doc.createElement('button');
           x.type = 'button';
           x.className = 'mw-nm-rm';
           x.setAttribute('data-act', 'rmId');
@@ -5283,6 +5348,15 @@
     }
     const badge = panel.querySelector('.mw-nm-sub');
     if (badge) badge.textContent = intervalBadge(state.intervalSec);
+    const popBtn = panel.querySelector('[data-el="popoutBtn"]');
+    if (popBtn) {
+      const inPop = isPopout();
+      popBtn.textContent = inPop ? '收回页面' : '独立窗口';
+      popBtn.title = inPop
+        ? '关闭独立窗口，把面板放回网页右下角'
+        : '把监控面板弹到独立窗口（可拖到另一个屏幕常驻查看）；主页面不再占位置';
+      popBtn.setAttribute('aria-label', inPop ? '收回页面（关闭独立窗口）' : '在独立窗口中打开面板');
+    }
     syncSoundUI();
     syncZoomUI();
     const led = panel.querySelector('.mw-nm-led');
@@ -5322,26 +5396,26 @@
         watchList.setAttribute('data-sig', wSig);
         watchList.innerHTML = '';
         if (!watched.length) {
-          const empty = document.createElement('div');
+          const empty = doc.createElement('div');
           empty.className = 'mw-nm-watch-empty';
           empty.textContent = '还没有监控中的物品：点「修改」或左下角「设置」勾选标签页，或添加物品 ID。';
           watchList.appendChild(empty);
         }
         watched.forEach(function (t) {
-          const row = document.createElement('div');
+          const row = doc.createElement('div');
           row.className = 'mw-nm-watch-item' + (t.manual ? ' manual' : '');
           row.setAttribute('data-item-id', t.id);
           if (t.manual) {
-            const tag = document.createElement('span');
+            const tag = doc.createElement('span');
             tag.className = 'mw-nm-manualtag';
             tag.textContent = '手动';
             row.appendChild(tag);
           }
-          const nm = document.createElement('span');
+          const nm = doc.createElement('span');
           nm.className = 'mw-nm-pername';
           nm.textContent = (t.manual && t.name === ('物品 ' + t.id)) ? String(t.id) : t.name;
           row.appendChild(nm);
-          const cond = document.createElement('span');
+          const cond = doc.createElement('span');
           cond.className = 'mw-nm-watch-cond';
           cond.textContent = itemCondSummary(t.id);
           row.appendChild(cond);
@@ -5376,28 +5450,28 @@
         tabsBox.setAttribute('data-sig', sig);
         tabsBox.innerHTML = '';
         if (!openTabs.length) {
-          const empty = document.createElement('div');
+          const empty = doc.createElement('div');
           empty.className = 'mw-nm-tabs-empty';
           empty.textContent = '没有已打开的物品标签页；可以在下面输入物品 ID 添加监控。';
           tabsBox.appendChild(empty);
         }
         openTabs.forEach(function (t) {
-          const row = document.createElement('div');
+          const row = doc.createElement('div');
           row.className = 'mw-nm-tabrow mw-nm-perrow' + (tabChecked(t.id) ? '' : ' off');
           row.setAttribute('data-item-id', t.id);
-          const main = document.createElement('label');
+          const main = doc.createElement('label');
           main.className = 'mw-nm-tabmain';
-          const cbx = document.createElement('input');
+          const cbx = doc.createElement('input');
           cbx.type = 'checkbox';
           cbx.checked = tabChecked(t.id);
           cbx.setAttribute('data-tab-id', t.id);
-          const nm = document.createElement('span');
+          const nm = doc.createElement('span');
           nm.className = 'mw-nm-tabname mw-nm-pername';
           nm.textContent = t.name;
           main.appendChild(cbx);
           main.appendChild(nm);
           if (t.active) {
-            const cur = document.createElement('em');
+            const cur = doc.createElement('em');
             cur.className = 'mw-nm-tabcur';
             cur.textContent = '当前';
             main.appendChild(cur);
@@ -5542,6 +5616,7 @@
       '  <button type="button" class="mw-nm-btn" data-act="check" hidden>立即检查</button>',
       '  <button type="button" class="mw-nm-btn" data-act="test">测试通知</button>',
       '  <button type="button" class="mw-nm-btn" data-act="openStats" data-el="statsBtn" title="查看已买到记录与成本统计">成本统计</button>',
+      '  <button type="button" class="mw-nm-btn" data-act="popout" data-el="popoutBtn" title="把监控面板弹到独立窗口（可拖到另一个屏幕常驻查看）；主页面不再占位置">独立窗口</button>',
       '  <button type="button" class="mw-nm-btn mw-nm-setbtn" data-act="settings" title="打开设置：运行状态、检查间隔、数量下限、监控的标签页与逐物品条件" aria-expanded="false"><svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true"><path d="M6.8 1.5h2.4l.35 1.75c.36.13.7.31 1.02.52l1.66-.66 1.2 2.08-1.3 1.2c.04.38.04.75 0 1.12l1.3 1.2-1.2 2.08-1.66-.66c-.32.21-.66.39-1.02.52l-.35 1.75H6.8l-.35-1.75a4.9 4.9 0 0 1-1.02-.52l-1.66.66-1.2-2.08 1.3-1.2a5.3 5.3 0 0 1 0-1.12l-1.3-1.2 1.2-2.08 1.66.66c.32-.21.66-.39 1.02-.52L6.8 1.5Z" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round"/><circle cx="8" cy="7.9" r="1.9" fill="none" stroke="currentColor" stroke-width="1.2"/></svg>设置</button>',
       '</div>',
       '<div class="mw-nm-set" data-el="setPage" hidden>',
@@ -5637,9 +5712,10 @@
       else if (act === 'check') { if (state.enabled) tick({ manual: true }); }
       else if (act === 'test') { testNotification(); }
       else if (act === 'sound') { setSound(!state.soundOn, true); }
-      else if (act === 'close') { closePanel(); }
+      else if (act === 'close') { if (isPopout()) closePopout(); else closePanel(); }
       else if (act === 'min') { setMinimized(true); }
       else if (act === 'zoom') { toggleZoom(); }
+      else if (act === 'popout') { if (isPopout()) closePopout(); else openPopout(); }
       else if (act === 'addId') {
         const inp = el.querySelector('[data-el="addId"]');
         if (inp) { addManualItem(inp.value); inp.value = ''; }
@@ -5756,6 +5832,115 @@
         return;
       }
     });
+  }
+
+  // ======================= 独立窗口（面板弹出到单独浏览器窗口） =======================
+  // 打开独立窗口：about:blank 弹窗与主页面同源，直接在弹窗文档里渲染同一套面板；
+  // 主页面面板/胶囊暂时移除，点「收回页面」/弹窗红点/直接关窗后自动在主页面重建面板。
+  function openPopout() {
+    if (isPopout()) { try { popWin.focus(); } catch (e) { /* ignore */ } return true; }
+    if (popWin) popWin = null;
+    closeLocationPop();
+    setThemePop(false);
+    let w = null;
+    try {
+      const aw = (typeof screen !== 'undefined' && screen.availWidth) || 1440;
+      const ah = (typeof screen !== 'undefined' && screen.availHeight) || 900;
+      const ax = (typeof screen !== 'undefined' && typeof screen.availLeft === 'number') ? screen.availLeft : 0;
+      const ay = (typeof screen !== 'undefined' && typeof screen.availTop === 'number') ? screen.availTop : 0;
+      const pw = Math.min(POP_WIN_W, Math.max(360, aw));
+      const ph = Math.min(POP_WIN_H, Math.max(320, ah));
+      const left = Math.max(0, Math.round(ax + Math.max(0, (aw - pw) / 2)));
+      const top = Math.max(0, Math.round(ay + Math.max(0, (ah - ph) / 2)));
+      w = window.open('', POP_WIN_NAME, 'popup=1,width=' + pw + ',height=' + ph + ',left=' + left + ',top=' + top);
+    } catch (e) { w = null; }
+    if (!w) {
+      setMsg('浏览器拦截了独立窗口：请允许本站弹出窗口后，再点「独立窗口」。');
+      updateUI();
+      return false;
+    }
+    // 先把主页面上的面板/胶囊移走，再在弹窗里建一套新的
+    if (panel && panel.parentNode) panel.parentNode.removeChild(panel);
+    if (fab && fab.parentNode) fab.parentNode.removeChild(fab);
+    panel = null; fab = null;
+    popWin = w;
+    try {
+      const doc = w.document;
+      doc.open();
+      doc.write('<!doctype html><html class="mw-nm-popdoc"><head><meta charset="utf-8"><title>新上架监控</title></head><body></body></html>');
+      doc.close();
+      if (doc.documentElement) doc.documentElement.classList.add('mw-nm-popdoc');
+      injectCSS(doc);
+      panel = buildPanel(doc);
+      panel.setAttribute('data-popout', '1');
+      panel.setAttribute('data-min', '0');
+      const closeBtn = panel.querySelector('[data-act="close"]');
+      if (closeBtn) {
+        closeBtn.title = '关闭独立窗口（面板回到页面右下角）';
+        closeBtn.setAttribute('aria-label', '关闭独立窗口');
+      }
+      doc.body.appendChild(panel);
+      w.addEventListener('pagehide', onPopWinGone);
+      w.addEventListener('beforeunload', onPopWinGone);
+      w.addEventListener('focus', onUiWindowFocus);
+      w.addEventListener('resize', onPopWinResize);
+      doc.addEventListener('pointerdown', onUiPointerDown, true);
+      doc.addEventListener('keydown', onUiKeyDown, true);
+      applyTheme();
+      applyGeom();
+      syncZoomUI();
+      if (state.settingsOpen) setSettingsOpen(true);
+      updateUI();
+      try { phFillGistInputs(); phRenderGistUI(); } catch (e) { /* ignore */ }
+      try { w.focus(); } catch (e) { /* ignore */ }
+    } catch (e) {
+      popWin = null;
+      try { w.close(); } catch (e2) { /* ignore */ }
+      panel = null; fab = null;
+      try { mountUI(); } catch (e2) { /* ignore */ }
+      setMsg('打开独立窗口失败：' + ((e && e.message) ? e.message : String(e)));
+      updateUI();
+      return false;
+    }
+    return true;
+  }
+
+  function onUiPointerDown() { stopRingRepeat(); if (state.soundOn) ensureAudio(); }
+  function onUiKeyDown() { stopRingRepeat(); if (state.soundOn) ensureAudio(); }
+  function onUiWindowFocus() { stopRingRepeat(); }
+  function onPopWinResize() { if (isPopout()) applyPanelCols(); }
+
+  // 弹窗被用户直接关掉（或内容被清空）：把面板收回主页面
+  function onPopWinGone() {
+    if (!popWin) return;
+    const w = popWin;
+    popWin = null;
+    try { w.removeEventListener('pagehide', onPopWinGone); } catch (e) { /* ignore */ }
+    try { w.removeEventListener('beforeunload', onPopWinGone); } catch (e) { /* ignore */ }
+    try { w.removeEventListener('resize', onPopWinResize); } catch (e) { /* ignore */ }
+    closeLocationPop();
+    panel = null; fab = null;
+    if (pageUnloading) return;
+    try { if (state.loaded) mountUI(); } catch (e) { /* ignore */ }
+  }
+
+  // 用户点「收回页面」/ 弹窗红点：关掉独立窗口，面板回到主页面
+  function closePopout() {
+    const w = popWin;
+    if (!w) return false;
+    popWin = null;
+    try {
+      w.removeEventListener('pagehide', onPopWinGone);
+      w.removeEventListener('beforeunload', onPopWinGone);
+      w.removeEventListener('resize', onPopWinResize);
+    } catch (e) { /* ignore */ }
+    try { w.close(); } catch (e) { /* ignore */ }
+    closeLocationPop();
+    panel = null; fab = null;
+    if (!pageUnloading) {
+      try { if (state.loaded) mountUI(); } catch (e) { /* ignore */ }
+    }
+    return true;
   }
 
   function mountUI() {
@@ -5882,9 +6067,19 @@
     // 恢复通知提示音开关（默认开启）
     loadSound();
     // 浏览器要求先有用户交互才允许播放声音：任意点按/按键后解锁 AudioContext，同时停止重复响铃
-    document.addEventListener('pointerdown', function () { stopRingRepeat(); if (state.soundOn) ensureAudio(); }, true);
-    document.addEventListener('keydown', function () { stopRingRepeat(); if (state.soundOn) ensureAudio(); }, true);
-    window.addEventListener('focus', function () { stopRingRepeat(); });
+    document.addEventListener('pointerdown', onUiPointerDown, true);
+    document.addEventListener('keydown', onUiKeyDown, true);
+    window.addEventListener('focus', onUiWindowFocus);
+    // 主页面刷新 / 关闭 / 跳走时，把独立窗口一起关掉（避免留下一个失去主页面脚本的旧弹窗）
+    window.addEventListener('pagehide', function () {
+      pageUnloading = true;
+      if (popWin) {
+        const w = popWin;
+        popWin = null;
+        try { w.close(); } catch (e) { /* ignore */ }
+      }
+    });
+    window.addEventListener('pageshow', function () { pageUnloading = false; });
     // 恢复推送历史（被通知过的新上架位置）
     loadHistory();
     // 恢复买入标记与成本记录（买到 / 没买到、实际买入价与数量）
@@ -5916,8 +6111,9 @@
     window.addEventListener('hashchange', function () {
       if (state.loaded && state.enabled) setTimeout(function () { if (state.enabled) tick(); }, 1100);
     });
-    // 窗口尺寸变化后，把记住的面板位置/大小重新限制在可视区域内
+    // 窗口尺寸变化后，把记住的面板位置/大小重新限制在可视区域内（独立窗口打开时主页面几何不变）
     window.addEventListener('resize', function () {
+      if (isPopout()) return;
       if (state.zoomed) { panelGeom = zoomGeom(); applyGeom(); return; }
       applyGeom();
       if (panelGeom) saveGeom();
@@ -5925,8 +6121,13 @@
 
     setInterval(function () {
       if (!document.body) return;
-      // 页面把面板节点清掉了（站点整页重绘 / 路由切换等）→ 自动重新挂载
-      if (!document.getElementById('mw-nm-panel') && !document.getElementById('mw-nm-boot-err')) {
+      if (isPopout()) {
+        // 独立窗口：弹窗被关掉或内容被清掉（浏览器没触发 pagehide 时兜底）→ 把面板收回主页面
+        let gone = false;
+        try { gone = !!popWin && (popWin.closed || !panel || !panel.isConnected); } catch (e) { gone = true; }
+        if (gone) onPopWinGone();
+      } else if (!document.getElementById('mw-nm-panel') && !document.getElementById('mw-nm-boot-err')) {
+        // 页面把面板节点清掉了（站点整页重绘 / 路由切换等）→ 自动重新挂载
         panel = null; fab = null;
         try { mountUI(); } catch (e) { /* ignore */ }
       }
@@ -6008,6 +6209,9 @@
     resetTheme: function () { return setTheme(null); },
     closePanel: closePanel,
     openPanel: openPanel,
+    openPopout: openPopout,
+    closePopout: closePopout,
+    popout: function () { return isPopout(); },
     openSettings: function () { return setSettingsOpen(true); },
     closeSettings: saveSettings,
     saveSettings: saveSettings,
