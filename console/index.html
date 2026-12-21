@@ -1045,9 +1045,11 @@
       '<div class="charts-grid">' +
         '<article class="card span-2">' +
           '<div class="card-head">' +
-            '<div><h3>成交价走势</h3><p>每日中位价、25%–75% 区间与成交笔数 · 单位：' + esc('站点价格') + '</p></div>' +
+            '<div><h3>成交价走势</h3><p id="trendSub">每日中位价、25%–75% 区间与成交笔数 · 单位：' + esc('站点价格') + '</p></div>' +
             '<div class="range-group" id="rangeGroup">' +
-              ['7', '30', '90', 'all'].map((r) => '<button type="button" data-range="' + r + '" class="' + (state.range === r ? 'on' : '') + '">' + (r === 'all' ? '全部' : r + ' 天') + '</button>').join('') +
+              ['7', '30', '90', 'all'].map((r) => '<button type="button" data-range="' + r + '" class="' + (state.range === r ? 'on' : '') + '"' +
+                (r !== 'all' && Number(r) > it.spanDays ? ' title="目前仅有 ' + it.spanDays + ' 天数据"' : '') + '>' +
+                (r === 'all' ? '全部' : r + ' 天') + '</button>').join('') +
             '</div>' +
           '</div>' +
           '<div class="chart-legend">' +
@@ -1112,6 +1114,18 @@
     const tip = $('#trendTip');
     if (!wrap) return;
     const rows = filteredDaily(it);
+    const sub = $('#trendSub');
+    if (sub) {
+      let txt = '每日中位价、25%–75% 区间与成交笔数 · 单位：站点价格';
+      if (rows.length) {
+        txt += ' · ' + fmtDay(rows[0].day) + (rows.length > 1 ? ' → ' + fmtDay(rows[rows.length - 1].day) : '') + '（' + rows.length + ' 天）';
+      }
+      const want = Number(state.range);
+      if (state.range !== 'all' && want > it.spanDays) {
+        txt += ' · 目前仅有 ' + it.spanDays + ' 天数据，选择范围超过已有数据，与「全部」相同';
+      }
+      sub.textContent = txt;
+    }
     if (!rows.length) {
       wrap.innerHTML = '<div class="chart-empty">这个时间范围内没有成交记录</div>';
       if (tip) tip.hidden = true;
@@ -1519,7 +1533,7 @@
         '</tr>';
     }).join('');
     const badge = $('#tableRangeBadge');
-    if (badge) badge.textContent = state.range === 'all' ? '全部 ' + total + ' 天' : '近 ' + state.range + ' 天';
+    if (badge) badge.textContent = state.range === 'all' ? '全部 ' + total + ' 天' : (Number(state.range) > it.spanDays ? '近 ' + state.range + ' 天 · 仅 ' + total + ' 天数据' : '近 ' + state.range + ' 天（' + total + ' 天）');
     const sub = $('#tableSub');
     if (sub) sub.textContent = '日期倒序 · 每日成交笔数、分位价与区间价';
     const footInfo = $('#tableFootInfo');
