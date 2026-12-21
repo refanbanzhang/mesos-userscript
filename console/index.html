@@ -208,12 +208,23 @@
   .chart-tip .tt-r { display: flex; justify-content: space-between; gap: 16px; }
   .chart-tip .tt-r b { font-family: var(--mono); color: var(--text); font-weight: 600; }
   .chart-tip .tt-r b.amber { color: var(--amber); }
+  .chart-tip .tt-r b.blue { color: var(--blue); }
   .chart-tip .tt-r b.green { color: var(--green); }
   .range-group { display: inline-flex; padding: 3px; border-radius: 10px; background: rgba(5, 8, 12, .55); border: 1px solid var(--line-soft); gap: 2px; }
   .range-group button { height: 25px; padding: 0 9px; border: 0; border-radius: 7px; background: transparent; color: var(--muted); font-size: 11.5px; font-weight: 600; }
   .range-group button:hover { color: var(--text); }
   .range-group button.on { background: rgba(255, 198, 92, .16); color: var(--amber); box-shadow: inset 0 0 0 1px rgba(255, 198, 92, .24); }
   .chart-empty { display: grid; place-items: center; min-height: 190px; color: var(--muted); font-size: 12.5px; text-align: center; padding: 20px; border: 1px dashed var(--line); border-radius: 12px; background: rgba(255, 255, 255, .015); }
+  .timing-summary { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; margin: 2px 0 12px; }
+  .timing-pick { min-width: 0; padding: 10px 12px; border-radius: 12px; border: 1px solid var(--line-soft); background: rgba(255, 255, 255, .025); }
+  .timing-pick.sell { border-color: rgba(255, 198, 92, .28); background: linear-gradient(145deg, rgba(255, 198, 92, .11), rgba(16, 23, 34, .5)); }
+  .timing-pick.buy { border-color: rgba(86, 182, 245, .28); background: linear-gradient(145deg, rgba(86, 182, 245, .11), rgba(16, 23, 34, .5)); }
+  .timing-pick .tp-k { font-size: 11px; color: var(--muted); letter-spacing: .03em; }
+  .timing-pick .tp-v { margin-top: 3px; font-family: var(--mono); font-size: clamp(17px, 1.7vw, 21px); font-weight: 700; line-height: 1.15; }
+  .timing-pick.sell .tp-v { color: var(--amber); }
+  .timing-pick.buy .tp-v { color: var(--blue); }
+  .timing-pick .tp-d { margin-top: 4px; font-size: 11px; color: var(--muted); line-height: 1.5; }
+  .timing-pick .tp-d b { color: var(--text-2); font-weight: 600; font-family: var(--mono); }
 
   /* ---------- table ---------- */
   .table-wrap { overflow-x: auto; border: 1px solid var(--line-soft); border-radius: 12px; background: rgba(5, 8, 12, .26); }
@@ -367,6 +378,7 @@
   }
   @media (max-width: 760px) {
     .charts-grid { grid-template-columns: 1fr; }
+    .timing-summary { grid-template-columns: 1fr; }
     .brand-txt p { display: none; }
     .pill { max-width: 180px; }
     .topbar { gap: 8px; padding-top: 11px; padding-bottom: 11px; }
@@ -1395,6 +1407,17 @@
           '<div class="chart-legend"><span><i style="background:rgba(255,198,92,.16)"></i>少</span><span><i style="background:rgba(255,198,92,.95)"></i>多</span><span style="margin-left:auto">颜色越亮成交越活跃</span></div>' +
           '<div class="chart-wrap" id="heatWrap"><div id="heatChart"></div><div class="chart-tip" id="heatTip" hidden></div></div>' +
         '</article>' +
+
+        '<article class="card span-2">' +
+          '<div class="card-head"><div><h3>时段买卖时机</h3><p id="timingSub"></p></div></div>' +
+          '<div class="timing-summary" id="timingSummary"></div>' +
+          '<div class="chart-legend">' +
+            '<span><i style="background:var(--amber)"></i>高于基准 · 适合卖出</span>' +
+            '<span><i style="background:var(--blue)"></i>低于基准 · 适合买入</span>' +
+            '<span><i style="background:rgba(148,163,184,.45)"></i>虚线为全时段基准中位价</span>' +
+          '</div>' +
+          '<div class="chart-wrap" id="timingWrap"><div id="timingChart"></div><div class="chart-tip" id="timingTip" hidden></div></div>' +
+        '</article>' +
       '</div>' +
 
       '<article class="card">' +
@@ -1429,6 +1452,7 @@
     renderTrend(it);
     renderHist(it);
     renderHeat(it);
+    renderTiming(it);
     renderTable(it);
   }
 
@@ -1832,6 +1856,195 @@
         tip.style.top = '8px';
       });
       c.addEventListener('mouseleave', () => { if (tip) tip.hidden = true; });
+    });
+  }
+
+  // ---------- 时段买卖时机 ----------
+  function computeTiming(it) {
+    const recs = Array.from({ length: 24 }, function (_, h) {
+      return { h: h, n: 0, p: new Map(), days: new Set() };
+    });
+    const allDays = new Set();
+    const allP = new Map();
+    let totalN = 0;
+    for (const b of it.buckets) {
+      if (b.res >= DAY) continue; // 只有 15 分钟桶能精确到小时
+      const h = new Date(b.ts).getHours();
+      const rec = recs[h];
+      const day = dayStartLocal(b.ts);
+      rec.n += b.n;
+      rec.days.add(day);
+      allDays.add(day);
+      for (const e of b.pMap) {
+        rec.p.set(e[0], (rec.p.get(e[0]) || 0) + e[1]);
+        allP.set(e[0], (allP.get(e[0]) || 0) + e[1]);
+      }
+      totalN += b.n;
+    }
+    if (!totalN) return null;
+    const base = weightedQuantile(allP, 0.5);
+    if (base == null || !(base > 0)) return null;
+    const avgPerHour = totalN / 24;
+    const minN = Math.max(3, Math.min(8, Math.round(avgPerHour * 0.35)));
+    const hours = recs.map(function (rec) {
+      let median = null, p25 = null, p75 = null, diff = null;
+      if (rec.n > 0) {
+        median = weightedQuantile(rec.p, 0.5);
+        p25 = weightedQuantile(rec.p, 0.25);
+        p75 = weightedQuantile(rec.p, 0.75);
+        if (median != null) diff = (median / base - 1) * 100;
+      }
+      return {
+        h: rec.h, n: rec.n, days: rec.days.size,
+        median: median, p25: p25, p75: p75, diff: diff,
+        reliable: rec.n >= minN && diff != null,
+      };
+    });
+    let pool = hours.filter(function (x) { return x.reliable; });
+    if (!pool.length) pool = hours.filter(function (x) { return x.diff != null; });
+    let sell = null, buy = null;
+    for (const x of pool) {
+      if (!sell || x.diff > sell.diff) sell = x;
+      if (!buy || x.diff < buy.diff) buy = x;
+    }
+    return { hours: hours, base: base, totalN: totalN, days: allDays.size, minN: minN, sell: sell, buy: buy };
+  }
+
+  function renderTiming(it) {
+    const wrap = $('#timingChart');
+    const tip = $('#timingTip');
+    const sum = $('#timingSummary');
+    const sub = $('#timingSub');
+    if (!wrap) return;
+    const t = computeTiming(it);
+    if (!t) {
+      if (sum) sum.innerHTML = '';
+      if (sub) sub.textContent = '需要 15 分钟细桶才能计算小时级买卖时机';
+      wrap.innerHTML = '<div class="chart-empty">这组数据只有按日归档的旧桶<br>最近 14 天的 15 分钟桶才能计算小时级买卖时机</div>';
+      if (tip) tip.hidden = true;
+      return;
+    }
+    const hourRange = function (h) { return pad2(h) + ':00–' + pad2((h + 1) % 24) + ':00'; };
+    const fmtDiff = function (d) { return (d > 0 ? '+' : '') + d.toFixed(1) + '%'; };
+
+    if (sub) {
+      sub.textContent = '按本地时间小时汇总 ' + t.days + ' 天 · ' + fmtInt(t.totalN) + ' 笔 15 分钟桶成交 · 每小时中位价相对全时段基准的偏离（推荐时段要求样本 ≥ ' + t.minN + ' 笔）';
+    }
+    if (sum) {
+      const sell = t.sell, buy = t.buy;
+      sum.innerHTML =
+        '<div class="timing-pick sell">' +
+          '<div class="tp-k">最佳卖出时段 · 高价</div>' +
+          '<div class="tp-v">' + (sell ? hourRange(sell.h) : '—') + '</div>' +
+          '<div class="tp-d">' + (sell ? '中位价 <b>' + fmtExact(sell.median) + '</b> · 较基准 <b>' + fmtDiff(sell.diff) + '</b> · ' + fmtInt(sell.n) + ' 笔' : '样本不足') + '</div>' +
+        '</div>' +
+        '<div class="timing-pick buy">' +
+          '<div class="tp-k">最佳买入时段 · 低价</div>' +
+          '<div class="tp-v">' + (buy ? hourRange(buy.h) : '—') + '</div>' +
+          '<div class="tp-d">' + (buy ? '中位价 <b>' + fmtExact(buy.median) + '</b> · 较基准 <b>' + fmtDiff(buy.diff) + '</b> · ' + fmtInt(buy.n) + ' 笔' : '样本不足') + '</div>' +
+        '</div>' +
+        '<div class="timing-pick base">' +
+          '<div class="tp-k">全时段基准中位价</div>' +
+          '<div class="tp-v">' + fmtExact(t.base) + '</div>' +
+          '<div class="tp-d">' + t.days + ' 天细桶合计 · <b>' + fmtInt(t.totalN) + '</b> 笔成交</div>' +
+        '</div>';
+    }
+
+    const W = 1120, H = 320;
+    const left = 58, right = 20, top = 42, bottom = 34;
+    const plotW = W - left - right;
+    const plotH = H - top - bottom;
+    const cellW = plotW / 24;
+    const y0 = top + plotH / 2;
+    let maxAbs = 0;
+    for (const x of t.hours) if (x.diff != null) maxAbs = Math.max(maxAbs, Math.abs(x.diff));
+    const span = Math.max(2, Math.ceil((maxAbs || 1) * 1.15));
+    const yOf = function (diff) { return y0 - (diff / span) * (plotH / 2); };
+
+    let grid = '';
+    const tickVals = [span, span / 2, 0, -span / 2, -span];
+    for (const tv of tickVals) {
+      const y = yOf(tv);
+      const isZero = tv === 0;
+      const txt = isZero ? '0%' : (tv > 0 ? '+' : '') + trimNum(tv, 1) + '%';
+      grid += '<line x1="' + left + '" y1="' + y.toFixed(1) + '" x2="' + (W - right) + '" y2="' + y.toFixed(1) + '" stroke="' + (isZero ? 'rgba(148,163,184,.42)' : 'rgba(148,163,184,.13)') + '" stroke-width="1"' + (isZero ? '' : ' stroke-dasharray="3 4"') + '/>';
+      grid += '<text x="' + (left - 9) + '" y="' + (y + 3.5).toFixed(1) + '" text-anchor="end" fill="' + (isZero ? '#b6c2d4' : '#7f8da3') + '" font-size="10" font-family="var(--mono)">' + txt + '</text>';
+    }
+
+    const barW = Math.min(26, cellW * 0.54);
+    let bars = '';
+    let hourLabels = '';
+    let overlays = '';
+    for (const x of t.hours) {
+      const cx = left + (x.h + 0.5) * cellW;
+      const isBestSell = !!t.sell && x.h === t.sell.h && x.diff != null;
+      const isBestBuy = !!t.buy && x.h === t.buy.h && x.diff != null;
+      if (x.diff != null) {
+        const y = yOf(x.diff);
+        const yTop = Math.min(y, y0);
+        const bh = Math.max(2, Math.abs(y - y0));
+        const positive = x.diff >= 0;
+        let fill = positive ? 'rgba(255,198,92,.78)' : 'rgba(86,182,245,.78)';
+        if (isBestSell) fill = '#ffc65c';
+        else if (isBestBuy) fill = '#56b6f5';
+        const op = x.reliable ? 1 : 0.38;
+        bars += '<rect x="' + (cx - barW / 2).toFixed(1) + '" y="' + yTop.toFixed(1) + '" width="' + barW.toFixed(1) + '" height="' + bh.toFixed(1) + '" rx="' + Math.min(5, barW / 2).toFixed(1) + '" fill="' + fill + '" fill-opacity="' + op + '"' +
+          ((isBestSell || isBestBuy) ? ' stroke="rgba(255,255,255,.72)" stroke-width="1.1"' : '') + '/>';
+      } else {
+        bars += '<circle cx="' + cx.toFixed(1) + '" cy="' + y0.toFixed(1) + '" r="2" fill="rgba(148,163,184,.3)"/>';
+      }
+      let hColor = '#7f8da3';
+      if (isBestSell) hColor = '#ffc65c';
+      else if (isBestBuy) hColor = '#56b6f5';
+      hourLabels += '<text x="' + cx.toFixed(1) + '" y="' + (H - 10) + '" text-anchor="middle" fill="' + hColor + '" font-size="10.5" font-family="var(--mono)"' + ((isBestSell || isBestBuy) ? ' font-weight="700"' : '') + '>' + pad2(x.h) + '</text>';
+      overlays += '<rect class="timing-col" data-h="' + x.h + '" x="' + (left + x.h * cellW).toFixed(1) + '" y="' + top + '" width="' + cellW.toFixed(1) + '" height="' + plotH + '" fill="transparent"/>';
+    }
+
+    let tags = '';
+    if (t.sell && t.buy && t.sell.h === t.buy.h) {
+      const cx = left + (t.sell.h + 0.5) * cellW;
+      tags += '<text x="' + cx.toFixed(1) + '" y="' + (top - 22) + '" text-anchor="middle" fill="#ffc65c" font-size="10.5" font-weight="600">相对最优时段</text>';
+    } else {
+      if (t.sell) {
+        const cx = left + (t.sell.h + 0.5) * cellW;
+        tags += '<text x="' + cx.toFixed(1) + '" y="' + (top - 22) + '" text-anchor="middle" fill="#ffc65c" font-size="10.5" font-weight="600">卖出最佳</text>';
+      }
+      if (t.buy) {
+        const cx = left + (t.buy.h + 0.5) * cellW;
+        tags += '<text x="' + cx.toFixed(1) + '" y="' + (top - 22) + '" text-anchor="middle" fill="#56b6f5" font-size="10.5" font-weight="600">买入最佳</text>';
+      }
+    }
+
+    wrap.innerHTML = '<svg viewBox="0 0 ' + W + ' ' + H + '" role="img" aria-label="小时买卖时机：各小时成交中位价相对全时段基准的偏离百分比">' +
+      grid + bars + tags + hourLabels + overlays + '</svg>';
+
+    const wrapEl = wrap.parentElement;
+    wrap.querySelectorAll('.timing-col').forEach(function (el) {
+      el.addEventListener('mouseenter', function () {
+        const h = Number(el.getAttribute('data-h'));
+        const x = t.hours[h];
+        if (!tip) return;
+        let html = '<div class="tt-t">' + hourRange(h) + '</div>';
+        if (x.n <= 0 || x.diff == null) {
+          html += '<div class="tt-r"><span>该小时</span><b>暂无成交</b></div>';
+        } else {
+          const cls = x.diff > 0 ? 'amber' : (x.diff < 0 ? 'blue' : '');
+          html += '<div class="tt-r"><span>相对基准</span><b class="' + cls + '">' + fmtDiff(x.diff) + '</b></div>' +
+            '<div class="tt-r"><span>时段中位价</span><b>' + fmtExact(x.median) + '</b></div>' +
+            '<div class="tt-r"><span>25%–75% 分位</span><b>' + fmtPrice(x.p25) + ' – ' + fmtPrice(x.p75) + '</b></div>' +
+            '<div class="tt-r"><span>成交笔数</span><b>' + fmtInt(x.n) + ' 笔</b></div>' +
+            '<div class="tt-r"><span>覆盖 / 占比</span><b>' + x.days + ' 天 · ' + fmtPct(x.n / Math.max(1, t.totalN)) + '</b></div>' +
+            (x.reliable ? '' : '<div class="tt-r"><span>样本较少</span><b>仅供参考</b></div>');
+        }
+        tip.innerHTML = html;
+        tip.hidden = false;
+        const wr = wrapEl.getBoundingClientRect();
+        const cr = el.getBoundingClientRect();
+        const tw = tip.offsetWidth || 170;
+        tip.style.left = clamp(cr.left - wr.left + cr.width / 2 - tw / 2, 6, Math.max(6, wr.width - tw - 6)) + 'px';
+        tip.style.top = '6px';
+      });
+      el.addEventListener('mouseleave', function () { if (tip) tip.hidden = true; });
     });
   }
 
