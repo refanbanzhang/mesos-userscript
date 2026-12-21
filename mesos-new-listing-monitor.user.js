@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         mesos.watch 新上架监控（30秒刷新 + 多物品 + 浏览器通知）
 // @namespace    https://mesos.watch/
-// @version      3.7.2
+// @version      3.7.3
 // @updateURL    https://raw.githubusercontent.com/refanbanzhang/mesos-userscript/main/mesos-new-listing-monitor.user.js
 // @downloadURL  https://raw.githubusercontent.com/refanbanzhang/mesos-userscript/main/mesos-new-listing-monitor.user.js
 // @description  打开页面后直接在右下角显示监控面板（默认不开启，点「开启监控」开始）；面板可拖动标题栏移动、拖动右下角调整大小并自动记住位置和大小。定时刷新在售列表保持“出现”最新在前；自己勾选要监控哪些物品标签页，也可手动添加物品 ID；每个物品独立设置价格上限（留空 = 不限）、数量下限、装备可升级次数下限和攻击力下限（只通知单价低于该物品上限、数量不少于下限、剩余可升级次数与攻击力均不少于要求的新上架）；发现新上架时发送浏览器通知（通知正文带物品名、可升级次数与攻击力），点击通知或面板里的「新上架位置」可看原站房间小地图和红点定位，并有「推送历史」查看所有被推送过的新上架位置图；检查间隔可自定义。
@@ -25,7 +25,7 @@
   window.__mwNewMonitorLoaded = true;
   // 运行标记：在控制台输入 document.documentElement.dataset.mwNm 可确认脚本是否真的执行了
   try { document.documentElement.setAttribute('data-mw-nm', '1'); } catch (e) { /* ignore */ }
-  const VERSION = '3.7.2';
+  const VERSION = '3.7.3';
 
   // ======================= 配置 =======================
   const CFG = {
@@ -550,15 +550,28 @@
   function getItemId() {
     const sel = safeGet(() => (typeof SEL !== 'undefined' && SEL != null) ? String(SEL) : null, null);
     if (sel) return sel;
-    const img = document.querySelector('#ciIco img');
-    const m = img && /(\d{3,8})\.(?:png|webp|jpg)/i.exec(img.getAttribute('src') || '');
-    if (m) return m[1];
+    // 站点的预览卡片（#ivCard / itemview.simple）：此时 SEL 为 null，但卡片里确实显示着某件物品
+    const iv = safeGet(() => (window.MW && window.MW.itemview && typeof window.MW.itemview.current === 'function') ? window.MW.itemview.current() : null, null);
+    if (iv && iv.id != null) return String(iv.id);
+    const iconId = function (root) {
+      const img = root && root.querySelector('img');
+      const m = img && /(\d{3,8})\.(?:png|webp|jpg)/i.exec(img.getAttribute('src') || '');
+      return m ? m[1] : '';
+    };
+    const cid = iconId(document.getElementById('ciIco'));
+    if (cid) return cid;
+    const vid = iconId(document.getElementById('ivcIco'));
+    if (vid) return vid;
     const hm = /item=(\d{1,8})/.exec(location.hash || '');
     return hm ? hm[1] : '';
   }
 
   function getItemName() {
-    return txt(document.querySelector('#ciName')) || '当前物品';
+    const cur = txt(document.getElementById('ciName'));
+    if (cur && !/^(?:No item selected|未选择物品|未選擇物品)$/i.test(cur)) return cur;
+    const iv = txt(document.getElementById('ivcName'));
+    if (iv && iv !== '—') return iv;
+    return '当前物品';
   }
 
   function getTable() {
@@ -1038,16 +1051,16 @@
     box.setAttribute('aria-label', title);
   }
 
-  // 侧栏“最近成交”标题右上角 + 物品详情“最近成交”标题右上角
+  // 侧栏“最近成交”标题右上角 + 物品详情“最近成交”标题右上角（只处理当前可见的面板，隐藏面板里可能是上一件物品的旧行）
   function updateBuyPriceUI() {
     const sideSec = document.querySelector('#mkSide .sd-sales');
-    if (sideSec) {
+    if (sideSec && phElVisible(sideSec)) {
       const head = sideSec.querySelector('.hp-h');
       const list = sideSec.querySelector('#sdsList') || sideSec.querySelector('.hl');
       if (head) updateBuySource(head, list, '.sd-s', 'mw-nm-buy-side');
     }
     const pSales = document.getElementById('pSales');
-    if (pSales) {
+    if (pSales && phElVisible(pSales)) {
       const head = pSales.querySelector('.ch');
       const list = pSales.querySelector('#psList') || pSales.querySelector('.ps-list');
       if (head) updateBuySource(head, list, '.ps-r', 'mw-nm-buy-detail');
@@ -1139,6 +1152,34 @@
   function phClock(ts) {
     const d = new Date(ts);
     return (d.getMonth() + 1) + '-' + pad2(d.getDate()) + ' ' + pad2(d.getHours()) + ':' + pad2(d.getMinutes());
+  }
+
+  // 元素当前是否真的显示在页面上（hidden 属性 / display:none / 祖先隐藏 都算不可见）
+  function phElVisible(el) {
+    if (!el) return false;
+    if (el.hidden) return false;
+    try { return !!(el.getClientRects && el.getClientRects().length); } catch (e) { return false; }
+  }
+
+  // DOM 回退用的「最近成交」列表：只认当前可见、且确实属于当前物品的列表。
+  // 站点切到装备时会把 #pSales 隐藏但不清空 #psList（里面留着上一件非装备物品的旧行），
+  // #mkSide 隐藏时也会保留旧的 .sd-sales；直接读会把别的物品的成交记到当前物品上，
+  // 而且 DOM 里是取整后的显示价（45k）。所以隐藏的列表一律不读。
+  function phDomSalesList(itemId) {
+    const sel = safeGet(() => (typeof SEL !== 'undefined' && SEL != null) ? String(SEL) : null, null);
+    if (sel && itemId && sel !== String(itemId)) return null; // 页面选中物品与当前物品不一致
+    const side = document.getElementById('mkSide');
+    if (phElVisible(side) && side.getAttribute('data-mode') === 'sales') {
+      const sec = side.querySelector('.sd-sales');
+      const listEl = sec && (sec.querySelector('#sdsList') || sec.querySelector('.hl'));
+      if (phElVisible(listEl) && listEl.querySelector('.sd-s')) return { listEl: listEl, rowSel: '.sd-s' };
+    }
+    const pSales = document.getElementById('pSales');
+    if (phElVisible(pSales)) {
+      const pl = pSales.querySelector('#psList') || pSales.querySelector('.ps-list');
+      if (phElVisible(pl) && pl.querySelector('.ps-r')) return { listEl: pl, rowSel: '.ps-r' };
+    }
+    return null;
   }
 
   // 读「最近成交」列表：返回按显示顺序（最新在前）的成交数组 [{m,ch,p,unk,qty,fp}]
@@ -1341,6 +1382,39 @@
     return { changed: changed, puts: Array.from(putMap.values()), items: items };
   }
 
+  // 一次性数据修复：2026-12-21 16:30–19:00 期间，DOM 回退误把别的物品（LUK 卷轴）隐藏列表里的成交
+  // （显示价取整：45k / 46k / 48k …）记到了 Black Cat Beanie（1007145）的 15 分钟桶里。
+  // 该物品正常成交价在 350k 以上，把这段时间内 <100000 的价位删掉并重算计数；幂等，本地加载与同步合并后都会执行。
+  const PH_REPAIR_RULES = [
+    { item: '1007145', fromTs: 1797841800000, toTs: 1797850800000, maxPrice: 100000 },
+  ];
+  function phRepairData() {
+    let changed = false;
+    const puts = [], dels = [];
+    for (const rule of PH_REPAIR_RULES) {
+      const store = phData.get(rule.item);
+      if (!store) continue;
+      for (const [ts, b] of Array.from(store.entries())) {
+        if (b.res !== PH_BUCKET_MS || ts < rule.fromTs || ts >= rule.toTs) continue;
+        let hit = false;
+        for (const k of Object.keys(b.p)) if (Number(k) < rule.maxPrice) { delete b.p[k]; hit = true; }
+        for (const k of Object.keys(b.u)) if (Number(k) < rule.maxPrice) { delete b.u[k]; hit = true; }
+        if (!hit) continue;
+        b.n = 0; for (const k in b.p) b.n += b.p[k];
+        b.un = 0; for (const k in b.u) b.un += b.u[k];
+        changed = true;
+        if (!b.n && !b.un) {
+          store.delete(ts);
+          dels.push(rule.item + '|' + ts);
+        } else {
+          puts.push({ item: rule.item, ts: b.ts, res: b.res, n: b.n, un: b.un, p: b.p, u: b.u });
+        }
+      }
+      if (!store.size) phData.delete(rule.item);
+    }
+    return { changed: changed, puts: puts, dels: dels };
+  }
+
   // 15 分钟桶 → 日桶归档 + 过期清理（加载后、每次同步前、每小时）
   async function phRollup(nowMs) {
     const now = nowMs || Date.now();
@@ -1430,6 +1504,10 @@
         phLoadedFrom = 'ls';
       }
       phLoaded = true;
+      try {
+        const rep = phRepairData();
+        if (rep.changed) await phSaveRecords(rep.puts, rep.dels);
+      } catch (e) { /* ignore */ }
       try { await phRollup(); } catch (e) { /* ignore */ }
       return true;
     })();
@@ -1612,18 +1690,16 @@
     // 2) 内存里没有 → 低频串行补拉一次（不阻塞本次采集）
     phGentleLoadSales(itemId);
 
-    // 3) 回退：读页面「最近成交」列表（DOM）
-    const sideSec = document.querySelector('#mkSide .sd-sales');
-    let listEl = sideSec ? (sideSec.querySelector('#sdsList') || sideSec.querySelector('.hl')) : null;
-    let rowSel = '.sd-s';
-    if (!listEl || !listEl.querySelector('.sd-s')) {
-      const pSales = document.getElementById('pSales');
-      const pl = pSales ? (pSales.querySelector('#psList') || pSales.querySelector('.ps-list')) : null;
-      if (pl && pl.querySelector('.ps-r')) { listEl = pl; rowSel = '.ps-r'; }
-      else listEl = null;
-    }
-    if (!listEl) return null;
-    const rows = readSaleRows(listEl, rowSel);
+    // 站点提供成交接口时，不退回 DOM：页面每隔几分钟会 delete LIVE.sales[当前物品] 再重新加载，
+    // 这个空窗里内存没有数据，但 DOM 列表可能是隐藏着的上一件物品的旧行（且价格是 45k 这种取整文本）。
+    // 只有站点没有成交接口，或接口加载失败进入冷却后，才用 DOM 列表兜底。
+    const live = safeGet(getLive, null);
+    if (live && typeof live.loadSales === 'function' && (phApiFailAt.get(itemId) || 0) <= now) return null;
+
+    // 3) 回退：读页面「最近成交」列表（DOM；只读可见且属于当前物品的列表）
+    const domList = phDomSalesList(itemId);
+    if (!domList) return null;
+    const rows = readSaleRows(domList.listEl, domList.rowSel);
     if (!rows.length) return null;
     const prev = phRecent.get(itemId);
     const meta = phLoadMeta();
@@ -1732,6 +1808,8 @@
     await phInit();
     const r = phMergeRemote(data);
     if (r.changed) await phSaveRecords(r.puts, []);
+    const rep = phRepairData();
+    if (rep.changed) await phSaveRecords(rep.puts, rep.dels);
     phRenderGistUI();
     return r;
   }
@@ -1956,6 +2034,11 @@
         await phSaveRecords(m.puts, []);
         await phFlushSaves();
       }
+    }
+    const rep = phRepairData();
+    if (rep.changed) {
+      await phSaveRecords(rep.puts, rep.dels);
+      await phFlushSaves();
     }
     await phRollup();
     const content = JSON.stringify(phSerialize());
