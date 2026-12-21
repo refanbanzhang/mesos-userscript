@@ -1,0 +1,3945 @@
+// ==UserScript==
+// @name         mesos.watch 新上架监控（30秒刷新 + 多物品 + 浏览器通知）
+// @namespace    https://mesos.watch/
+// @version      3.3.0
+// @updateURL    https://raw.githubusercontent.com/refanbanzhang/mesos-userscript/main/mesos-new-listing-monitor.user.js
+// @downloadURL  https://raw.githubusercontent.com/refanbanzhang/mesos-userscript/main/mesos-new-listing-monitor.user.js
+// @description  打开页面后直接在右下角显示监控面板（默认不开启，点「开启监控」开始）；面板可拖动标题栏移动、拖动右下角调整大小并自动记住位置和大小。定时刷新在售列表保持“出现”最新在前；自己勾选要监控哪些物品标签页，也可手动添加物品 ID；每个物品独立设置价格上限（留空 = 不限）、数量下限、装备可升级次数下限和攻击力下限（只通知单价低于该物品上限、数量不少于下限、剩余可升级次数与攻击力均不少于要求的新上架）；发现新上架时发送浏览器通知（通知正文带物品名、可升级次数与攻击力），点击通知或面板里的「新上架位置」可看原站房间小地图和红点定位，并有「推送历史」查看所有被推送过的新上架位置图；检查间隔可自定义。
+// @match        https://mesos.watch/*
+// @match        https://*.mesos.watch/*
+// @run-at       document-idle
+// @grant        none
+// @noframes
+// ==/UserScript==
+
+// 自动更新：本脚本托管在 https://github.com/refanbanzhang/mesos-userscript （公开仓库，仅此单文件），
+// 头部 @updateURL / @downloadURL 指向该仓库 raw 直链；发版时递增 @version 后运行
+//   npm run publish:gh
+// 把脚本推到公开仓库，Tampermonkey 会自动检查更新（也可在油猴菜单手动点「检查用户脚本更新」）。
+
+(function () {
+  'use strict';
+
+  if (window.top !== window.self) return;
+  if (window.__mwNewMonitorLoaded) return;
+  window.__mwNewMonitorLoaded = true;
+  // 运行标记：在控制台输入 document.documentElement.dataset.mwNm 可确认脚本是否真的执行了
+  try { document.documentElement.setAttribute('data-mw-nm', '1'); } catch (e) { /* ignore */ }
+  const VERSION = '3.3.0';
+
+  // ======================= 配置 =======================
+  const CFG = {
+    intervalMs: 30000,        // 默认检查间隔：30 秒（可在面板里修改，修改后保存在浏览器本地）
+    minIntervalSec: 5,        // 可配置的最小间隔（秒）
+    maxIntervalSec: 3600,     // 可配置的最大间隔（秒）
+    reloadWaitMs: 120,        // 刷新后等 DOM 稳定的时间
+    maxIndividualNotices: 4,  // 单个物品新上架 <= 4 条时逐条通知，超过则合并成一条
+    highlightMs: 45000,       // 新上架行高亮持续时间（仅 DOM 回退模式）
+    maxNewAgeMin: 30,         // 上架时间超过这么久的新行视为翻页/重排带出来的旧挂单，不通知
+    maxWaitMs: 6000,          // 等站点列表加载完成的最长时间
+    itemGapMs: 140,           // 多个物品逐个请求之间的间隔，避免瞬间并发
+    maxItems: 12,             // 最多同时监控 12 个标签页物品（与站点标签页上限一致）
+    maxManual: 20,            // 手动添加的物品 ID 上限
+    maxAlerts: 12,            // 面板「新上架位置」最多保留多少条位置卡片
+    maxHistory: 100,          // 推送历史最多保留多少条（localStorage 持久化）
+    panelWidth: 960,          // 面板默认宽度（px），可拖右下角改大小并记住（默认三栏：左状态+按钮，中监控的标签页+添加+消息，右新上架位置）
+    panelTwoColMin: 700,      // 面板宽度达到该值时切成两栏（状态/位置在左，监控的标签页在右），更窄时回到上下单栏
+    panelThreeColMin: 920,    // 面板宽度达到该值时切成三栏工作台（状态+按钮 / 标签页+添加+消息 / 新上架位置）
+    panelMinWidth: 320,       // 面板最小宽度
+    panelMinHeight: 240,      // 面板最小高度
+    panelMargin: 4,           // 面板距离窗口边缘的最小间距
+  };
+  // 站点原生的房间小地图（art/minimap/room{r}.webp）与店铺坐标换算方式（同站点 minimap.js）
+  const ROOM_MAP_BASE = '/art/minimap/room';
+  const ROOM_BOUNDS_MAIN = [-478, -586, 1018, 114]; // 房间 1–6、13–16：[minX, minY, maxX, maxY]
+  const ROOM_BOUNDS_ALT = [-688, 805, 778, 1595];   // 房间 7–12、17–20
+  const ROOM_DOT_PAD_Y = 24;                        // 站点红点纵坐标先减 24 再换算
+  const ROOM_DOT_EDGE = 2;                          // 红点百分比夹在 2%–98%，避免贴边
+  const LS_ON = 'mw-nm-on-v1';
+  const LS_MIN = 'mw-nm-min-v1';
+  const LS_ALL = 'mw-nm-all-v1';       // 旧版“同时监控所有标签页”开关（仅用于迁移）
+  const LS_INT = 'mw-nm-int-v1';
+  const LS_IDS = 'mw-nm-ids-v1';
+  const LS_TABSEL = 'mw-nm-tabsel-v1'; // 每个标签页的勾选状态
+  const LS_MINQTY = 'mw-nm-minqty-v1'; // 全局数量下限（只通知数量不少于它的挂单）
+  const LS_ITEMFILTER = 'mw-nm-itemfilter-v1'; // 单个物品独立条件：价格上限 / 数量下限
+  const LS_GEOM = 'mw-nm-geom-v3';      // 面板位置和大小 { left, top, width, height }（v3：三栏工作台默认宽度 960）
+  const LS_GEOM_OLD = 'mw-nm-geom-v2';  // 上一版几何记录（v2：两栏默认 800，升级时迁移一次）
+  const LS_GEOM_V1 = 'mw-nm-geom-v1';   // 更早的单栏默认记录（升级时迁移一次）
+  const LS_THEME = 'mw-nm-theme-v1';   // 面板配色（#rrggbb；默认琥珀金 #ffc65c）
+  const LS_HISTORY = 'mw-nm-history-v1'; // 推送历史：被通知过的所有新上架（含房间/坐标），刷新后仍在
+  const LS_SOUND = 'mw-nm-sound-v1';   // 通知提示音开关（'0' = 静音；默认开启）
+  const DEFAULT_THEME = '#ffc65c';
+  const THEME_PRESETS = [
+    { key: 'amber', name: '琥珀金（默认）', color: '#ffc65c' },
+    { key: 'sky', name: '天蓝', color: '#38bdf8' },
+    { key: 'green', name: '翠绿', color: '#34d399' },
+    { key: 'pink', name: '玫红', color: '#f472b6' },
+    { key: 'violet', name: '紫罗兰', color: '#a78bfa' },
+    { key: 'orange', name: '亮橙', color: '#fb923c' },
+  ];
+
+  // ======================= 状态 =======================
+  const state = {
+    enabled: false,
+    busy: false,
+    minimized: false,
+    closed: false,               // 点红点关闭面板（本次页面内隐藏，不持久化；刷新页面恢复）
+    zoomed: false,               // 点绿点最大化铺满视口（不持久化；再点还原）
+    settingsOpen: false,         // 设置页是否展开（默认隐藏，点「设置」打开，点「保存」收起；不持久化）
+    loaded: false,               // 面板是否已加载（脚本启动时自动加载并显示）
+    tabSel: new Map(),           // Map<itemId, boolean>：用户对每个标签页的勾选（没有记录时用 tabDefault）
+    tabDefault: true,            // 未记录的标签页默认是否监控；用户手动勾选过后新标签默认不自动监控
+    openTabsSig: '',             // 当前打开的标签页列表签名（用于刷新勾选列表）
+    minQty: null,                // 全局数量下限：只通知数量（总个数）不少于它的挂单；null = 不限
+    itemFilters: new Map(),      // Map<itemId, {p?: number, q?: number|null, s?: number, a?: number}>：p = 该物品自己的价格上限（缺省 = 不限），q = 数量下限（缺省 = 跟随全局，null = 不限），s = 装备剩余可升级次数下限（缺省 = 不限），a = 装备攻击力下限（缺省 = 不限）
+    intervalSec: Math.round(CFG.intervalMs / 1000), // 检查间隔（秒），面板可改
+    manualIds: [],               // 手动添加的物品 ID 列表（不依赖标签页，始终监控）
+    itemNames: new Map(),        // Map<itemId, name>：从接口/站点数据里拿到的物品名缓存
+    itemBaselines: new Map(),    // Map<itemId, Map<key, count>>：每个物品各自的在售基线
+    itemStatus: new Map(),       // Map<itemId, {name, count, added, error, at}>：每个物品最近一次检查结果（面板展示用）
+    baseline: null,              // 仅 DOM 回退模式使用
+    baselineSig: '',             // 物品 + 筛选条件签名（DOM 回退模式 / 观察器用）
+    tabsSig: '',                 // 当前监控物品列表签名
+    lastCheckAt: 0,
+    nextCheckAt: 0,
+    lastError: '',
+    alerts: [],               // 最近通知过的新上架位置（含房间/坐标，面板「新上架位置」与弹窗展示）
+    history: [],              // 推送历史：所有被通知过的新上架（最新在前，最多 CFG.maxHistory 条，LS_HISTORY 持久化）
+    alertSeq: 0,
+    foundTotal: 0,
+    monitoredCount: 0,
+    soundOn: true,            // 通知时是否播放提示音（面板标题栏小喇叭可开关，LS_SOUND 持久化）
+    notifState: ('Notification' in window) ? Notification.permission : 'unsupported',
+  };
+
+  let ticker = null;
+  let panel = null;        // 页面上的监控面板元素（#mw-nm-panel）
+  let fab = null;          // 页面右下角的收起小胶囊
+  let panelGeom = null;    // 用户拖动/缩放后的面板位置和大小 { left, top, width, height }；null = 默认右下角
+  let zoomRestore = null;  // 最大化前记住的 panelGeom（可能为 null = 默认右下角），还原时用
+  let themeColor = DEFAULT_THEME; // 当前面板主色（#rrggbb）
+  let msgText = '点击「开启监控」：默认每 30 秒检查一次，只监控已勾选的标签页物品；有新上架时弹出浏览器通知。点「设置」可改检查间隔、数量下限、监控的标签页和每个物品的价格/数量/升级/攻击条件。';
+  let observer = null;
+  let observerTimer = 0;
+  let highlightTimer = 0;
+  let locPopEl = null;     // 位置弹窗（#mw-nm-locpop，挂在 body 上）
+  let locPopKeyHandler = null;
+
+  // ======================= 工具函数 =======================
+  const norm = (s) => String(s == null ? '' : s).replace(/\s+/g, ' ').trim();
+  const txt = (el) => (el ? norm(el.textContent) : '');
+  const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+  const pad2 = (n) => String(n).padStart(2, '0');
+  const fmtTime = (ts) => {
+    const d = new Date(ts);
+    return pad2(d.getHours()) + ':' + pad2(d.getMinutes()) + ':' + pad2(d.getSeconds());
+  };
+  const hashKey = (s) => {
+    let h = 5381;
+    for (let i = 0; i < s.length; i++) h = ((h << 5) + h + s.charCodeAt(i)) >>> 0;
+    return h.toString(36);
+  };
+  const safeGet = (fn, fallback) => { try { return fn(); } catch (e) { return fallback; } };
+  const hasOwn = (o, k) => !!(o && Object.prototype.hasOwnProperty.call(o, k));
+
+  // 从文本里解析价格（支持 1,200,000 / 5m / 350k 这类写法）
+  function parsePriceText(s) {
+    const t = String(s == null ? '' : s).replace(/[,\s]/g, '');
+    const m = /(\d+(?:\.\d+)?)\s*([kmb])?/i.exec(t);
+    if (!m) return null;
+    let v = parseFloat(m[1]);
+    if (!isFinite(v)) return null;
+    const u = (m[2] || '').toLowerCase();
+    if (u === 'k') v *= 1e3;
+    else if (u === 'm') v *= 1e6;
+    else if (u === 'b') v *= 1e9;
+    return v > 0 ? Math.round(v) : null;
+  }
+
+  // 取某个数值字段（null / 空 / 非数字都视为无值）
+  function statNumber(v) {
+    return (v == null || v === '' || !isFinite(Number(v))) ? null : Number(v);
+  }
+  // 挂单的攻击力：取 stats.watk（物理攻击）和 stats.matk（魔法攻击）中较大的那个；
+  // 非装备/无攻击字段返回 null（不受攻击力筛选影响）
+  function atkFromStats(st) {
+    if (!st || typeof st !== 'object') return null;
+    const w = statNumber(st.watk);
+    const m = statNumber(st.matk);
+    if (w == null) return m;
+    if (m == null) return w;
+    return Math.max(w, m);
+  }
+
+  // 取某个物品实际生效的通知条件：价格上限只看该物品自己的设置（缺省 = 不限）；
+  // 数量下限没单独设置时跟随全局；可升级次数、攻击力只看该物品自己的设置（缺省 = 不限，仅对装备生效）
+  // 返回 { priceMax, minQty, minSlots, minAtk, ownPrice, ownQty, ownSlots, ownAtk }
+  function getItemFilter(id) {
+    const o = id != null ? state.itemFilters.get(String(id)) : null;
+    const ownPrice = hasOwn(o, 'p');
+    const ownQty = hasOwn(o, 'q');
+    const ownSlots = hasOwn(o, 's');
+    const ownAtk = hasOwn(o, 'a');
+    return {
+      priceMax: ownPrice ? o.p : null,
+      minQty: ownQty ? o.q : state.minQty,
+      minSlots: ownSlots ? o.s : null,
+      minAtk: ownAtk ? o.a : null,
+      ownPrice: ownPrice,
+      ownQty: ownQty,
+      ownSlots: ownSlots,
+      ownAtk: ownAtk,
+    };
+  }
+
+  // 一组条件的中文描述（如 “单价低于 30，数量不少于 10 个，可升级次数不少于 7 次，攻击力不少于 92”）
+  function filterDesc(f) {
+    const parts = [];
+    parts.push(f.priceMax == null ? '价格不限' : '单价低于 ' + fmtMesos(f.priceMax));
+    parts.push(f.minQty == null ? '数量不限' : '数量不少于 ' + f.minQty + ' 个');
+    if (f.minSlots != null) parts.push('可升级次数不少于 ' + f.minSlots + ' 次');
+    if (f.minAtk != null) parts.push('攻击力不少于 ' + f.minAtk);
+    return parts.join('，');
+  }
+
+  function itemFilterDesc(id) {
+    return filterDesc(getItemFilter(id));
+  }
+
+  // 主面板只读摘要用的紧凑条件文本（如「价≤8m · 量≥10 · 升≥7 · 攻≥92」）
+  function itemCondSummary(id) {
+    const o = state.itemFilters.get(String(id)) || {};
+    const parts = [];
+    parts.push(hasOwn(o, 'p') ? '价≤' + fmtMesos(o.p) : '价不限');
+    if (hasOwn(o, 'q')) parts.push(o.q == null ? '量不限' : '量≥' + o.q);
+    else parts.push(state.minQty == null ? '量不限' : '量≥' + state.minQty);
+    if (hasOwn(o, 's')) parts.push('升≥' + o.s);
+    if (hasOwn(o, 'a')) parts.push('攻≥' + o.a);
+    return parts.join(' · ');
+  }
+
+  // 解析单个物品条件的输入（价格没有全局默认，每个物品独立设置）：
+  // 价格 'p'：'' 或 '不限|无|off|-' = 不限制价格；数字 = 该物品自己的价格上限
+  // 数量 'q'：'' = 跟随全局；'不限|无|off|-' = 该物品不限数量；数字 = 该物品自己的数量下限
+  // 可升级次数 's'（装备剩余可升级次数）：'' 或 '不限|无|off|-' = 不限制；数字 = 要求可升级次数 ≥ 该值
+  // 攻击力 'a'（装备攻击力，watk/matk 取大者）：'' 或 '不限|无|off|-' = 不限制；数字 = 要求攻击力 ≥ 该值
+  // 返回 { ok, own, value }（own=false 表示不单独设置；own=true 且 value=null 表示「不限」）
+  function parseItemFilterInput(kind, raw) {
+    const s = String(raw == null ? '' : raw).trim();
+    if (kind === 'p') {
+      if (s === '' || /^(不限|无|off|-)$/i.test(s)) return { ok: true, own: false, value: undefined };
+      const v = parsePriceText(s);
+      if (v == null) return { ok: false };
+      return { ok: true, own: true, value: v };
+    }
+    if (kind === 'q') {
+      if (s === '') return { ok: true, own: false, value: undefined };
+      if (/^(不限|无|off|-)$/i.test(s)) return { ok: true, own: true, value: null };
+      const cleaned = s.replace(/[\s,个]/g, '');
+      if (!/^\d+$/.test(cleaned) || parseInt(cleaned, 10) <= 0) return { ok: false };
+      return { ok: true, own: true, value: parseInt(cleaned, 10) };
+    }
+    if (kind === 's') {
+      if (s === '' || /^(不限|无|off|-)$/i.test(s)) return { ok: true, own: false, value: undefined };
+      const cleaned = s.replace(/[\s,次个]/g, '');
+      if (!/^\d+$/.test(cleaned) || parseInt(cleaned, 10) <= 0) return { ok: false };
+      return { ok: true, own: true, value: parseInt(cleaned, 10) };
+    }
+    if (kind === 'a') {
+      if (s === '' || /^(不限|无|off|-)$/i.test(s)) return { ok: true, own: false, value: undefined };
+      const cleaned = s.replace(/[\s,点攻]/g, '');
+      if (!/^\d+$/.test(cleaned) || parseInt(cleaned, 10) <= 0) return { ok: false };
+      return { ok: true, own: true, value: parseInt(cleaned, 10) };
+    }
+    return { ok: false };
+  }
+
+  function saveItemFilters() {
+    try {
+      const out = {};
+      let n = 0;
+      for (const [k, v] of state.itemFilters) {
+        const e = {};
+        if (hasOwn(v, 'p')) e.p = v.p;
+        if (hasOwn(v, 'q')) e.q = v.q;
+        if (hasOwn(v, 's')) e.s = v.s;
+        if (hasOwn(v, 'a')) e.a = v.a;
+        if (hasOwn(e, 'p') || hasOwn(e, 'q') || hasOwn(e, 's') || hasOwn(e, 'a')) { out[k] = e; n++; }
+      }
+      if (n) localStorage.setItem(LS_ITEMFILTER, JSON.stringify(out));
+      else localStorage.removeItem(LS_ITEMFILTER);
+    } catch (e) { /* ignore */ }
+  }
+
+  function loadItemFilters() {
+    state.itemFilters = new Map();
+    try {
+      const raw = localStorage.getItem(LS_ITEMFILTER);
+      if (!raw) return;
+      const o = JSON.parse(raw);
+      if (!o || typeof o !== 'object') return;
+      let n = 0;
+      for (const k in o) {
+        if (!hasOwn(o, k) || !/^\d{3,8}$/.test(k)) continue;
+        const e = o[k];
+        if (!e || typeof e !== 'object') continue;
+        const f = {};
+        // 价格上限：只接受正数（旧版存的 p:null 等于没有限制，直接忽略）
+        if (hasOwn(e, 'p')) {
+          if (typeof e.p === 'number' && isFinite(e.p) && e.p > 0) f.p = Math.round(e.p);
+        }
+        if (hasOwn(e, 'q')) {
+          if (e.q === null) f.q = null;
+          else if (typeof e.q === 'number' && isFinite(e.q) && e.q > 0) f.q = Math.round(e.q);
+        }
+        if (hasOwn(e, 's')) {
+          if (typeof e.s === 'number' && isFinite(e.s) && e.s > 0) f.s = Math.round(e.s);
+        }
+        if (hasOwn(e, 'a')) {
+          if (typeof e.a === 'number' && isFinite(e.a) && e.a > 0) f.a = Math.round(e.a);
+        }
+        if (hasOwn(f, 'p') || hasOwn(f, 'q') || hasOwn(f, 's') || hasOwn(f, 'a')) {
+          state.itemFilters.set(k, f);
+          if (++n >= 100) break;
+        }
+      }
+    } catch (e) { state.itemFilters = new Map(); }
+  }
+
+  // 设置单个物品的独立条件：kind 'p'（该物品的价格上限，空/不限 = 不限制）/ 'q'（数量下限，'' = 跟随全局）/ 's'（可升级次数下限，空/不限 = 不限制）/ 'a'（攻击力下限，空/不限 = 不限制）
+  // 返回 { ok, own, value }；非法输入不改动并返回 { ok: false }
+  function setItemFilter(id, kind, raw, silent) {
+    const sid = String(id);
+    if (kind !== 'p' && kind !== 'q' && kind !== 's' && kind !== 'a') return { ok: false };
+    const r = parseItemFilterInput(kind, raw);
+    if (!r.ok) return r;
+    const o = Object.assign({}, state.itemFilters.get(sid) || {});
+    if (r.own) o[kind] = r.value;
+    else delete o[kind];
+    if (hasOwn(o, 'p') || hasOwn(o, 'q') || hasOwn(o, 's') || hasOwn(o, 'a')) state.itemFilters.set(sid, o);
+    else state.itemFilters.delete(sid);
+    if (!silent) saveItemFilters();
+    updateUI();
+    if (!silent) {
+      const nm = resolveItemName(sid);
+      const cur = state.itemFilters.get(sid);
+      if (!cur) {
+        setMsg('已清除「' + nm + '」的单独条件：' + filterDesc(getItemFilter(sid)) + '。');
+      } else {
+        setMsg('「' + nm + '」的单独条件：' + filterDesc(getItemFilter(sid)) + '。');
+      }
+    }
+    return r;
+  }
+
+  // 单个物品输入框里显示的文字：未单独设置 = 空；数量不限 = 「不限」；否则显示完整数值
+  function perInputValue(kind, o) {
+    if (!hasOwn(o, kind)) return '';
+    const v = o[kind];
+    if (v == null) return '不限';
+    return String(v);
+  }
+
+  // 按通知条件过滤要通知的新挂单：价格上限（单价 < 该物品自己的上限，没设 = 不限）、数量下限（数量 >= 下限）
+  // 和装备可升级次数下限（r.slots >= 下限）、攻击力下限（r.atk >= 下限）（没设 = 不限；非装备挂单没有 slots/atk 字段，不受这两项影响）同时生效
+  // 传入物品 ID 时使用该物品自己的条件（数量没单独设置则跟随全局）
+  // 返回 { list, hiddenPrice, hiddenQty, hiddenSlots, hiddenAtk, hidden, hiddenRows }；hiddenRows 记录被过滤的原因与阈值，用于提示文案
+  function applyNotifyFilter(added, id, name) {
+    const f = getItemFilter(id);
+    const list = [];
+    const recs = [];
+    let hiddenPrice = 0, hiddenQty = 0, hiddenSlots = 0, hiddenAtk = 0;
+    for (const r of added) {
+      if (f.priceMax != null && !(typeof r.unit === 'number' && r.unit < f.priceMax)) {
+        hiddenPrice++;
+        recs.push({ id: id == null ? '' : String(id), name: name || '', reason: 'price', thr: f.priceMax });
+        continue;
+      }
+      if (f.minQty != null && !(typeof r.qty === 'number' && r.qty >= f.minQty)) {
+        hiddenQty++;
+        recs.push({ id: id == null ? '' : String(id), name: name || '', reason: 'qty', thr: f.minQty });
+        continue;
+      }
+      if (f.minSlots != null && r.slots != null && !(typeof r.slots === 'number' && r.slots >= f.minSlots)) {
+        hiddenSlots++;
+        recs.push({ id: id == null ? '' : String(id), name: name || '', reason: 'slots', thr: f.minSlots });
+        continue;
+      }
+      if (f.minAtk != null && r.atk != null && !(typeof r.atk === 'number' && r.atk >= f.minAtk)) {
+        hiddenAtk++;
+        recs.push({ id: id == null ? '' : String(id), name: name || '', reason: 'atk', thr: f.minAtk });
+        continue;
+      }
+      list.push(r);
+    }
+    return { list: list, hiddenPrice: hiddenPrice, hiddenQty: hiddenQty, hiddenSlots: hiddenSlots, hiddenAtk: hiddenAtk, hidden: hiddenPrice + hiddenQty + hiddenSlots + hiddenAtk, hiddenRows: recs };
+  }
+
+  // 从文本里解析数量（如 “15个”、“900个 · 9组”），取开头的整数；解析不出返回 null
+  function parseQtyText(s) {
+    const t = String(s == null ? '' : s).replace(/[,\s]/g, '');
+    const m = /^(\d+)/.exec(t);
+    if (!m) return null;
+    const v = parseInt(m[1], 10);
+    return (isFinite(v) && v > 0) ? v : null;
+  }
+
+  function minQtyLabel() {
+    return state.minQty == null ? '不限' : state.minQty + ' 个';
+  }
+
+  // 设置数量下限：只有数量不少于它（>=）的新上架才通知；null/空 = 不限
+  function setMinQty(v, silent) {
+    let num = null;
+    if (v != null && String(v).trim() !== '') {
+      const parsed = typeof v === 'number' ? (isFinite(v) && v > 0 ? Math.round(v) : null) : parseQtyText(v);
+      num = parsed && parsed > 0 ? Math.round(parsed) : null;
+    }
+    const changed = num !== state.minQty;
+    state.minQty = num;
+    if (!silent) {
+      try {
+        if (num == null) localStorage.removeItem(LS_MINQTY);
+        else localStorage.setItem(LS_MINQTY, String(num));
+      } catch (e) { /* ignore */ }
+    }
+    updateUI();
+    if (!silent && changed) {
+      setMsg(num == null ? '已取消数量限制：所有数量的新上架都会通知。' : '数量下限已设为不少于 ' + num + ' 个：只有数量达到 ' + num + ' 个及以上的新上架才会通知。');
+    }
+    return num;
+  }
+
+  // 把被过滤的挂单按“原因 + 阈值”分组（不同物品可能设了不同的价格上限 / 数量下限）
+  function groupHidden(recs, reason) {
+    const m = new Map();
+    for (const r of recs) {
+      if (r.reason !== reason) continue;
+      let g = m.get(r.thr);
+      if (!g) { g = { thr: r.thr, count: 0, names: [] }; m.set(r.thr, g); }
+      g.count++;
+      if (r.name && g.names.indexOf(r.name) === -1) g.names.push(r.name);
+    }
+    return Array.from(m.values());
+  }
+  function hiddenGroupText(groups, fmt) {
+    return groups.map(function (g) {
+      return fmt(g.thr) + '：' + g.count + ' 条' + (g.names.length && g.names.length <= 2 ? '（' + g.names.join('、') + '）' : '');
+    }).join('、');
+  }
+  // 被通知条件过滤掉的原因片段（如 [ '2 条不低于价格上限 30', '1 条数量少于 10 个' ]）
+  function hiddenParts(recs) {
+    const parts = [];
+    const pg = groupHidden(recs, 'price');
+    const qg = groupHidden(recs, 'qty');
+    const sg = groupHidden(recs, 'slots');
+    const ag = groupHidden(recs, 'atk');
+    const sum = function (gs) { return gs.reduce(function (a, g) { return a + g.count; }, 0); };
+    if (pg.length === 1) parts.push(sum(pg) + ' 条不低于价格上限 ' + fmtMesos(pg[0].thr));
+    else if (pg.length > 1) parts.push(sum(pg) + ' 条不低于各自价格上限（' + hiddenGroupText(pg, fmtMesos) + '）');
+    if (qg.length === 1) parts.push(sum(qg) + ' 条数量少于 ' + qg[0].thr + ' 个');
+    else if (qg.length > 1) parts.push(sum(qg) + ' 条数量少于各自下限（' + hiddenGroupText(qg, function (v) { return v + ' 个'; }) + '）');
+    if (sg.length === 1) parts.push(sum(sg) + ' 条可升级次数少于 ' + sg[0].thr + ' 次');
+    else if (sg.length > 1) parts.push(sum(sg) + ' 条可升级次数少于各自要求（' + hiddenGroupText(sg, function (v) { return v + ' 次'; }) + '）');
+    if (ag.length === 1) parts.push(sum(ag) + ' 条攻击力低于 ' + ag[0].thr);
+    else if (ag.length > 1) parts.push(sum(ag) + ' 条攻击力低于各自要求（' + hiddenGroupText(ag, function (v) { return String(v); }) + '）');
+    return parts;
+  }
+  // 部分通知、部分被过滤时的补充说明
+  function hiddenExtra(recs) {
+    const parts = hiddenParts(recs);
+    return parts.length ? '（另有 ' + parts.join('、') + '，未通知）' : '';
+  }
+  // 本轮新上架全部被过滤时的提示
+  function hiddenAllMsg(recs) {
+    const total = recs.length;
+    const pg = groupHidden(recs, 'price');
+    const qg = groupHidden(recs, 'qty');
+    const sg = groupHidden(recs, 'slots');
+    const ag = groupHidden(recs, 'atk');
+    if (!qg.length && !sg.length && !ag.length && pg.length === 1) return '检查完成：新上架 ' + total + ' 条均不低于价格上限 ' + fmtMesos(pg[0].thr) + '，未通知。';
+    if (!pg.length && !sg.length && !ag.length && qg.length === 1) return '检查完成：新上架 ' + total + ' 条数量均少于 ' + qg[0].thr + ' 个，未通知。';
+    if (!pg.length && !qg.length && !ag.length && sg.length === 1) return '检查完成：新上架 ' + total + ' 条可升级次数均少于 ' + sg[0].thr + ' 次，未通知。';
+    if (!pg.length && !qg.length && !sg.length && ag.length === 1) return '检查完成：新上架 ' + total + ' 条攻击力均低于 ' + ag[0].thr + '，未通知。';
+    return '检查完成：新上架 ' + total + ' 条未达到通知条件，未通知（其中 ' + hiddenParts(recs).join('、') + '）。';
+  }
+  // 当前生效的通知条件描述（首次记录基线时说明用）；items 传入时统计有几个物品单独设置了条件
+  function notifyCondText(items) {
+    const list = Array.isArray(items) ? items : [];
+    let ownPrice = 0, ownQty = 0, ownSlots = 0, ownAtk = 0;
+    for (const t of list) {
+      const o = state.itemFilters.get(String(t.id));
+      if (o && hasOwn(o, 'p')) ownPrice++;
+      if (o && hasOwn(o, 'q')) ownQty++;
+      if (o && hasOwn(o, 's')) ownSlots++;
+      if (o && hasOwn(o, 'a')) ownAtk++;
+    }
+    const parts = [];
+    if (state.minQty != null) parts.push('数量不少于 ' + state.minQty + ' 个');
+    if (ownQty) parts.push(ownQty + ' 个物品单独设置了数量下限');
+    if (ownPrice) parts.push(ownPrice + ' 个物品单独设置了价格上限');
+    if (ownSlots) parts.push(ownSlots + ' 个物品单独设置了可升级次数下限');
+    if (ownAtk) parts.push(ownAtk + ' 个物品单独设置了攻击力下限');
+    if (!parts.length) return '';
+    return ' 只通知符合条件的新上架：' + parts.join('；') + '。';
+  }
+
+  // 当前检查间隔（毫秒），始终从 state.intervalSec 派生
+  const intervalMs = () => {
+    const s = Math.max(CFG.minIntervalSec, Math.min(CFG.maxIntervalSec, Math.round(Number(state.intervalSec) || (CFG.intervalMs / 1000))));
+    return s * 1000;
+  };
+  // 中文描述：30 秒 / 2 分钟 / 90 秒
+  const intervalZh = (sec) => ((sec >= 60 && sec % 60 === 0) ? (sec / 60) + ' 分钟' : sec + ' 秒');
+  // 面板右上角小徽标：30s / 2m / 1m30s
+  const intervalBadge = (sec) => (sec < 60 ? sec + 's' : (sec % 60 === 0 ? (sec / 60) + 'm' : Math.floor(sec / 60) + 'm' + (sec % 60) + 's'));
+
+  // 页面上下文窗口：@grant none 时就是 window；若被油猴放进沙盒（有 unsafeWindow），尽量拿到页面真实对象
+  function pageWin() {
+    try { if (typeof unsafeWindow !== 'undefined' && unsafeWindow) return unsafeWindow; } catch (e) { /* ignore */ }
+    return window;
+  }
+
+  function getLive() {
+    let live = null;
+    try { live = (typeof LIVE !== 'undefined') ? LIVE : null; } catch (e) { live = null; }
+    if (!live) live = pageWin().LIVE || null;
+    return live;
+  }
+
+  function fmtMesos(n) {
+    n = Number(n);
+    if (!isFinite(n)) return String(n);
+    if (n >= 999500000) return (n / 1e9).toFixed(2).replace(/\.?0+$/, '') + 'b';
+    if (n >= 999500) return (n / 1e6).toFixed(n >= 9995000 ? 1 : 2).replace(/\.?0+$/, '') + 'm';
+    if (n >= 10000) return Math.round(n / 1000) + 'k';
+    if (n > 0 && n < 10 && n % 1) return String(Number(n.toPrecision(2)));
+    return String(Math.round(n));
+  }
+
+  function agoText(sec) {
+    if (!sec) return '';
+    const mins = Math.max(0, Math.round((Date.now() / 1000 - sec) / 60));
+    if (mins < 1) return '刚刚';
+    if (mins < 60) return mins + '分钟前';
+    const h = Math.floor(mins / 60);
+    const m = mins % 60;
+    if (h < 24) return h + '小时' + (m ? m + '分' : '') + '前';
+    return Math.floor(h / 24) + '天前';
+  }
+
+  // 把“出现/上架”列的文字（刚刚 / 9分钟前 / 1小时43分前 / 2天前 …）换算成分钟数；
+  // 无法识别时返回 null（按新挂单处理，宁可多报不漏报）。
+  function seenAgeMinutes(text) {
+    const s = norm(text);
+    if (!s) return null;
+    if (/刚刚|just now|now|방금|たった今/i.test(s)) return 0;
+    let mins = 0;
+    let matched = false;
+    let m = /(\d+)\s*(?:分钟|分|m(?:in(?:ute)?s?)?)(?![a-z])/i.exec(s);
+    if (m) { mins += Number(m[1]); matched = true; }
+    m = /(\d+)\s*(?:小时|时|h(?:r|our)?s?)(?![a-z])/i.exec(s);
+    if (m) { mins += Number(m[1]) * 60; matched = true; }
+    m = /(\d+)\s*(?:天|d(?:ay)?s?)(?![a-z])/i.exec(s);
+    if (m) { mins += Number(m[1]) * 1440; matched = true; }
+    return matched ? mins : null;
+  }
+
+  // ======================= 当前页面 / DOM 读取 =======================
+  function getItemId() {
+    const sel = safeGet(() => (typeof SEL !== 'undefined' && SEL != null) ? String(SEL) : null, null);
+    if (sel) return sel;
+    const img = document.querySelector('#ciIco img');
+    const m = img && /(\d{3,8})\.(?:png|webp|jpg)/i.exec(img.getAttribute('src') || '');
+    if (m) return m[1];
+    const hm = /item=(\d{1,8})/.exec(location.hash || '');
+    return hm ? hm[1] : '';
+  }
+
+  function getItemName() {
+    return txt(document.querySelector('#ciName')) || '当前物品';
+  }
+
+  function getTable() {
+    const t = document.getElementById('tbl');
+    if (!t) return null;
+    if (!t.getClientRects().length) return null; // display:none / 隐藏
+    return t;
+  }
+
+  function listTabActive() {
+    const seg = document.getElementById('shTabs');
+    if (!seg || seg.hidden) return true;
+    const on = seg.querySelector('button.on');
+    return !on || on.getAttribute('data-t') === 'list';
+  }
+
+  function getSeenBtn(tbl) {
+    const t = tbl || getTable();
+    if (!t) return null;
+    return t.querySelector('button[data-sort="seen"]');
+  }
+
+  function isSeenDesc(btn) {
+    return !!btn && btn.classList.contains('on') && txt(btn.querySelector('.sa')).indexOf('↓') !== -1;
+  }
+
+  // 读取当前表格里的在售行（仅 DOM 回退模式和界面显示用）。
+  // key 只由“卖家 + 频道/房间 + 单价”组成：不含“出现”时间（每分钟都会变），
+  // 不含数量（被买走一部分后数量会变，但不是新上架）。
+  function readRows() {
+    if (!listTabActive()) return null;
+    const tbl = getTable();
+    if (!tbl) return null;
+    const rows = [];
+    const trs = tbl.querySelectorAll('.tr[data-i]');
+    for (const tr of trs) {
+      const qty = txt(tr.querySelector('.c-amount .qty')) || txt(tr.querySelector('.c-amount'));
+      const price = txt(tr.querySelector('.c-price .pr')) || txt(tr.querySelector('.c-price'));
+      const seller = txt(tr.querySelector('.c-seller .who b')) || txt(tr.querySelector('.c-seller'));
+      const loc = txt(tr.querySelector('.c-seller .go'));
+      const seen = txt(tr.querySelector('.c-seen .seen'));
+      // 原站每行的「频道 · 房间」按钮带 data-mmap-*（房间、坐标、店铺 ID），位置小地图用
+      const mmEl = tr.querySelector('[data-mmap-r]');
+      let mCh = null, mRoom = null, mX = null, mY = null, mSid = null;
+      if (mmEl) {
+        const ds = mmEl.dataset || {};
+        const toNum = function (v) { return (v != null && v !== '' && isFinite(Number(v))) ? Number(v) : null; };
+        mCh = toNum(ds.mmapCh);
+        mRoom = toNum(ds.mmapR);
+        mX = toNum(ds.mmapX);
+        mY = toNum(ds.mmapY);
+        mSid = (ds.mmapSid != null && ds.mmapSid !== '') ? ds.mmapSid : null;
+      }
+      // 装备可升级次数（原站表格的 Slots 列 / stats 里的 “N slots”；DOM 回退用）
+      let slots = null;
+      const slotEl = tr.querySelector('.c-slots, [data-slots]');
+      if (slotEl) {
+        const ds = slotEl.dataset || {};
+        const sv = (ds.slots != null && ds.slots !== '') ? ds.slots : txt(slotEl);
+        if (sv !== '' && isFinite(Number(sv))) slots = Number(sv);
+      }
+      if (slots == null) {
+        const stEl = tr.querySelector('.c-stats, .sts');
+        const ms = /(\d+)\s*(?:slots?\b|次)/i.exec(txt(stEl));
+        if (ms) slots = Number(ms[1]);
+      }
+      // 装备攻击力（原站 stats 里的 ATT / M.ATT；DOM 回退用，优先读行内 data 属性再解析属性文本）
+      let atk = null;
+      const atkEl = tr.querySelector('.c-atk, [data-atk], [data-watk], [data-matk]');
+      if (atkEl) {
+        const ds = atkEl.dataset || {};
+        const rawAtk = (ds.atk != null && ds.atk !== '') ? ds.atk
+          : (ds.watk != null && ds.watk !== '') ? ds.watk
+            : (ds.matk != null && ds.matk !== '') ? ds.matk : txt(atkEl);
+        if (rawAtk !== '' && isFinite(Number(rawAtk))) atk = Number(rawAtk);
+      }
+      if (atk == null) {
+        const stEl = tr.querySelector('.c-stats, .sts');
+        const stTxt = txt(stEl);
+        const ma = /(?:watk|attack|att|攻击力?)\s*[:：]?\s*\+?(\d+)/i.exec(stTxt)
+          || /(\d+)\s*(?:watk|attack|att|攻击力?)(?![.\w])/i.exec(stTxt);
+        if (ma) atk = Number(ma[1]);
+      }
+      let key = [seller, loc, price].filter(Boolean).join('|');
+      if (!key) {
+        const clone = tr.cloneNode(true);
+        clone.querySelectorAll('.c-seen').forEach((n) => n.remove());
+        key = 'raw|' + norm(clone.textContent);
+      }
+      rows.push({
+        tr: tr, key: key, qty: qty, price: price, seller: seller, loc: loc, seen: seen,
+        ch: mCh, room: mRoom, x: mX, y: mY, sid: mSid, slots: slots, atk: atk,
+      });
+    }
+    return rows;
+  }
+
+  function getSignature() {
+    const chips = document.getElementById('mkChips');
+    const meta = document.getElementById('mkMeta');
+    let scope = '';
+    if (meta) {
+      const parts = norm(meta.textContent).split('·');
+      if (parts.length > 1) scope = parts[parts.length - 1].trim();
+    }
+    // 只取左侧筛选 chips，不要包含右侧的“排序 / 常见 30 天”控件
+    const left = chips ? chips.querySelector('.mk-fl') : null;
+    const chipTxt = left ? norm(left.textContent) : (chips ? norm(chips.textContent) : '');
+    const shape = chips ? (chips.getAttribute('data-shape') || '') : '';
+    return [getItemId(), scope, shape, chipTxt].join('||');
+  }
+
+  // ======================= 最近成交：合适的买入价 =======================
+  // 从最近成交列表（侧栏 #sdsList / 详情 #psList）的每行“单价”列读价格，
+  // 取第 25 百分位（偏低成交价）并向下取整，作为参考买入价；只读当前显示的成交，仅供参考。
+  function recentSalePrices(listEl, rowSel) {
+    const out = [];
+    if (!listEl) return out;
+    const rows = listEl.querySelectorAll(rowSel || '.sd-s, .ps-r');
+    for (const row of rows) {
+      const priceEl = row.querySelector('.r b') || row.querySelector('.ps-p b');
+      if (!priceEl) continue;
+      const p = parsePriceText(txt(priceEl));
+      if (p != null && isFinite(p) && p > 0) out.push(p);
+    }
+    return out;
+  }
+
+  function percentileSorted(sorted, q) {
+    if (!sorted.length) return null;
+    const pos = (sorted.length - 1) * q;
+    const lo = Math.floor(pos), hi = Math.ceil(pos);
+    return sorted[lo] + (sorted[hi] - sorted[lo]) * (pos - lo);
+  }
+
+  // 5k 盈利空间：按「合适的买入价」作为可卖出参考价，再减去 5,000 得到仍能赚 5k 的买入上限。
+  const BUY_PROFIT_MARGIN = 5000;
+
+  function calcSuitableBuyPrice(prices) {
+    const arr = [];
+    if (prices) {
+      for (const raw of prices) {
+        const n = (typeof raw === 'string') ? parsePriceText(raw) : Number(raw);
+        if (n != null && isFinite(n) && n > 0) arr.push(n);
+      }
+    }
+    if (!arr.length) return null;
+    arr.sort(function (a, b) { return a - b; });
+    const n = arr.length;
+    const p25 = percentileSorted(arr, 0.25);
+    const step = p25 >= 10000 ? 1000 : (p25 >= 1000 ? 100 : 1);
+    const price = Math.floor(p25 / step) * step || Math.min.apply(null, arr);
+    return {
+      price: price,
+      p25: p25,
+      median: percentileSorted(arr, 0.5),
+      n: n,
+      min: arr[0],
+      max: arr[n - 1],
+      step: step,
+      margin: BUY_PROFIT_MARGIN,
+      profitPrice: price > BUY_PROFIT_MARGIN ? price - BUY_PROFIT_MARGIN : null,
+    };
+  }
+
+  function fmtBuyPrice(v) {
+    return (v == null || !isFinite(Number(v))) ? '—' : fmtMesos(Number(v));
+  }
+
+  function buyPriceTitle(res, display) {
+    if (!res) return '合适的买入价：暂无成交数据（5k 盈利空间需先有成交价）';
+    const roundTxt = res.step === 1000 ? '1,000' : (res.step === 100 ? '100' : '1');
+    const base = '合适的买入价 ' + display + '：按下方最近 ' + res.n + ' 笔成交价的 25% 分位（偏低成交价，约四分之一成交不高于它）向下取整到 ' + roundTxt +
+      (res.n < 5 ? '；样本较少，仅供参考' : '') + '。';
+    const profit = res.profitPrice != null
+      ? '5k 盈利空间：按 ' + display + ' 卖出仍赚 5,000 的买入价为 ' + fmtBuyPrice(res.profitPrice) + '（' + display + ' − 5k）。'
+      : '5k 盈利空间：参考价不足 5k，留不出 5k 盈利空间。';
+    return base + profit + '仅为参考，不保证能成交。';
+  }
+
+  function makeBuyBox(doc, id) {
+    const box = doc.createElement('div');
+    box.className = 'mw-nm-buy';
+    box.id = id;
+    box.setAttribute('data-mw-nm-buy', '1');
+    box.setAttribute('role', 'note');
+    box.innerHTML = '<span class="mw-nm-buy-k">合适的买入价</span><b class="mw-nm-buy-v">—</b>' +
+      '<span class="mw-nm-buy-p"><span class="mw-nm-buy-pk">5k盈利空间</span><b class="mw-nm-buy-pv">—</b></span>';
+    return box;
+  }
+
+  function updateBuySource(host, listEl, rowSel, id) {
+    if (!host) return;
+    const doc = host.ownerDocument || document;
+    let box = host.querySelector(':scope > .mw-nm-buy');
+    if (!box) {
+      const old = doc.getElementById(id);
+      if (old) old.remove();
+      box = makeBuyBox(doc, id);
+      host.appendChild(box);
+    }
+    const res = calcSuitableBuyPrice(recentSalePrices(listEl, rowSel));
+    const display = fmtBuyPrice(res ? res.price : null);
+    const profitDisplay = fmtBuyPrice(res ? res.profitPrice : null);
+    const sig = [display, res ? res.n : 0, res ? Math.round(res.p25 * 100) : 0, res ? res.step : 0, profitDisplay].join('|');
+    if (box.getAttribute('data-sig') === sig) return;
+    box.setAttribute('data-sig', sig);
+    box.setAttribute('data-n', String(res ? res.n : 0));
+    box.setAttribute('data-p25', res ? String(Math.round(res.p25)) : '');
+    box.setAttribute('data-profit', res && res.profitPrice != null ? String(res.profitPrice) : '');
+    box.setAttribute('data-margin', String(res ? res.margin : 5000));
+    const val = box.querySelector('.mw-nm-buy-v');
+    if (val) val.textContent = display;
+    const pv = box.querySelector('.mw-nm-buy-pv');
+    if (pv) pv.textContent = profitDisplay;
+    const title = buyPriceTitle(res, display);
+    box.title = title;
+    box.setAttribute('aria-label', title);
+  }
+
+  // 侧栏“最近成交”标题右上角 + 物品详情“最近成交”标题右上角
+  function updateBuyPriceUI() {
+    const sideSec = document.querySelector('#mkSide .sd-sales');
+    if (sideSec) {
+      const head = sideSec.querySelector('.hp-h');
+      const list = sideSec.querySelector('#sdsList') || sideSec.querySelector('.hl');
+      if (head) updateBuySource(head, list, '.sd-s', 'mw-nm-buy-side');
+    }
+    const pSales = document.getElementById('pSales');
+    if (pSales) {
+      const head = pSales.querySelector('.ch');
+      const list = pSales.querySelector('#psList') || pSales.querySelector('.ps-list');
+      if (head) updateBuySource(head, list, '.ps-r', 'mw-nm-buy-detail');
+    }
+  }
+
+  let buyTimer = 0;
+  function scheduleBuyPriceUI() {
+    if (buyTimer) return;
+    buyTimer = setTimeout(function () {
+      buyTimer = 0;
+      try { updateBuyPriceUI(); } catch (e) { /* ignore */ }
+    }, 80);
+  }
+
+  function toCounts(rows) {
+    const m = new Map();
+    for (const r of rows) m.set(r.key, (m.get(r.key) || 0) + 1);
+    return m;
+  }
+
+  // 多重集合差集：同一卖家同房间同价的重复行也能正确识别“多出来的一条”
+  function diffNew(rows, prev) {
+    const used = new Map();
+    const added = [];
+    for (const r of rows) {
+      const n = (used.get(r.key) || 0) + 1;
+      used.set(r.key, n);
+      if (n > (prev.get(r.key) || 0)) added.push(r);
+    }
+    return added;
+  }
+
+  // ======================= 物品标签页（多物品监控） =======================
+  // 优先用站点自己的标签页 API（window.MW.tabs），拿不到时回退到解析标签栏 DOM。
+  function getOpenItemTabs() {
+    const out = [];
+    const seen = new Set();
+    try {
+      const tabs = pageWin().MW && pageWin().MW.tabs;
+      if (tabs && typeof tabs.list === 'function') {
+        const activeKey = (typeof tabs.active === 'function') ? tabs.active() : null;
+        const list = tabs.list() || [];
+        for (const t of list) {
+          if (!t || t.item == null) continue; // 跳过“市场”等非物品标签
+          const id = String(t.item);
+          if (seen.has(id)) continue;
+          seen.add(id);
+          const nm = safeGet(function () {
+            return (typeof ITEM !== 'undefined' && ITEM[t.item] && ITEM[t.item].name) || '';
+          }, '');
+          out.push({
+            id: id,
+            name: nm || t.nm || t.name || ('物品 ' + id),
+            key: t.k,
+            active: activeKey != null && t.k === activeKey,
+          });
+        }
+        if (out.length) return out;
+      }
+    } catch (e) { /* 回退到 DOM */ }
+
+    try {
+      document.querySelectorAll('#mwTabs .mwt').forEach(function (el) {
+        const img = el.querySelector('.mwt-i img');
+        const src = img ? (img.getAttribute('src') || '') : '';
+        const m = /(\d{3,8})\.(?:png|webp|jpg)/i.exec(src);
+        if (!m) return;
+        const id = m[1];
+        if (seen.has(id)) return;
+        seen.add(id);
+        out.push({
+          id: id,
+          name: txt(el.querySelector('.mwt-n')) || el.getAttribute('title') || ('物品 ' + id),
+          key: null,
+          active: el.classList.contains('on') || el.getAttribute('aria-selected') === 'true',
+        });
+      });
+    } catch (e) { /* ignore */ }
+    return out;
+  }
+
+  // 物品名解析：优先站点 ITEM 数据，其次接口返回的 items 映射 / 标签页名称，最后回退“物品 ID”
+  function resolveItemName(id) {
+    const sid = String(id);
+    let nm = safeGet(function () {
+      return (typeof ITEM !== 'undefined' && ITEM[sid] && ITEM[sid].name) || '';
+    }, '');
+    if (!nm) nm = state.itemNames.get(sid) || '';
+    if (!nm) {
+      const t = getOpenItemTabs().find(function (x) { return x.id === sid; });
+      if (t && t.name && t.name.indexOf('物品 ') !== 0) nm = t.name;
+    }
+    return nm || ('物品 ' + sid);
+  }
+
+  function saveManualIds() {
+    try { localStorage.setItem(LS_IDS, JSON.stringify(state.manualIds)); } catch (e) { /* ignore */ }
+  }
+
+  // 从输入里解析物品 ID：纯数字，或包含 item=ID / icons/ID.png 的链接/文本
+  function parseItemId(raw) {
+    const s = String(raw == null ? '' : raw).trim();
+    if (!s) return '';
+    if (/^\d+$/.test(s)) return /^\d{3,8}$/.test(s) ? s : '';
+    const m = /(?:item[=\/]|items\/|icons\/)?(\d{3,8})(?:\.(?:png|webp|jpg))?/i.exec(s);
+    return m ? m[1] : '';
+  }
+
+  function addManualItem(raw) {
+    const id = parseItemId(raw);
+    if (!id) {
+      setMsg('请输入物品 ID（3–8 位数字，例如 2000000），也可以粘贴物品链接。');
+      updateUI();
+      return null;
+    }
+    if (state.manualIds.indexOf(id) !== -1) {
+      setMsg('物品 ' + id + '（' + resolveItemName(id) + '）已经在监控列表里了。');
+      updateUI();
+      return null;
+    }
+    if (state.manualIds.length >= CFG.maxManual) {
+      setMsg('手动监控列表最多 ' + CFG.maxManual + ' 个物品，请先移除一些。');
+      updateUI();
+      return null;
+    }
+    state.manualIds.push(id);
+    saveManualIds();
+    setMsg('已添加物品 ' + id + '（' + resolveItemName(id) + '）' +
+      (state.enabled ? '，正在获取它在售列表…' : '，开启监控后生效。'));
+    updateUI();
+    if (state.enabled) tick(); // 立即记录该物品的基线（首次只记基线，不会误报）
+    return id;
+  }
+
+  function removeManualItem(id) {
+    const sid = String(id);
+    const i = state.manualIds.indexOf(sid);
+    if (i === -1) return false;
+    state.manualIds.splice(i, 1);
+    saveManualIds();
+    state.itemBaselines.delete(sid);
+    state.itemStatus.delete(sid);
+    setMsg('已移除物品 ' + sid + '（' + resolveItemName(sid) + '）。');
+    updateUI();
+    return true;
+  }
+
+  // 所有已打开的物品标签页（标签页接口取不到时回退 DOM；当前物品页没在标签栏里也补上）
+  function getAllOpenTabs() {
+    const tabs = getOpenItemTabs();
+    const activeId = getItemId();
+    const activeName = getItemName();
+    if (activeId && !tabs.some(function (t) { return t.id === activeId; })) {
+      tabs.unshift({ id: activeId, name: activeName, key: null, active: true });
+    }
+    return tabs;
+  }
+
+  // 某个标签页是否被勾选监控：有记录按记录，没记录按默认值
+  function tabChecked(id) {
+    const sid = String(id);
+    return state.tabSel.has(sid) ? !!state.tabSel.get(sid) : !!state.tabDefault;
+  }
+
+  function saveTabSel() {
+    try {
+      const map = {};
+      for (const [k, v] of state.tabSel) map[k] = !!v;
+      localStorage.setItem(LS_TABSEL, JSON.stringify({ def: !!state.tabDefault, map: map }));
+    } catch (e) { /* ignore */ }
+  }
+
+  function loadTabSel() {
+    try {
+      const raw = localStorage.getItem(LS_TABSEL);
+      if (raw) {
+        const o = JSON.parse(raw);
+        if (o && typeof o === 'object') {
+          state.tabDefault = !!o.def;
+          state.tabSel = new Map();
+          if (o.map && typeof o.map === 'object') {
+            for (const k in o.map) {
+              if (Object.prototype.hasOwnProperty.call(o.map, k)) state.tabSel.set(String(k), !!o.map[k]);
+            }
+          }
+          return;
+        }
+      }
+    } catch (e) { /* ignore */ }
+    // 旧版本迁移：以前取消勾选“同时监控所有已打开标签页”的用户，默认不勾选任何标签
+    try { state.tabDefault = localStorage.getItem(LS_ALL) !== '0'; } catch (e) { state.tabDefault = true; }
+  }
+
+  // 新打开标签页的默认勾选状态：如果当前打开的标签页全部被勾选（例如刚点过“全选”），
+  // 新标签也默认勾选；只要用户取消勾选过任意一个（处于“挑着监控”的状态），新标签默认不勾选，等用户自己勾。
+  function syncTabDefault() {
+    const tabs = getAllOpenTabs();
+    state.tabDefault = tabs.length > 0 && tabs.every(function (t) { return tabChecked(t.id); });
+  }
+
+  // 当前打开标签页 + 勾选状态的签名（用于界面刷新）
+  function openTabsSig() {
+    return getAllOpenTabs().map(function (t) {
+      return t.id + ':' + t.name + ':' + (t.active ? 'a' : '') + (tabChecked(t.id) ? '1' : '0');
+    }).join('|');
+  }
+
+  // 勾选/取消勾选某个标签页
+  function setTabChecked(id, on) {
+    const sid = String(id);
+    // 先把其它还没单独记录过的标签页按当前默认状态固定下来，
+    // 否则改了默认值后它们会跟着一起变
+    for (const t of getAllOpenTabs()) {
+      if (!state.tabSel.has(t.id)) state.tabSel.set(t.id, state.tabDefault);
+    }
+    state.tabSel.set(sid, !!on);
+    syncTabDefault();
+    saveTabSel();
+    if (state.enabled) tick();
+    updateUI();
+  }
+
+  function setAllTabs(on) {
+    for (const t of getAllOpenTabs()) state.tabSel.set(t.id, !!on);
+    state.tabDefault = !!on;
+    saveTabSel();
+    if (state.enabled) tick();
+    updateUI();
+  }
+
+  // 监控列表 = 已勾选的标签页物品 + 手动添加的物品 ID（手动添加的始终监控）
+  function getMonitoredItems() {
+    const tabs = getAllOpenTabs();
+    const list = tabs.filter(function (t) { return tabChecked(t.id); }).slice(0, CFG.maxItems);
+    const have = new Set(list.map(function (t) { return t.id; }));
+    for (const id of state.manualIds) {
+      const sid = String(id);
+      if (have.has(sid)) continue;
+      have.add(sid);
+      list.push({ id: sid, name: resolveItemName(sid), key: null, active: false, manual: true });
+    }
+    return list;
+  }
+
+  function activateItemTab(id) {
+    try {
+      const tabs = pageWin().MW && pageWin().MW.tabs;
+      if (tabs && typeof tabs.list === 'function' && typeof tabs.activate === 'function') {
+        const t = (tabs.list() || []).find(function (x) { return x && String(x.item) === String(id); });
+        if (t && t.k) { tabs.activate(t.k); return true; }
+      }
+    } catch (e) { /* ignore */ }
+    try {
+      const els = document.querySelectorAll('#mwTabs .mwt');
+      for (const el of els) {
+        const img = el.querySelector('.mwt-i img');
+        if (img && (img.getAttribute('src') || '').indexOf('/' + id + '.') !== -1) {
+          el.click();
+          return true;
+        }
+      }
+    } catch (e) { /* ignore */ }
+    try {
+      const w = pageWin();
+      if (typeof w.pickItem === 'function') { w.pickItem(Number(id)); return true; }
+      if (typeof pickItem === 'function') { pickItem(Number(id)); return true; }
+    } catch (e) { /* ignore */ }
+    return false;
+  }
+
+  // ======================= 排序 / 刷新当前表格 =======================
+  // 让“出现”列处于降序（最新在前）。如果当前不是降序，就点击该列；
+  // 已经是降序时不盲目单击（单击会变成升序），由强制刷新来拉取最新数据。
+  async function ensureSeenDesc() {
+    const tbl = getTable();
+    if (!tbl) return { ok: false, why: 'no-table' };
+    let btn = getSeenBtn(tbl);
+    if (!btn) return { ok: false, why: 'no-sort-btn' };
+    if (isSeenDesc(btn)) return { ok: true, clicked: false };
+    btn.click();
+    await sleep(CFG.reloadWaitMs);
+    btn = getSeenBtn();
+    if (btn && !isSeenDesc(btn)) {
+      btn.click();
+      await sleep(CFG.reloadWaitMs);
+    }
+    return { ok: isSeenDesc(getSeenBtn()), clicked: true, why: isSeenDesc(getSeenBtn()) ? '' : 'sort-failed' };
+  }
+
+  async function waitForListIdle(maxMs) {
+    const t0 = Date.now();
+    while (Date.now() - t0 < maxMs) {
+      const loading = safeGet(() => (typeof MK !== 'undefined' && MK && MK.loading), false);
+      if (!loading) return;
+      await sleep(120);
+    }
+  }
+
+  // 站点的自动刷新在标签页隐藏时会直接 return（见 app.js 的 15 秒循环），
+  // 所以这里主动调用站点自己的加载函数，让后台标签页也能拿到最新挂单。
+  async function forceReload() {
+    const sel = safeGet(() => (typeof SEL !== 'undefined' ? SEL : null), null);
+    if (sel == null) return { ok: false, why: 'no-item' };
+
+    // 尽量回到第 0 页：新上架只会出现在最新一页
+    safeGet(() => {
+      if (typeof MK !== 'undefined' && MK && typeof MK === 'object' && MK.page) MK.page = 0;
+    }, null);
+
+    let firstErr = null;
+
+    // 首选：站点自己的物品列表加载函数（与点击“出现”列后触发的请求一致）
+    try {
+      if (typeof mkItemLoad === 'function') {
+        const p = mkItemLoad(sel);
+        if (p && typeof p.then === 'function') {
+          await p;
+          return { ok: true, via: 'mkItemLoad' };
+        }
+      }
+    } catch (e) {
+      firstErr = e;
+      // mkItemLoad 失败时只抛 “item page”，真正原因在 MK.err 里
+      const mkErr = safeGet(function () {
+        if (typeof MK === 'undefined' || !MK || !MK.err) return '';
+        return MK.err.message || String(MK.err);
+      }, '');
+      if (mkErr) firstErr = new Error(mkErr);
+    }
+
+    // 回退：直接拉取全频道在售数据并重绘
+    try {
+      const live = getLive();
+      if (live && typeof live.loadAll === 'function') {
+        await live.loadAll(sel);
+        const w = pageWin();
+        if (typeof w.renderFocus === 'function') w.renderFocus();
+        else if (typeof renderFocus === 'function') renderFocus();
+        return { ok: true, via: 'LIVE.loadAll' };
+      }
+    } catch (e) {
+      return { ok: false, why: (e && e.message) ? e.message : String(e) };
+    }
+
+    return { ok: false, why: (firstErr && firstErr.message) ? firstErr.message : 'no-api' };
+  }
+
+  // ======================= 多物品：直接读取 /browse 数据 =======================
+  // 读取店铺字段：兼容 live.browse 转换后的对象 { ch, r, owner, title, seenAt, x, y } 和原始 stores 元组 [ch, r, kind, owner, title, seenAt, x, y, lc]
+  function storeAttr(st, raw, key, idx) {
+    const pick = function (o) {
+      if (!o) return undefined;
+      if (Array.isArray(o)) { const v = idx >= 0 ? o[idx] : undefined; return (v == null || v === '') ? undefined : v; }
+      const v = o[key];
+      return (v == null || v === '') ? undefined : v;
+    };
+    const v = pick(st);
+    return v !== undefined ? v : pick(raw);
+  }
+
+  // 返回该物品“所有频道、未筛选、按出现降序”的第 0 页挂单（带店铺房间 / 坐标，供位置小地图使用）。
+  // 不依赖当前页面显示的是哪个物品，也不依赖表格是否可见。
+  async function fetchItemRows(id) {
+    const live = getLive();
+    if (!live || typeof live.browse !== 'function') throw new Error('页面数据接口不可用');
+    const resp = await live.browse({ item: (Number(id) || id), sort: 'seen', dir: 'desc', page: 0 });
+    // 接口返回里带 items: { id: 名称 }，顺手缓存物品名（手动添加的 ID 也能显示名字）
+    const itemsMap = resp && resp.items;
+    if (itemsMap && typeof itemsMap === 'object') {
+      for (const k in itemsMap) {
+        if (Object.prototype.hasOwnProperty.call(itemsMap, k) && itemsMap[k]) {
+          state.itemNames.set(String(k), String(itemsMap[k]));
+        }
+      }
+    }
+    const stores = (resp && resp.stores) || {};
+    const rows = Array.isArray(resp && resp.rows) ? resp.rows : [];
+    const out = [];
+    for (const row of rows) {
+      if (!row) continue;
+      const rawStore = stores[row.store] || stores[row.sid] || null;
+      const st = row.s || rawStore || null;
+      if (!st && row.ch == null) continue;
+      const seller = (st && st.owner) || storeAttr(st, rawStore, 'owner', 3) || ('商店 ' + (row.store || '?'));
+      const ch = row.ch != null ? row.ch : storeAttr(st, rawStore, 'ch', 0);
+      const room = row.r != null ? row.r : storeAttr(st, rawStore, 'r', 1);
+      const per = Number(row.per) || 1;
+      const price = Number(row.price) || 0;
+      const bundles = Number(row.bundles) || 1;
+      const unit = per > 0 ? price / per : price;
+      const qty = Math.max(1, Math.round(bundles * per));
+      const listed = Number(row.listed) || 0;
+      const seenAt = Number(storeAttr(st, rawStore, 'seenAt', 5)) || 0;
+      // 店铺坐标（房间小地图上的位置）：优先 live.browse 的 row.s.x/y，其次原始 stores 元组下标 6/7、row.x/y
+      const rawX = storeAttr(st, rawStore, 'x', 6);
+      const rawY = storeAttr(st, rawStore, 'y', 7);
+      const x = (rawX !== undefined && isFinite(Number(rawX))) ? Number(rawX) : (row.x != null && row.x !== '' && isFinite(Number(row.x)) ? Number(row.x) : null);
+      const y = (rawY !== undefined && isFinite(Number(rawY))) ? Number(rawY) : (row.y != null && row.y !== '' && isFinite(Number(row.y)) ? Number(row.y) : null);
+      const sid = (st && !Array.isArray(st) && st.id != null && st.id !== '') ? st.id : (row.store != null ? row.store : (row.sid != null ? row.sid : null));
+      const title = storeAttr(st, rawStore, 'title', 4) || '';
+      const loc = [
+        ch != null ? ch + '频道' : '',
+        room != null ? room + '号房间' : '',
+      ].filter(Boolean).join(' · ');
+      // 装备类物品同一卖家同价可能有不同属性的多条挂单，属性也计入 key
+      const statsKey = row.stats ? JSON.stringify(row.stats) : '';
+      const key = [seller, (ch != null ? ch : '') + '-' + (room != null ? room : ''), price + '/' + per, statsKey].join('|');
+      // 装备的剩余可升级次数（站点 stats.slots；非装备/无该字段为 null）
+      const rawSlots = row.stats && row.stats.slots;
+      const slots = (rawSlots != null && rawSlots !== '' && isFinite(Number(rawSlots))) ? Number(rawSlots) : null;
+      // 装备攻击力（stats.watk / stats.matk 取大者；非装备/无该字段为 null）
+      const atk = atkFromStats(row.stats);
+      out.push({
+        key: key, seller: seller, loc: loc, unit: unit, per: per, qty: qty, listed: listed, seenAt: seenAt,
+        ch: ch != null ? ch : null, room: room != null ? room : null, x: x, y: y,
+        slots: slots, atk: atk,
+        sid: sid, owner: seller, title: title, itemId: String(id),
+      });
+    }
+    return out;
+  }
+
+  async function checkItem(item, nowSec) {
+    const rows = await fetchItemRows(item.id);
+    // 手动添加的物品可能一开始只有 ID，拿到接口名称后补上（通知标题会用到）
+    if (item.name && item.name.indexOf('物品 ') === 0) {
+      const nm2 = state.itemNames.get(String(item.id));
+      if (nm2) item.name = nm2;
+    }
+    const counts = toCounts(rows);
+    const prev = state.itemBaselines.get(item.id);
+    if (!prev) {
+      state.itemBaselines.set(item.id, counts);
+      return { first: true, added: [], count: rows.length };
+    }
+    const rawAdded = diffNew(rows, prev);
+    state.itemBaselines.set(item.id, counts);
+    // 分页/重排可能把原本在后面的旧挂单带进当前页；只对“最近出现/上架”的行发通知。
+    // 站点“出现”列按商店的 seenAt 排序，row.listed 是挂单上架时间：两者任一在阈值内就算新。
+    const added = rawAdded.filter(function (r) {
+      const times = [r.listed, r.seenAt].filter(function (t) { return t > 0; });
+      if (!times.length) return true;
+      const newest = Math.max.apply(null, times);
+      return ((nowSec - newest) / 60) <= CFG.maxNewAgeMin;
+    });
+    return { first: false, added: added, count: rows.length };
+  }
+
+  // ======================= 浏览器通知 =======================
+  function iconUrl() {
+    return location.origin + '/icon-180.png';
+  }
+
+  function permissionHint() {
+    if (state.notifState === 'denied') return '通知被浏览器禁止：点击地址栏左侧的网站设置图标 → 通知 → 允许，然后刷新页面。';
+    if (state.notifState === 'unsupported') return '当前浏览器不支持网页通知。';
+    if (state.notifState === 'default') return '通知尚未授权：点「测试通知」并在弹窗里选择“允许”。';
+    return '';
+  }
+
+  function withPermHint(s) {
+    const h = permissionHint();
+    return h ? s + ' ' + h : s;
+  }
+
+  async function ensurePermission() {
+    if (!('Notification' in window)) {
+      state.notifState = 'unsupported';
+      return 'unsupported';
+    }
+    try {
+      if (Notification.permission === 'granted') {
+        state.notifState = 'granted';
+        return 'granted';
+      }
+      if (Notification.permission === 'denied') {
+        state.notifState = 'denied';
+        return 'denied';
+      }
+      const p = await Notification.requestPermission();
+      state.notifState = p;
+      return p;
+    } catch (e) {
+      state.notifState = Notification.permission || 'default';
+      return state.notifState;
+    }
+  }
+
+  // ======================= 通知提示音 =======================
+  let audioCtx = null;      // 复用的 WebAudio 上下文（浏览器要求先有用户交互才允许出声）
+  let soundLastAt = 0;      // 上次响铃时间（同一批多条通知只响一次）
+
+  function ensureAudio() {
+    if (!state.soundOn) return null;
+    try {
+      if (!audioCtx) {
+        const AC = window.AudioContext || window.webkitAudioContext;
+        if (!AC) return null;
+        audioCtx = new AC();
+      }
+      if (audioCtx.state === 'suspended' && audioCtx.resume) {
+        const p = audioCtx.resume();
+        if (p && p.catch) p.catch(function () { /* 等用户交互后再恢复 */ });
+      }
+      return audioCtx;
+    } catch (e) { return null; }
+  }
+
+  // 用 WebAudio 合成两声「叮咚」提示音（不依赖外部音频文件；1.2 秒内连续通知只响一次）
+  function playNotifySound() {
+    if (!state.soundOn) return false;
+    const now = Date.now();
+    if (now - soundLastAt < 1200) return false;
+    const ac = ensureAudio();
+    if (!ac) return false;
+    try {
+      const t0 = ac.currentTime + 0.02;
+      [[880, 0, 0.5], [1318.5, 0.15, 0.62]].forEach(function (n) {
+        const t = t0 + n[1];
+        const osc = ac.createOscillator();
+        const g = ac.createGain();
+        osc.type = 'sine';
+        osc.frequency.setValueAtTime(n[0], t);
+        g.gain.setValueAtTime(0.0001, t);
+        g.gain.exponentialRampToValueAtTime(0.24, t + 0.015);
+        g.gain.exponentialRampToValueAtTime(0.0001, t + n[2]);
+        osc.connect(g);
+        g.connect(ac.destination);
+        osc.start(t);
+        osc.stop(t + n[2] + 0.05);
+      });
+      soundLastAt = now;
+      return true;
+    } catch (e) { return false; }
+  }
+
+  function syncSoundUI() {
+    if (!panel) return;
+    const b = panel.querySelector('[data-act="sound"]');
+    if (!b) return;
+    b.classList.toggle('off', !state.soundOn);
+    b.setAttribute('aria-pressed', state.soundOn ? 'true' : 'false');
+    b.setAttribute('aria-label', state.soundOn ? '通知提示音已开启（点击静音）' : '通知提示音已关闭（点击开启）');
+    b.title = state.soundOn ? '通知提示音：开（点击静音）' : '通知提示音：关（点击开启）';
+  }
+
+  function setSound(on, preview) {
+    state.soundOn = !!on;
+    try {
+      if (state.soundOn) localStorage.removeItem(LS_SOUND);
+      else localStorage.setItem(LS_SOUND, '0');
+    } catch (e) { /* ignore */ }
+    syncSoundUI();
+    if (state.soundOn && preview) { soundLastAt = 0; playNotifySound(); }
+    return state.soundOn;
+  }
+
+  function loadSound() {
+    state.soundOn = true;
+    try { if (localStorage.getItem(LS_SOUND) === '0') state.soundOn = false; } catch (e) { /* ignore */ }
+  }
+
+  function showNotification(title, options, onClick) {
+    if (!('Notification' in window) || Notification.permission !== 'granted') return false;
+    try {
+      const n = new Notification(title, options);
+      playNotifySound();
+      n.onclick = function () {
+        try { window.focus(); n.close(); } catch (e) { /* ignore */ }
+        if (typeof onClick === 'function') {
+          try { onClick(); } catch (e) { /* ignore */ }
+        }
+      };
+      return true;
+    } catch (e) {
+      return false;
+    }
+  }
+
+  // ======================= 新上架位置图（房间小地图 + 店铺坐标红点） =======================
+  // 站点原生的房间小地图：/art/minimap/room{r}.webp（房间 1–20）；坐标换算与站点 minimap.js 一致。
+  function roomMapUrl(r) {
+    const n = Number(r);
+    if (!(n >= 1 && n <= 20)) return '';
+    return ROOM_MAP_BASE + n + '.webp';
+  }
+
+  // 不同房间组的坐标范围 [minX, minY, maxX, maxY]（与站点 minimap.js 的 v() 一致）
+  function roomBounds(r) {
+    const n = Number(r);
+    return (n <= 6 || (n >= 13 && n <= 16)) ? ROOM_BOUNDS_MAIN : ROOM_BOUNDS_ALT;
+  }
+
+  // 把店铺坐标 (x, y) 换算成小地图上的百分比位置（红点）；房间非法或坐标缺失返回 null
+  function roomDotPct(r, x, y) {
+    const n = Number(r);
+    if (!(n >= 1 && n <= 20)) return null;
+    if (x == null || x === '' || y == null || y === '') return null;
+    const nx = Number(x), ny = Number(y);
+    if (!isFinite(nx) || !isFinite(ny)) return null;
+    const b = roomBounds(n);
+    const pct = function (v, lo, hi) {
+      return Number(Math.max(ROOM_DOT_EDGE, Math.min(100 - ROOM_DOT_EDGE, (v - lo) / (hi - lo) * 100)).toFixed(1));
+    };
+    return {
+      left: pct(nx, b[0], b[2]),
+      top: pct(ny - ROOM_DOT_PAD_Y, b[1], b[3]),
+    };
+  }
+
+  // 生成一张房间小地图（面板卡片 / 放大弹窗共用）；有坐标时用红点标出店铺位置
+  function makeMapFigure(rec, opts) {
+    opts = opts || {};
+    const fig = document.createElement('figure');
+    fig.className = 'mw-nm-mmap' + (opts.small ? ' sm' : '') + (opts.big ? ' big' : '');
+    const room = rec ? rec.room : null;
+    const url = roomMapUrl(room);
+    if (!url) {
+      const ph = document.createElement('div');
+      ph.className = 'mw-nm-mmap-none';
+      ph.textContent = (rec && rec.loc) ? String(rec.loc) : '暂无房间位置图';
+      fig.appendChild(ph);
+      return fig;
+    }
+    const b = roomBounds(room);
+    const pic = document.createElement('div');
+    pic.className = 'mw-nm-mmap-pic';
+    pic.style.aspectRatio = (b[2] - b[0]) + ' / ' + (b[3] - b[1]);
+    const img = document.createElement('img');
+    img.src = (location.origin && location.origin !== 'null' ? location.origin : '') + url;
+    img.alt = '房间 ' + Number(room) + ' 地图';
+    img.loading = 'lazy';
+    img.decoding = 'async';
+    img.draggable = false;
+    pic.appendChild(img);
+    const dot = roomDotPct(room, rec ? rec.x : null, rec ? rec.y : null);
+    if (dot) {
+      const d = document.createElement('i');
+      d.className = 'mw-nm-mmap-dot';
+      d.style.left = dot.left + '%';
+      d.style.top = dot.top + '%';
+      d.title = '店铺位置';
+      pic.appendChild(d);
+    }
+    fig.appendChild(pic);
+    return fig;
+  }
+
+  function alertPriceText(a) {
+    return fmtMesos(Number(a.unit) || 0) + (Number(a.per) > 1 ? '/个' : '');
+  }
+  function alertQtyText(a) {
+    return (Number(a.qty) > 1 || Number(a.per) > 1) ? (Number(a.qty) + '个') : '';
+  }
+  function alertPrice(a) {
+    return a.priceText ? String(a.priceText) : alertPriceText(a);
+  }
+  function alertQty(a) {
+    return a.qtyText != null && a.qtyText !== '' ? String(a.qtyText) : alertQtyText(a);
+  }
+  // 装备剩余可升级次数（非装备返回空）
+  function alertSlotsText(a) {
+    return (a && a.slots != null && isFinite(Number(a.slots))) ? ('可升级 ' + Number(a.slots) + ' 次') : '';
+  }
+  // 装备攻击力（非装备返回空）
+  function alertAtkText(a) {
+    return (a && a.atk != null && isFinite(Number(a.atk))) ? ('攻击 ' + Number(a.atk)) : '';
+  }
+  function alertRoomText(a) {
+    const parts = [];
+    if (a.ch != null && a.ch !== '') parts.push(a.ch + '频道');
+    if (a.room != null && a.room !== '') parts.push(a.room + '号房间');
+    return parts.join(' · ') || a.loc || '';
+  }
+
+  // 把一条新上架挂单转成位置卡片记录（主路径：接口数据带店铺坐标 x/y）
+  function makeAlert(itemId, itemName, r, opts) {
+    opts = opts || {};
+    // DOM 回退时可能拿不到 data-mmap-*，从“11频道 · 14号房间”文本里兜底解析频道/房间
+    let ch = r.ch != null && r.ch !== '' ? r.ch : null;
+    let room = r.room != null && r.room !== '' ? r.room : null;
+    if (r.loc) {
+      if (ch == null) { const mc = /(\d+)\s*频道/.exec(r.loc); if (mc) ch = Number(mc[1]); }
+      if (room == null) { const mr = /(\d+)\s*号房间/.exec(r.loc); if (mr) room = Number(mr[1]); }
+    }
+    const out = {
+      uid: 'a' + (++state.alertSeq),
+      itemId: String(itemId == null ? '' : itemId),
+      itemName: itemName || '',
+      seller: r.seller || '未知卖家',
+      unit: Number(r.unit) || 0,
+      per: Number(r.per) || 1,
+      qty: Number(r.qty) || 1,
+      ch: ch,
+      room: room,
+      loc: r.loc || '',
+      x: r.x != null && r.x !== '' ? r.x : null,
+      y: r.y != null && r.y !== '' ? r.y : null,
+      slots: (r.slots != null && r.slots !== '' && isFinite(Number(r.slots))) ? Number(r.slots) : null,
+      atk: (r.atk != null && r.atk !== '' && isFinite(Number(r.atk))) ? Number(r.atk) : null,
+      sid: r.sid != null && r.sid !== '' ? r.sid : null,
+      owner: r.owner || r.seller || '',
+      title: r.title || '',
+      seenAt: r.seenAt != null ? r.seenAt : null,
+      at: opts.at || Date.now(),
+    };
+    const pt = opts.priceText || r.priceText;
+    const qt = opts.qtyText || r.qtyText;
+    if (pt) out.priceText = String(pt);
+    if (qt) out.qtyText = String(qt);
+    return out;
+  }
+
+  // 最近通知过的新上架位置（最新的在最前，最多保留 CFG.maxAlerts 条）
+  function pushAlerts(recs) {
+    if (!recs || !recs.length) return;
+    const normed = recs.map(normAlertRec).filter(Boolean);
+    state.alerts = normed.concat(state.alerts).slice(0, CFG.maxAlerts);
+    pushHistory(normed);
+    updateUI();
+  }
+
+  function clearAlerts() {
+    state.alerts = [];
+    updateUI();
+  }
+
+  // ======================= 推送历史（所有被通知过的新上架，持久化在 localStorage） =======================
+  // 规范化一条历史/位置记录（从 LS 恢复或新推送时都走这里，坏字段回退默认值）
+  function normAlertRec(a) {
+    if (!a || typeof a !== 'object') return null;
+    const out = Object.assign({}, a);
+    ['itemId', 'itemName', 'seller', 'loc', 'owner', 'title', 'sid', 'priceText', 'qtyText'].forEach(function (k) {
+      if (out[k] != null) out[k] = String(out[k]); else delete out[k];
+    });
+    out.seller = out.seller || '未知卖家';
+    out.unit = isFinite(Number(out.unit)) ? Number(out.unit) : 0;
+    out.per = isFinite(Number(out.per)) && Number(out.per) > 0 ? Number(out.per) : 1;
+    out.qty = isFinite(Number(out.qty)) && Number(out.qty) > 0 ? Number(out.qty) : 1;
+    out.at = isFinite(Number(out.at)) && Number(out.at) > 0 ? Number(out.at) : Date.now();
+    ['ch', 'room', 'x', 'y', 'seenAt', 'slots', 'atk'].forEach(function (k) {
+      const v = out[k];
+      out[k] = (v == null || v === '' || !isFinite(Number(v))) ? null : Number(v);
+    });
+    out.uid = (out.uid != null && out.uid !== '') ? String(out.uid) : ('h' + out.at.toString(36) + Math.floor(Math.random() * 1e6).toString(36));
+    return out;
+  }
+
+  function saveHistory() {
+    try {
+      if (state.history.length) localStorage.setItem(LS_HISTORY, JSON.stringify(state.history));
+      else localStorage.removeItem(LS_HISTORY);
+    } catch (e) { /* ignore */ }
+  }
+
+  function loadHistory() {
+    state.history = [];
+    try {
+      const raw = localStorage.getItem(LS_HISTORY);
+      if (!raw) return;
+      const arr = JSON.parse(raw);
+      if (!Array.isArray(arr)) return;
+      const seen = new Set();
+      const out = [];
+      for (const item of arr) {
+        const rec = normAlertRec(item);
+        if (!rec) continue;
+        let uid = rec.uid;
+        while (seen.has(uid)) uid = 'h' + Date.now().toString(36) + Math.floor(Math.random() * 1e6).toString(36);
+        rec.uid = uid;
+        seen.add(uid);
+        out.push(rec);
+        if (out.length >= CFG.maxHistory) break;
+      }
+      state.history = out;
+      // 接着历史里最大的 a{n} 编号继续，避免刷新后新记录 uid 撞旧记录
+      let mx = state.alertSeq;
+      out.forEach(function (a) { const m = /^a(\d+)$/.exec(a.uid); if (m) mx = Math.max(mx, Number(m[1])); });
+      state.alertSeq = mx;
+    } catch (e) { state.history = []; }
+  }
+
+  function pushHistory(recs) {
+    if (!recs || !recs.length) return;
+    const seen = new Set(state.history.map(function (a) { return a.uid; }));
+    const fresh = [];
+    recs.forEach(function (r) {
+      const rec = normAlertRec(r);
+      if (!rec || seen.has(rec.uid)) return;
+      seen.add(rec.uid);
+      fresh.push(rec);
+    });
+    if (!fresh.length) return;
+    state.history = fresh.concat(state.history).slice(0, CFG.maxHistory);
+    saveHistory();
+  }
+
+  function clearHistory() {
+    state.history = [];
+    saveHistory();
+    updateUI();
+  }
+
+  // 历史列表里的时间：今天显示 HH:MM，跨天显示 MM-DD HH:MM
+  function fmtWhen(ts) {
+    const d = new Date(Number(ts) || 0);
+    const now = new Date();
+    const hm = pad2(d.getHours()) + ':' + pad2(d.getMinutes());
+    if (d.getFullYear() === now.getFullYear() && d.getMonth() === now.getMonth() && d.getDate() === now.getDate()) return hm;
+    return pad2(d.getMonth() + 1) + '-' + pad2(d.getDate()) + ' ' + hm;
+  }
+
+  // 面板「新上架位置」里的一张卡片（缩略地图 + 卖家/物品/价格/房间）
+  function makeAlertCard(a) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'mw-nm-loccard';
+    btn.setAttribute('data-act', 'openLoc');
+    btn.setAttribute('data-uid', a.uid);
+    btn.title = '点击查看大图位置';
+    btn.appendChild(makeMapFigure(a, { small: true }));
+    const info = document.createElement('span');
+    info.className = 'mw-nm-locinfo';
+    const l1 = document.createElement('b');
+    l1.className = 'mw-nm-locseller';
+    l1.textContent = a.seller;
+    const l2 = document.createElement('span');
+    l2.className = 'mw-nm-locitem';
+    l2.textContent = (a.itemName ? a.itemName + ' · ' : '') + alertPrice(a) + (alertQty(a) ? ' × ' + alertQty(a) : '');
+    const l3 = document.createElement('span');
+    l3.className = 'mw-nm-locwhere';
+    l3.textContent = [alertRoomText(a), agoText(a.seenAt ? Number(a.seenAt) : Math.floor(a.at / 1000))].filter(Boolean).join(' · ');
+    info.appendChild(l1);
+    info.appendChild(l2);
+    info.appendChild(l3);
+    btn.appendChild(info);
+    return btn;
+  }
+
+  // ======================= 位置弹窗（当前位置图 / 推送历史） =======================
+  let locPopRecs = [];     // 当前详情弹窗里的记录（「在原站打开这家店」按 data-idx 取）
+
+  // 位置弹窗里的一张位置大图卡片（房间地图 + 红点 + 卖家/物品/价格×数量/房间/时间 + 原站打开）
+  function makeBigLocCard(a, i, many) {
+    const doc = document;
+    const card = doc.createElement('div');
+    card.className = 'mw-nm-locbig' + (many ? ' many' : '');
+    card.setAttribute('data-uid', a.uid || '');
+    card.appendChild(makeMapFigure(a, { big: true }));
+    const info = doc.createElement('div');
+    info.className = 'mw-nm-locbig-info';
+    const nm = doc.createElement('div');
+    nm.className = 'mw-nm-locbig-name';
+    nm.textContent = a.itemName || '物品';
+    const sell = doc.createElement('div');
+    sell.className = 'mw-nm-locbig-sell';
+    sell.textContent = a.seller || '';
+    const meta = doc.createElement('div');
+    meta.className = 'mw-nm-locbig-meta';
+    meta.textContent = [alertPrice(a), alertQty(a)].filter(Boolean).join(' × ');
+    const where = doc.createElement('div');
+    where.className = 'mw-nm-locbig-where';
+    where.textContent = [alertRoomText(a), agoText(Number(a.seenAt) || Math.floor((a.at || Date.now()) / 1000))].filter(Boolean).join(' · ');
+    info.appendChild(nm);
+    info.appendChild(sell);
+    info.appendChild(meta);
+    info.appendChild(where);
+    if (!roomDotPct(a.room, a.x, a.y)) {
+      const nd = doc.createElement('div');
+      nd.className = 'mw-nm-locbig-nodot';
+      nd.textContent = '店铺坐标暂未扫描到，红点位置未知（原站同样只显示房间图）。';
+      info.appendChild(nd);
+    }
+    const open = doc.createElement('button');
+    open.type = 'button';
+    open.className = 'mw-nm-locopen';
+    open.setAttribute('data-act', 'openStore');
+    open.setAttribute('data-idx', String(i));
+    open.title = '切到该物品并打开原站的店铺位置弹窗';
+    open.textContent = '在原站打开这家店';
+    info.appendChild(open);
+    card.appendChild(info);
+    return card;
+  }
+
+  // 推送历史列表里的一行（时间 + 卖家/物品/价格×数量/房间 + 位置图入口；点开看那条的房间地图 + 红点）
+  function makeHistoryRow(a) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'mw-nm-histrow';
+    btn.setAttribute('data-act', 'histOpen');
+    btn.setAttribute('data-uid', a.uid);
+    btn.title = '点击查看这条推送的房间位置图';
+    const tm = document.createElement('span');
+    tm.className = 'mw-nm-hist-time';
+    tm.textContent = fmtWhen(a.at);
+    const main = document.createElement('span');
+    main.className = 'mw-nm-hist-main';
+    const l1 = document.createElement('b');
+    l1.className = 'mw-nm-hist-seller';
+    l1.textContent = a.seller || '未知卖家';
+    const l2 = document.createElement('span');
+    l2.className = 'mw-nm-hist-item';
+    l2.textContent = (a.itemName ? a.itemName + ' · ' : '') + alertPrice(a) + (alertQty(a) ? ' × ' + alertQty(a) : '');
+    const l3 = document.createElement('span');
+    l3.className = 'mw-nm-hist-where';
+    l3.textContent = alertRoomText(a) || '房间未知';
+    main.appendChild(l1);
+    main.appendChild(l2);
+    main.appendChild(l3);
+    const go = document.createElement('span');
+    go.className = 'mw-nm-hist-go';
+    go.textContent = '位置图 ›';
+    btn.appendChild(tm);
+    btn.appendChild(main);
+    btn.appendChild(go);
+    return btn;
+  }
+
+  function makeLocCloseBtn() {
+    const x = document.createElement('button');
+    x.type = 'button';
+    x.className = 'mw-nm-locx';
+    x.setAttribute('data-act', 'closeLoc');
+    x.setAttribute('aria-label', '关闭');
+    x.title = '关闭';
+    x.textContent = '×';
+    return x;
+  }
+
+  // 把弹窗内容画成指定模式：'detail'（位置大图，单条或多条）/ 'history'（推送历史列表）
+  function drawLocPop(mode, recs, fromHistory) {
+    const ov = locPopEl;
+    if (!ov) return;
+    const box = ov.querySelector('.mw-nm-locbox');
+    if (!box) return;
+    const doc = ov.ownerDocument || document;
+    box.innerHTML = '';
+    const head = doc.createElement('div');
+    head.className = 'mw-nm-lochead';
+    const left = doc.createElement('div');
+    left.className = 'mw-nm-lochead-left';
+    const acts = doc.createElement('div');
+    acts.className = 'mw-nm-lochead-acts';
+    head.appendChild(left);
+    head.appendChild(acts);
+    box.appendChild(head);
+
+    if (mode === 'history') {
+      locPopRecs = [];
+      ov.setAttribute('aria-label', '推送历史');
+      const tt = doc.createElement('b');
+      tt.className = 'mw-nm-loctt';
+      tt.textContent = '推送历史（' + state.history.length + '）';
+      left.appendChild(tt);
+      if (state.history.length) {
+        const clr = doc.createElement('button');
+        clr.type = 'button';
+        clr.className = 'mw-nm-lochist-btn';
+        clr.setAttribute('data-act', 'clearHistory');
+        clr.title = '清空所有推送历史';
+        clr.textContent = '清空历史';
+        acts.appendChild(clr);
+      }
+      acts.appendChild(makeLocCloseBtn());
+      const body = doc.createElement('div');
+      body.className = 'mw-nm-locbody mw-nm-lochist';
+      if (!state.history.length) {
+        const em = doc.createElement('div');
+        em.className = 'mw-nm-locempty';
+        em.textContent = '还没有推送记录。有新上架并发出通知后，会按时间记在这里，点开能看当时的房间位置图。';
+        body.appendChild(em);
+      } else {
+        state.history.forEach(function (a) { body.appendChild(makeHistoryRow(a)); });
+      }
+      box.appendChild(body);
+      return;
+    }
+
+    // 详情模式（当前新上架位置图）
+    locPopRecs = recs || [];
+    ov.setAttribute('aria-label', '新上架位置');
+    if (fromHistory) {
+      const back = doc.createElement('button');
+      back.type = 'button';
+      back.className = 'mw-nm-lochist-btn mw-nm-locback';
+      back.setAttribute('data-act', 'histBack');
+      back.title = '返回推送历史';
+      back.textContent = '‹ 历史';
+      left.appendChild(back);
+    }
+    const tt = doc.createElement('b');
+    tt.className = 'mw-nm-loctt';
+    tt.textContent = locPopRecs.length > 1 ? ('新上架位置（' + locPopRecs.length + ' 条）') : '新上架位置';
+    left.appendChild(tt);
+    if (state.history.length && !fromHistory) {
+      const hb = doc.createElement('button');
+      hb.type = 'button';
+      hb.className = 'mw-nm-lochist-btn';
+      hb.setAttribute('data-act', 'openHistory');
+      hb.title = '查看所有被推送过的新上架位置';
+      hb.textContent = '推送历史（' + state.history.length + '）';
+      acts.appendChild(hb);
+    }
+    acts.appendChild(makeLocCloseBtn());
+    const many = locPopRecs.length > 1;
+    const body = doc.createElement('div');
+    body.className = 'mw-nm-locbody' + (many ? ' many' : '');
+    locPopRecs.forEach(function (a, i) { body.appendChild(makeBigLocCard(a, i, many)); });
+    box.appendChild(body);
+  }
+
+  // 创建弹窗遮罩并画内容（先关掉已打开的弹窗）
+  function openLocPopBox(mode, recs, fromHistory) {
+    closeLocationPop();
+    const doc = document;
+    const ov = doc.createElement('div');
+    ov.id = 'mw-nm-locpop';
+    ov.setAttribute('role', 'dialog');
+    ov.setAttribute('aria-modal', 'true');
+    ov.setAttribute('aria-label', mode === 'history' ? '推送历史' : '新上架位置');
+    const box = doc.createElement('div');
+    box.className = 'mw-nm-locbox';
+    ov.appendChild(box);
+    ov.addEventListener('click', function (ev) {
+      const t = ev.target;
+      if (t === ov) { closeLocationPop(); return; }
+      const b = t && t.closest ? t.closest('[data-act]') : null;
+      if (!b) return;
+      const act = b.getAttribute('data-act');
+      if (act === 'closeLoc') closeLocationPop();
+      else if (act === 'openStore') openOriginalStore(locPopRecs[Number(b.getAttribute('data-idx')) || 0]);
+      else if (act === 'openHistory' || act === 'histBack') drawLocPop('history', [], false);
+      else if (act === 'histOpen') {
+        const uid = b.getAttribute('data-uid');
+        const rec = state.history.find(function (a) { return a.uid === uid; });
+        if (rec) drawLocPop('detail', [rec], true);
+      }
+      else if (act === 'clearHistory') { clearHistory(); drawLocPop('history', [], false); }
+    });
+    doc.body.appendChild(ov);
+    locPopEl = ov;
+    locPopKeyHandler = function (ev) { if (ev.key === 'Escape') closeLocationPop(); };
+    doc.addEventListener('keydown', locPopKeyHandler, true);
+    drawLocPop(mode, recs || [], !!fromHistory);
+    return true;
+  }
+
+  // 打开位置大图弹窗（单条或合并多条）；点击浏览器通知 / 面板位置卡片都走这里
+  function openLocationPop(recs) {
+    if (!Array.isArray(recs)) recs = recs ? [recs] : [];
+    if (!recs.length) return false;
+    return openLocPopBox('detail', recs, false);
+  }
+
+  // 打开推送历史弹窗（面板「推送历史」按钮 / 位置弹窗里的「推送历史」按钮）
+  function openHistoryPop() {
+    return openLocPopBox('history', [], false);
+  }
+
+  function closeLocationPop() {
+    if (locPopEl && locPopEl.parentNode) locPopEl.parentNode.removeChild(locPopEl);
+    if (locPopKeyHandler) {
+      try { document.removeEventListener('keydown', locPopKeyHandler, true); } catch (e) { /* ignore */ }
+      locPopKeyHandler = null;
+    }
+    locPopEl = null;
+  }
+
+  // 切到该物品标签页并在原站打开这家店的位置弹窗（调用站点自己的 storeview.open）
+  function openOriginalStore(rec) {
+    if (!rec) return false;
+    if (rec.itemId) activateItemTab(rec.itemId);
+    const w = pageWin();
+    const ch = rec.ch != null ? Number(rec.ch) : null;
+    const r = rec.room != null ? Number(rec.room) : null;
+    const sid = rec.sid;
+    if (!sid || !(ch > 0) || !(r > 0)) {
+      setMsg('这条记录缺少门店信息，无法在原站定位；可切到对应物品后点卖家旁边的「频道 · 房间」。');
+      updateUI();
+      return false;
+    }
+    const sv = w.MW && w.MW.storeview;
+    if (sv && typeof sv.open === 'function') {
+      try {
+        const el = sv.open({
+          ch: ch, r: r, sid: sid,
+          item: Number(rec.itemId) || rec.itemId,
+          owner: rec.owner || rec.seller || '',
+          title: rec.title || '',
+          seenAt: Number(rec.seenAt) || 0,
+          x: rec.x != null ? Number(rec.x) : undefined,
+          y: rec.y != null ? Number(rec.y) : undefined,
+        });
+        if (el) { closeLocationPop(); return true; }
+      } catch (e) { /* 回退到点击表格里的门店按钮 */ }
+    }
+    // 回退：点击当前表格里同一家店的「频道 · 房间」按钮（原站会打开同一个位置弹窗）
+    try {
+      const cands = document.querySelectorAll('#tbl [data-mmap-r]');
+      for (const el of cands) {
+        const ds = el.dataset || {};
+        const dSid = ds.mmapSid != null ? ds.mmapSid : '';
+        const dCh = Number(ds.mmapCh);
+        const dR = Number(ds.mmapR);
+        const sameSid = dSid && String(dSid) === String(sid);
+        const samePos = dCh === ch && dR === r;
+        if (sameSid || samePos) {
+          el.click();
+          closeLocationPop();
+          return true;
+        }
+      }
+    } catch (e) { /* ignore */ }
+    setMsg('原站暂时打不开这家店的位置弹窗（可能店铺已关闭或未扫描到）；位置图仍可在这里查看。');
+    updateUI();
+    return false;
+  }
+
+  // 多物品通知：标题带物品名；点击通知会切到对应物品标签页，并打开该挂单的房间位置图（红点标出店铺）
+  function notifyItemAdded(item, added, recs) {
+    const icon = iconUrl();
+    const list = recs && recs.length ? recs : added.map(function (r) { return makeAlert(item.id, item.name, r); });
+    if (added.length <= CFG.maxIndividualNotices) {
+      added.forEach(function (r, i) {
+        const priceTxt = fmtMesos(r.unit) + (r.per > 1 ? '/个' : '');
+        const qtyTxt = (r.qty > 1 || r.per > 1) ? (r.qty + '个') : '';
+        const body = [
+          '【' + item.name + '】' + (r.seller || '未知卖家'),
+          [priceTxt, qtyTxt].filter(Boolean).join(' × '),
+          alertSlotsText(r),
+          alertAtkText(r),
+          r.loc,
+          agoText(r.listed || r.seenAt),
+        ].filter(Boolean).join(' · ');
+        showNotification('🔔 ' + item.name + ' 新上架', {
+          body: body + ' · 点开看位置',
+          icon: icon,
+          tag: 'mw-nm-' + item.id + '-' + hashKey(r.key) + '-' + Date.now(),
+        }, function () {
+          activateItemTab(item.id);
+          openLocationPop(list[i] || list[0]);
+        });
+      });
+    } else {
+      const lines = added.slice(0, 6).map(function (r) {
+        const priceTxt = fmtMesos(r.unit) + (r.per > 1 ? '/个' : '');
+        const qtyTxt = (r.qty > 1 || r.per > 1) ? (r.qty + '个') : '';
+        return '• 【' + item.name + '】' + [r.seller || '未知卖家', priceTxt, qtyTxt, alertSlotsText(r), alertAtkText(r), r.loc].filter(Boolean).join(' · ') + ' · 点开看位置';
+      });
+      if (added.length > 6) lines.push('… 共 ' + added.length + ' 件');
+      showNotification('🔔 ' + item.name + ' 新上架 ' + added.length + ' 件', {
+        body: lines.join('\n'),
+        icon: icon,
+        tag: 'mw-nm-' + item.id + '-' + Date.now(),
+      }, function () {
+        activateItemTab(item.id);
+        openLocationPop(list);
+      });
+    }
+  }
+
+  // DOM 回退模式的通知（单物品）：同样带位置小地图
+  function notifyNew(added, recs) {
+    const item = getItemName();
+    const itemId = getItemId();
+    const icon = iconUrl();
+    const list = recs && recs.length ? recs : added.map(function (r) {
+      return makeAlert(itemId, item, r, { priceText: r.price, qtyText: r.qty });
+    });
+    if (added.length <= CFG.maxIndividualNotices) {
+      added.forEach(function (r, i) {
+        const body = [
+          '【' + item + '】' + (r.seller || '未知卖家'),
+          [r.price, r.qty].filter(Boolean).join(' × '),
+          alertSlotsText(r),
+          alertAtkText(r),
+          r.loc,
+          r.seen,
+        ].filter(Boolean).join(' · ');
+        showNotification('🔔 ' + item + ' 新上架', {
+          body: body + ' · 点开看位置',
+          icon: icon,
+          tag: 'mw-nm-' + itemId + '-' + hashKey(r.key) + '-' + Date.now(),
+        }, function () {
+          activateItemTab(itemId);
+          openLocationPop(list[i] || list[0]);
+        });
+      });
+    } else {
+      const lines = added.slice(0, 6).map(function (r) {
+        return '• 【' + item + '】' + [r.seller || '未知卖家', r.price, r.qty, alertSlotsText(r), alertAtkText(r), r.loc].filter(Boolean).join(' · ') + ' · 点开看位置';
+      });
+      if (added.length > 6) lines.push('… 共 ' + added.length + ' 件');
+      showNotification('🔔 ' + item + ' 新上架 ' + added.length + ' 件', {
+        body: lines.join('\n'),
+        icon: icon,
+        tag: 'mw-nm-' + itemId + '-' + Date.now(),
+      }, function () {
+        activateItemTab(itemId);
+        openLocationPop(list);
+      });
+    }
+  }
+
+  async function testNotification() {
+    const p = await ensurePermission();
+    updateUI();
+    if (p !== 'granted') {
+      setMsg(permissionHint() || '通知未授权。');
+      return;
+    }
+    const item = getItemName();
+    const ok = showNotification('🔔 mesos.watch 测试通知', {
+      body: '新上架监控已就绪：每 ' + intervalZh(state.intervalSec) + '检查已打开的物品（当前「' + item + '」）。',
+      icon: iconUrl(),
+      tag: 'mw-nm-test-' + Date.now(),
+    });
+    setMsg(ok ? '已发送测试通知。如果没看到，请检查系统通知权限和勿扰/专注模式。' : '测试通知发送失败。');
+  }
+
+  function highlightRows(added) {
+    if (!added.length) return;
+    const keys = new Set(added.map(function (r) { return r.key; }));
+    const rows = readRows() || [];
+    for (const r of rows) {
+      if (keys.has(r.key) && r.tr) r.tr.classList.add('mw-nm-new');
+    }
+    clearTimeout(highlightTimer);
+    highlightTimer = setTimeout(function () {
+      document.querySelectorAll('.mw-nm-new').forEach(function (el) { el.classList.remove('mw-nm-new'); });
+    }, CFG.highlightMs);
+  }
+
+  // ======================= 多物品检查（主路径） =======================
+  async function tickItems(items, uiErr) {
+    // 清理已关闭 / 已取消勾选物品的基线与状态
+    const ids = new Set(items.map(function (t) { return t.id; }));
+    for (const id of Array.from(state.itemBaselines.keys())) {
+      if (!ids.has(id)) state.itemBaselines.delete(id);
+    }
+    for (const id of Array.from(state.itemStatus.keys())) {
+      if (!ids.has(id)) state.itemStatus.delete(id);
+    }
+    if (!items.length) {
+      state.monitoredCount = 0;
+      state.tabsSig = '';
+      state.openTabsSig = openTabsSig();
+      setMsg('没有可监控的物品：在上面勾选要监控的标签页，或在下面输入物品 ID 点「添加」。');
+      return;
+    }
+
+    state.monitoredCount = items.length;
+    const nowSec = Date.now() / 1000;
+    let ok = 0;
+    let firsts = 0;
+    let addedTotal = 0;
+    let hiddenRecs = [];      // 新上架里因价格上限 / 数量下限未通知的记录（含物品、原因、阈值）
+    let failed = 0;
+    const errs = [];
+
+    for (let i = 0; i < items.length; i++) {
+      const item = items[i];
+      try {
+        const res = await checkItem(item, nowSec);
+        ok++;
+        // 通知条件（价格上限 / 数量下限，每个物品可单独设置）：不符合条件的不通知，但仍计入基线，不会下次重复报
+        const nf = applyNotifyFilter(res.added, item.id, item.name);
+        if (nf.hiddenRows.length) hiddenRecs = hiddenRecs.concat(nf.hiddenRows);
+        state.itemStatus.set(item.id, { name: item.name, count: res.count, added: nf.list.length, error: '', at: Date.now() });
+        if (res.first) firsts++;
+        if (nf.list.length) {
+          addedTotal += nf.list.length;
+          state.foundTotal += nf.list.length;
+          state.lastAdded = nf.list.slice(0, 20).map(function (r) {
+            return { item: item.name, seller: r.seller, price: fmtMesos(r.unit), qty: r.qty, loc: r.loc, at: Date.now() };
+          });
+          const recs = nf.list.map(function (r) { return makeAlert(item.id, item.name, r); });
+          pushAlerts(recs);
+          notifyItemAdded(item, nf.list, recs);
+        }
+      } catch (e) {
+        failed++;
+        const em = (e && e.message) ? e.message : String(e);
+        const prevSt = state.itemStatus.get(item.id);
+        state.itemStatus.set(item.id, { name: item.name, count: prevSt ? prevSt.count : 0, added: 0, error: em, at: Date.now() });
+        errs.push(item.name + '：' + em);
+      }
+      if (i < items.length - 1) await sleep(CFG.itemGapMs);
+    }
+
+    state.tabsSig = items.map(function (t) { return t.id; }).join(',');
+    state.openTabsSig = openTabsSig();
+    state.baselineSig = getSignature();
+
+    state.lastError = uiErr || '';
+    if (failed) {
+      state.lastError = (state.lastError ? state.lastError + '；' : '') +
+        '部分物品刷新失败：' + errs[0] + (failed > 1 ? '（共 ' + failed + ' 个）' : '');
+    }
+
+    if (!ok) {
+      setMsg('检查失败：' + (errs[0] || '未知原因') + '（下一轮会自动重试）');
+      return;
+    }
+
+    const permOk = ('Notification' in window) && Notification.permission === 'granted';
+
+    if (firsts === items.length) {
+      setMsg(withPermHint('已记录 ' + items.length + ' 个物品的在售基线，之后每 ' + intervalZh(state.intervalSec) + '检查一次。' + notifyCondText(items)));
+    } else if (addedTotal) {
+      const extra = hiddenExtra(hiddenRecs);
+      if (permOk) {
+        setMsg('发现 ' + addedTotal + ' 条新上架（监控 ' + items.length + ' 个物品），已发送浏览器通知。' + extra +
+          (failed ? ' 有 ' + failed + ' 个物品刷新失败。' : ''));
+      } else {
+        setMsg('发现 ' + addedTotal + ' 条新上架，但通知未授权，无法弹出通知。' + permissionHint() + extra);
+      }
+    } else if (hiddenRecs.length) {
+      setMsg(hiddenAllMsg(hiddenRecs) +
+        (failed ? ' ' + state.lastError : ''));
+    } else if (failed) {
+      setMsg(state.lastError + '（下一轮会自动重试）');
+    } else {
+      setMsg('检查完成：暂无新上架（监控 ' + items.length + ' 个物品）。');
+    }
+  }
+
+  // ======================= DOM 回退检查（页面数据接口不可用时） =======================
+  async function tickDomFallback(uiErr) {
+    if (!getTable() || !listTabActive()) {
+      setMsg(uiErr || '当前没有打开「在售商品」列表。');
+      return;
+    }
+    // DOM 回退模式只能看当前显示的这个物品：它没被勾选（也不是手动添加的）就不监控
+    const curId = getItemId();
+    if (curId && !tabChecked(curId) && state.manualIds.indexOf(curId) === -1) {
+      state.monitoredCount = getMonitoredItems().length;
+      setMsg('当前物品「' + getItemName() + '」没有勾选监控：在面板的标签页列表里勾选它，或开启监控前先勾选。');
+      return;
+    }
+    const rows = readRows();
+    if (!rows) return;
+
+    // 空表可能是“加载中/正在重绘”的瞬态；此时绝不能把基线清空
+    if (!rows.length) {
+      const tbl = getTable();
+      const note = tbl ? txt(tbl.querySelector('.empty-note')) : '';
+      const loading = safeGet(() => (typeof MK !== 'undefined' && MK && MK.loading), false);
+      if (loading || !note || /loading|加载/i.test(note)) {
+        setMsg(uiErr ? uiErr + '（下一轮会自动重试）' : '正在等待列表加载…');
+        return;
+      }
+    }
+
+    const sig = getSignature();
+    const first = !state.baseline;
+    const sigChanged = sig !== state.baselineSig;
+
+    if (first || sigChanged) {
+      state.baseline = toCounts(rows);
+      state.baselineSig = sig;
+      state.tabsSig = getMonitoredItems().map(function (t) { return t.id; }).join(',');
+      if (first) setMsg(withPermHint('已记录当前 ' + rows.length + ' 条在售作为基线，之后每 ' + intervalZh(state.intervalSec) + '检查一次。'));
+      else setMsg('物品或筛选条件已变化，已按当前 ' + rows.length + ' 条重新记录基线。');
+      return;
+    }
+
+    const rawAdded = diffNew(rows, state.baseline);
+    state.baseline = toCounts(rows);
+    const added = rawAdded.filter(function (r) {
+      const age = seenAgeMinutes(r.seen);
+      return age == null || age <= CFG.maxNewAgeMin;
+    });
+
+    // 通知条件（DOM 回退模式）：价格从价格文本解析（如 “25/个”、“1.2m/个”），数量从数量文本解析（如 “15个”、“900个 · 9组”）
+    // 当前物品单独设置过条件就用自己的，否则跟随全局
+    const curName = getItemName();
+    const eff = getItemFilter(curId || null);
+    const hiddenRecs = [];
+    let notifyList = added;
+    if (eff.priceMax != null || eff.minQty != null || eff.minSlots != null || eff.minAtk != null) {
+      notifyList = added.filter(function (r) {
+        if (eff.priceMax != null) {
+          const v = parsePriceText(r.price);
+          if (v != null && !(v < eff.priceMax)) { hiddenRecs.push({ id: curId || '', name: curName, reason: 'price', thr: eff.priceMax }); return false; }
+        }
+        if (eff.minQty != null) {
+          const n = parseQtyText(r.qty);
+          if (n != null && !(n >= eff.minQty)) { hiddenRecs.push({ id: curId || '', name: curName, reason: 'qty', thr: eff.minQty }); return false; }
+        }
+        if (eff.minSlots != null && r.slots != null && !(r.slots >= eff.minSlots)) {
+          hiddenRecs.push({ id: curId || '', name: curName, reason: 'slots', thr: eff.minSlots }); return false;
+        }
+        if (eff.minAtk != null && r.atk != null && !(r.atk >= eff.minAtk)) {
+          hiddenRecs.push({ id: curId || '', name: curName, reason: 'atk', thr: eff.minAtk }); return false;
+        }
+        return true;
+      });
+    }
+
+    if (notifyList.length) {
+      state.foundTotal += notifyList.length;
+      highlightRows(notifyList);
+      const domRecs = notifyList.map(function (r) {
+        return makeAlert(curId, curName, r, { priceText: r.price, qtyText: r.qty });
+      });
+      pushAlerts(domRecs);
+      notifyNew(notifyList, domRecs);
+      const extra = hiddenExtra(hiddenRecs);
+      if (!('Notification' in window) || Notification.permission !== 'granted') {
+        setMsg('发现 ' + notifyList.length + ' 条新上架，但通知未授权，无法弹出通知。' + permissionHint() + extra);
+      } else {
+        setMsg('发现 ' + notifyList.length + ' 条新上架，已发送浏览器通知。' + extra);
+      }
+    } else if (hiddenRecs.length) {
+      setMsg(hiddenAllMsg(hiddenRecs));
+    } else if (uiErr) {
+      setMsg(uiErr + '（下一轮会自动重试）');
+    } else {
+      setMsg('检查完成：暂无新上架（当前 ' + rows.length + ' 条在售，按“出现”最新在前）。');
+    }
+  }
+
+  // ======================= 核心：一次检查 =======================
+  async function tick(opts) {
+    if (state.busy) return;
+    state.busy = true;
+    state.lastCheckAt = Date.now();
+    state.nextCheckAt = Date.now() + intervalMs();
+    state.notifState = ('Notification' in window) ? Notification.permission : 'unsupported';
+    updateUI();
+
+    try {
+      const canTable = !!getTable() && listTabActive();
+      const items = getMonitoredItems();
+
+      // 1) 当前打开的物品：刷新可见表格并确保“出现”降序（保持界面行为）
+      let uiErr = '';
+      if (canTable) {
+        const sr = await ensureSeenDesc();
+        if (!sr.ok) uiErr = '排序失败：' + (sr.why || '未知原因');
+
+        const rf = await forceReload();
+        if (!rf.ok) uiErr = '刷新失败：' + (rf.why || '未知原因');
+        else {
+          await sleep(CFG.reloadWaitMs);
+          await waitForListIdle(CFG.maxWaitMs);
+        }
+
+        const sr2 = await ensureSeenDesc();
+        if (!sr2.ok && !uiErr) uiErr = '排序失败：' + (sr2.why || '未知原因');
+      }
+      state.lastError = uiErr;
+
+      // 2) 逐个物品检查最新在售（不依赖当前显示哪个标签页）
+      const live = getLive();
+      if (live && typeof live.browse === 'function') {
+        await tickItems(items, uiErr);
+      } else if (canTable) {
+        await tickDomFallback(uiErr);
+      } else if (!items.length) {
+        setMsg('当前没有可监控的物品：在面板里输入物品 ID 点「添加」，或打开一个物品详情页。');
+      } else {
+        setMsg('页面数据接口不可用，无法检查在售列表。');
+      }
+    } catch (e) {
+      state.lastError = '检查出错：' + ((e && e.message) ? e.message : String(e));
+      setMsg(state.lastError);
+    } finally {
+      state.busy = false;
+      updateUI();
+    }
+  }
+
+  // ======================= 定时器 =======================
+  // 用 Web Worker 计时，尽量避免后台标签页的 setInterval 被浏览器降到 1 分钟一次。
+  function startFallbackInterval() {
+    const id = setInterval(function () {
+      if (state.enabled) tick();
+    }, intervalMs());
+    ticker = {
+      stop: function () { clearInterval(id); },
+    };
+  }
+
+  function startTicker() {
+    stopTicker();
+    state.nextCheckAt = Date.now() + intervalMs();
+    let started = false;
+    try {
+      const src = 'var id=0;onmessage=function(e){var d=e.data||{};' +
+        'if(d.cmd==="start"){postMessage({type:"ready"});clearInterval(id);id=setInterval(function(){postMessage({type:"tick"})},d.ms);}' +
+        'else if(d.cmd==="stop"){clearInterval(id);id=0;}};';
+      const url = URL.createObjectURL(new Blob([src], { type: 'text/javascript' }));
+      const w = new Worker(url);
+      const mine = {
+        stop: function () {
+          try { w.postMessage({ cmd: 'stop' }); } catch (e) { /* ignore */ }
+          try { w.terminate(); } catch (e) { /* ignore */ }
+          try { URL.revokeObjectURL(url); } catch (e) { /* ignore */ }
+        },
+      };
+      w.onmessage = function (ev) {
+        if (ticker !== mine) return;
+        const d = ev.data || {};
+        if (d.type === 'ready') { started = true; return; }
+        if (d.type === 'tick' && state.enabled) tick();
+      };
+      w.onerror = function () {
+        if (!started && ticker === mine) {
+          try { w.terminate(); } catch (e) { /* ignore */ }
+          try { URL.revokeObjectURL(url); } catch (e) { /* ignore */ }
+          ticker = null;
+          startFallbackInterval();
+        }
+      };
+      ticker = mine;
+      w.postMessage({ cmd: 'start', ms: intervalMs() });
+      setTimeout(function () {
+        if (!started && ticker === mine) {
+          try { mine.stop(); } catch (e) { /* ignore */ }
+          ticker = null;
+          startFallbackInterval();
+        }
+      }, 1500);
+    } catch (e) {
+      startFallbackInterval();
+    }
+  }
+
+  function stopTicker() {
+    if (ticker) {
+      try { ticker.stop(); } catch (e) { /* ignore */ }
+      ticker = null;
+    }
+  }
+
+  // 修改检查间隔（秒）：夹到允许范围、保存到 localStorage、按新间隔重启计时器
+  function setIntervalSec(sec, silent) {
+    let v = Math.round(Number(sec));
+    if (!isFinite(v) || v <= 0) v = Math.round(CFG.intervalMs / 1000);
+    v = Math.max(CFG.minIntervalSec, Math.min(CFG.maxIntervalSec, v));
+    const changed = v !== state.intervalSec;
+    state.intervalSec = v;
+    if (!silent) {
+      try { localStorage.setItem(LS_INT, String(v)); } catch (e) { /* ignore */ }
+    }
+    if (state.enabled) startTicker(); // 重启计时器，按新间隔重新倒计时
+    updateUI();
+    if (!silent && changed) {
+      setMsg('检查间隔已改为每 ' + intervalZh(v) + '检查一次' + (state.enabled ? '，已按新间隔重新计时。' : '，开启监控后生效。'));
+    }
+    return v;
+  }
+
+  // ======================= 开启 / 暂停 =======================
+  function resetBaselines() {
+    state.itemBaselines.clear();
+    state.baseline = null;
+    state.baselineSig = '';
+    state.tabsSig = '';
+  }
+
+  function enable() {
+    if (state.enabled) return;
+    if (!state.loaded) loadPanel();
+    state.enabled = true;
+    try { localStorage.setItem(LS_ON, '1'); } catch (e) { /* ignore */ }
+    resetBaselines();
+    state.lastError = '';
+    state.foundTotal = 0;
+    state.notifState = ('Notification' in window) ? Notification.permission : 'unsupported';
+    // 注意：requestPermission 必须在用户点击的调用栈里发起
+    ensurePermission().then(function () {
+      if (state.enabled && state.notifState === 'granted' && msgText.indexOf('通知尚未授权') !== -1) {
+        setMsg('通知已授权：有新上架时会弹出浏览器通知。');
+      }
+      updateUI();
+    });
+    startTicker();
+    tick();
+  }
+
+  function disable() {
+    state.enabled = false;
+    try { localStorage.setItem(LS_ON, '0'); } catch (e) { /* ignore */ }
+    stopTicker();
+    state.nextCheckAt = 0;
+    setMsg('已暂停：列表不会再自动刷新、排序或通知。');
+    updateUI();
+  }
+
+  // ======================= 面板配色 =======================
+  function parseHexColor(raw) {
+    let s = String(raw == null ? '' : raw).trim().toLowerCase();
+    if (!s) return null;
+    if (s.charAt(0) !== '#') s = '#' + s;
+    if (/^#[0-9a-f]{3}$/.test(s)) s = '#' + s.charAt(1) + s.charAt(1) + s.charAt(2) + s.charAt(2) + s.charAt(3) + s.charAt(3);
+    if (!/^#[0-9a-f]{6}$/.test(s)) return null;
+    return { hex: s, r: parseInt(s.slice(1, 3), 16), g: parseInt(s.slice(3, 5), 16), b: parseInt(s.slice(5, 7), 16) };
+  }
+
+  function mixRgb(a, b, t) {
+    return [0, 1, 2].map(function (i) { return Math.round(a[i] + (b[i] - a[i]) * t); });
+  }
+
+  // 把当前配色换算成 CSS 变量写到根元素（面板、收起胶囊、新上架高亮共用）
+  function applyTheme() {
+    const p = parseHexColor(themeColor) || parseHexColor(DEFAULT_THEME);
+    const ink = mixRgb([p.r, p.g, p.b], [255, 255, 255], 0.62);
+    const hi = mixRgb([p.r, p.g, p.b], [255, 255, 255], 0.22);
+    // 不透明面板底色：深色底按所选主色染 22%，颜色一眼可分且文字仍可读
+    const bg = mixRgb([11, 18, 32], [p.r, p.g, p.b], 0.22);
+    const lin = function (c) { c = c / 255; return c <= 0.03928 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4); };
+    const lum = 0.2126 * lin(p.r) + 0.7152 * lin(p.g) + 0.0722 * lin(p.b);
+    const on = lum > 0.28 ? '#14100a' : '#ffffff';
+    const root = document.documentElement || document.body;
+    if (root) {
+      const set = function (k, v) { root.style.setProperty(k, v); };
+      set('--mw-nm-acc', p.hex);
+      set('--mw-nm-acc-rgb', [p.r, p.g, p.b].join(','));
+      set('--mw-nm-acc-ink', 'rgb(' + ink.join(',') + ')');
+      set('--mw-nm-acc-ink-rgb', ink.join(','));
+      set('--mw-nm-acc-on', on);
+      set('--mw-nm-acc-hi', 'rgb(' + hi.join(',') + ')');
+      set('--mw-nm-bg-rgb', bg.join(','));
+    }
+    syncThemeUI();
+  }
+
+  // 设置面板配色：预设 key（如 'sky'）、#rrggbb / #rgb、null / '' / 'default' = 恢复默认；非法值返回 false
+  function setTheme(raw) {
+    const s = String(raw == null ? '' : raw).trim().toLowerCase();
+    let hex;
+    if (s === '' || s === 'default' || s === 'reset') hex = DEFAULT_THEME;
+    else {
+      const preset = THEME_PRESETS.find(function (t) { return t.key === s || t.color.toLowerCase() === s; });
+      const parsed = parseHexColor(preset ? preset.color : s);
+      if (!parsed) return false;
+      hex = parsed.hex;
+    }
+    themeColor = hex;
+    try {
+      if (themeColor === DEFAULT_THEME) localStorage.removeItem(LS_THEME);
+      else localStorage.setItem(LS_THEME, themeColor);
+    } catch (e) { /* ignore */ }
+    applyTheme();
+    return true;
+  }
+
+  function loadTheme() {
+    themeColor = DEFAULT_THEME;
+    try {
+      const raw = localStorage.getItem(LS_THEME);
+      if (raw) {
+        const parsed = parseHexColor(raw);
+        if (parsed) themeColor = parsed.hex;
+      }
+    } catch (e) { /* ignore */ }
+  }
+
+  function syncThemeUI() {
+    if (!panel) return;
+    const sws = panel.querySelectorAll('.mw-nm-swatch');
+    for (const b of sws) b.classList.toggle('on', String(b.getAttribute('data-color') || '').toLowerCase() === themeColor);
+    const ci = panel.querySelector('[data-el="themeColor"]');
+    if (ci && (ci.ownerDocument || document).activeElement !== ci && ci.value !== themeColor) ci.value = themeColor;
+  }
+
+  // 打开 / 关闭配色浮层；不传参数 = 切换
+  function setThemePop(open) {
+    if (!panel) return;
+    const pop = panel.querySelector('[data-el="themePop"]');
+    const btn = panel.querySelector('[data-act="theme"]');
+    if (!pop) return;
+    const next = open == null ? !!pop.hidden : !!open;
+    pop.hidden = !next;
+    if (btn) btn.setAttribute('aria-expanded', next ? 'true' : 'false');
+    if (next) syncThemeUI();
+  }
+
+  function buildThemeSwatches(el) {
+    const box = el.querySelector('[data-el="swatches"]');
+    if (!box) return;
+    box.innerHTML = '';
+    THEME_PRESETS.forEach(function (t) {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'mw-nm-swatch';
+      b.setAttribute('data-act', 'themePick');
+      b.setAttribute('data-color', t.color);
+      b.setAttribute('data-key', t.key);
+      b.title = t.name;
+      b.setAttribute('aria-label', '面板颜色：' + t.name);
+      b.style.background = t.color;
+      box.appendChild(b);
+    });
+  }
+
+  // ======================= 界面 =======================
+  function injectCSS(doc) {
+    doc = doc || document;
+    if (doc.getElementById('mw-nm-style')) return;
+    const st = doc.createElement('style');
+    st.id = 'mw-nm-style';
+    st.textContent = [
+      ':root{--mw-nm-acc:#ffc65c;--mw-nm-acc-rgb:255,198,92;--mw-nm-acc-ink:rgb(255,233,193);--mw-nm-acc-ink-rgb:255,233,193;--mw-nm-acc-on:#14100a;--mw-nm-acc-hi:rgb(255,211,128);--mw-nm-bg-rgb:65,58,45}',
+      '#mw-nm-panel,#mw-nm-fab{font-family:-apple-system,BlinkMacSystemFont,"SF Pro Text","SF Pro Display","PingFang SC","Helvetica Neue",Arial,sans-serif;-webkit-font-smoothing:antialiased;letter-spacing:0;text-align:left}',
+      '#mw-nm-panel *,#mw-nm-fab *{box-sizing:border-box}',
+      '#mw-nm-panel ::-webkit-scrollbar,#mw-nm-locpop ::-webkit-scrollbar{width:9px;height:9px}',
+      '#mw-nm-panel ::-webkit-scrollbar-track,#mw-nm-locpop ::-webkit-scrollbar-track{background:transparent}',
+      '#mw-nm-panel ::-webkit-scrollbar-thumb,#mw-nm-locpop ::-webkit-scrollbar-thumb{background:rgba(255,255,255,.2);border-radius:5px;border:2px solid transparent;background-clip:content-box}',
+      '#mw-nm-panel ::-webkit-scrollbar-thumb:hover,#mw-nm-locpop ::-webkit-scrollbar-thumb:hover{background:rgba(255,255,255,.34);background-clip:content-box;border:2px solid transparent}',
+      '#mw-nm-panel{position:fixed;right:16px;bottom:16px;z-index:99999;box-sizing:border-box;display:flex;flex-direction:column;width:960px;max-width:calc(100vw - 12px);max-height:calc(100vh - 12px);overflow:hidden;border-radius:12px;color:#f5f5f7;background:rgb(var(--mw-nm-bg-rgb));border:1px solid rgba(var(--mw-nm-acc-rgb),.42);box-shadow:0 0 0 .5px rgba(0,0,0,.55),0 24px 56px rgba(0,0,0,.52),0 6px 18px rgba(0,0,0,.32),inset 0 1px 0 rgba(255,255,255,.1);font-size:13px;line-height:1.5}',
+      '#mw-nm-panel[data-min="1"]{display:none!important}',
+      '#mw-nm-panel[data-closed="1"]{display:none!important}',
+      '#mw-nm-panel.mw-nm-dragging{user-select:none;-webkit-user-select:none}',
+      '#mw-nm-panel .mw-nm-head{position:relative;display:flex;align-items:center;gap:8px;flex:0 0 auto;height:40px;padding:0 12px;margin-bottom:0;border-bottom:1px solid rgba(0,0,0,.35);box-shadow:inset 0 -1px 0 rgba(255,255,255,.07);background:linear-gradient(180deg,rgba(255,255,255,.085),rgba(255,255,255,.025));cursor:move;user-select:none;-webkit-user-select:none;touch-action:none}',
+      '#mw-nm-panel .mw-nm-lights{display:flex;align-items:center;gap:8px;flex:0 0 auto;position:relative;z-index:2}',
+      '#mw-nm-panel .mw-nm-light{appearance:none;-webkit-appearance:none;display:flex;align-items:center;justify-content:center;width:12px;height:12px;flex:0 0 12px;padding:0;border:0;border-radius:50%;font:700 9px/1 -apple-system,BlinkMacSystemFont,sans-serif;color:rgba(0,0,0,0);cursor:pointer;box-shadow:inset 0 0 0 .5px rgba(0,0,0,.28),inset 0 1px .5px rgba(255,255,255,.22)}',
+      '#mw-nm-panel button.mw-nm-light:hover{filter:brightness(1.08)}',
+      '#mw-nm-panel button.mw-nm-light:active{filter:brightness(.88)}',
+      '#mw-nm-panel .mw-nm-lights:hover .mw-nm-close::after{content:"×";color:rgba(90,20,16,.85)}',
+      '#mw-nm-panel .mw-nm-lights:hover .mw-nm-min::after{content:"−";color:rgba(110,70,0,.85)}',
+      '#mw-nm-panel .mw-nm-lights:hover .mw-nm-zoom::after{content:"+";color:rgba(10,80,20,.85)}',
+      '#mw-nm-panel .mw-nm-close{background:#ff5f57}',
+      '#mw-nm-panel .mw-nm-min{background:#febc2e}',
+      '#mw-nm-panel .mw-nm-zoom{background:#28c840}',
+      '#mw-nm-panel .mw-nm-led{background:#6e6e73;cursor:default;flex:0 0 12px;margin-left:auto}',
+      '#mw-nm-panel[data-on="1"] .mw-nm-led{background:#28c840;box-shadow:inset 0 0 0 .5px rgba(0,0,0,.28),inset 0 1px .5px rgba(255,255,255,.22),0 0 0 2px rgba(40,200,64,.2)}',
+      '#mw-nm-panel[data-on="1"][data-err="1"] .mw-nm-led{background:#ff9f0a;box-shadow:inset 0 0 0 .5px rgba(0,0,0,.28),inset 0 1px .5px rgba(255,255,255,.22),0 0 0 2px rgba(255,159,10,.22)}',
+      '#mw-nm-panel .mw-nm-title{position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);max-width:calc(100% - 236px);overflow:hidden;text-overflow:ellipsis;font-weight:600;font-size:13px;letter-spacing:-.01em;color:rgba(255,255,255,.92);white-space:nowrap;pointer-events:none}',
+      '#mw-nm-panel .mw-nm-sub{position:relative;z-index:2;margin-left:0;font-size:11px;font-weight:600;color:rgba(255,255,255,.6);background:rgba(255,255,255,.09);border:1px solid rgba(255,255,255,.07);border-radius:5px;padding:1px 6px;font-variant-numeric:tabular-nums;line-height:1.5}',
+      '#mw-nm-panel .mw-nm-theme-btn{appearance:none;-webkit-appearance:none;position:relative;z-index:2;display:inline-flex;align-items:center;gap:5px;height:22px;padding:0 8px 0 6px;border:1px solid rgba(255,255,255,.07);border-radius:5px;background:rgba(255,255,255,.09);color:rgba(255,255,255,.78);font:600 11px/1 -apple-system,BlinkMacSystemFont,"SF Pro Text",sans-serif;cursor:pointer;white-space:nowrap}',
+      '#mw-nm-panel .mw-nm-theme-btn:hover{background:rgba(255,255,255,.15);color:#fff}',
+      '#mw-nm-panel .mw-nm-theme-btn:active{background:rgba(255,255,255,.06)}',
+      '#mw-nm-panel .mw-nm-theme-dot{display:inline-block;width:11px;height:11px;border-radius:50%;background:var(--mw-nm-acc);box-shadow:inset 0 0 0 .5px rgba(0,0,0,.3),0 0 0 1px rgba(255,255,255,.1)}',
+      '#mw-nm-panel .mw-nm-snd{appearance:none;-webkit-appearance:none;position:relative;z-index:2;display:inline-flex;align-items:center;justify-content:center;width:24px;height:22px;padding:0;border:1px solid rgba(255,255,255,.07);border-radius:5px;background:rgba(255,255,255,.09);color:rgba(255,255,255,.78);cursor:pointer}',
+      '#mw-nm-panel .mw-nm-snd:hover{background:rgba(255,255,255,.15);color:#fff}',
+      '#mw-nm-panel .mw-nm-snd:active{background:rgba(255,255,255,.06)}',
+      '#mw-nm-panel .mw-nm-snd svg{display:block}',
+      '#mw-nm-panel .mw-nm-snd .mw-nm-snd-slash{display:none}',
+      '#mw-nm-panel .mw-nm-snd.off{color:rgba(255,255,255,.4)}',
+      '#mw-nm-panel .mw-nm-snd.off .mw-nm-snd-wave{display:none}',
+      '#mw-nm-panel .mw-nm-snd.off .mw-nm-snd-slash{display:inline}',
+      '#mw-nm-panel .mw-nm-theme-pop{position:absolute;top:44px;right:10px;z-index:20;width:236px;padding:12px 12px 10px;border-radius:10px;background:rgb(var(--mw-nm-bg-rgb));border:1px solid rgba(255,255,255,.14);box-shadow:0 0 0 .5px rgba(0,0,0,.5),0 16px 40px rgba(0,0,0,.5),inset 0 1px 0 rgba(255,255,255,.08)}',
+      '#mw-nm-panel .mw-nm-theme-pop[hidden]{display:none!important}',
+      '#mw-nm-panel .mw-nm-theme-tt{display:flex;align-items:baseline;justify-content:space-between;gap:8px;margin-bottom:10px;font-size:12.5px;font-weight:600;color:rgba(255,255,255,.92)}',
+      '#mw-nm-panel .mw-nm-theme-tt em{font-style:normal;font-weight:400;font-size:10.5px;color:rgba(235,235,245,.5)}',
+      '#mw-nm-panel .mw-nm-swatches{display:grid;grid-template-columns:repeat(6,1fr);gap:8px;margin-bottom:11px;justify-items:center}',
+      '#mw-nm-panel .mw-nm-swatch{appearance:none;-webkit-appearance:none;width:26px;height:26px;min-width:0;padding:0;border-radius:50%;border:0;cursor:pointer;box-shadow:inset 0 0 0 1px rgba(255,255,255,.24),0 1px 2px rgba(0,0,0,.35)}',
+      '#mw-nm-panel .mw-nm-swatch:hover{filter:brightness(1.12)}',
+      '#mw-nm-panel .mw-nm-swatch.on{box-shadow:0 0 0 2px rgb(var(--mw-nm-bg-rgb)),0 0 0 4px #fff,inset 0 0 0 1px rgba(255,255,255,.24)}',
+      '#mw-nm-panel .mw-nm-theme-custom{display:flex;align-items:center;justify-content:space-between;gap:8px;padding-top:9px;border-top:1px solid rgba(255,255,255,.08)}',
+      '#mw-nm-panel .mw-nm-theme-custom label{display:flex;align-items:center;gap:6px;font-size:11.5px;color:rgba(235,235,245,.7);cursor:pointer}',
+      '#mw-nm-panel .mw-nm-theme-custom input[type="color"]{appearance:none;-webkit-appearance:none;width:28px;height:22px;padding:0;border:1px solid rgba(255,255,255,.2);border-radius:5px;background:transparent;cursor:pointer}',
+      '#mw-nm-panel .mw-nm-theme-custom input[type="color"]::-webkit-color-swatch-wrapper{padding:0}',
+      '#mw-nm-panel .mw-nm-theme-custom input[type="color"]::-webkit-color-swatch{border:0;border-radius:4px}',
+      '#mw-nm-panel .mw-nm-theme-custom button{appearance:none;-webkit-appearance:none;height:22px;border:1px solid rgba(255,255,255,.14);background:rgba(255,255,255,.1);color:rgba(255,255,255,.86);font:500 11px/1 -apple-system,BlinkMacSystemFont,sans-serif;padding:0 8px;border-radius:5px;cursor:pointer}',
+      '#mw-nm-panel .mw-nm-theme-custom button:hover{background:rgba(255,255,255,.16);color:#fff}',
+      '#mw-nm-panel .mw-nm-body{flex:1 1 auto;min-height:0;overflow:auto;padding:12px 16px 16px}',
+      '#mw-nm-panel .mw-nm-col{display:flex;flex-direction:column;min-width:0}',
+      '#mw-nm-panel .mw-nm-status .mw-nm-grid{margin-bottom:8px}',
+      '#mw-nm-panel .mw-nm-status .mw-nm-grid:last-child{margin-bottom:12px}',
+      '#mw-nm-panel .mw-nm-grid{display:grid;grid-template-columns:78px minmax(0,1fr);row-gap:0;column-gap:10px;margin-bottom:12px;padding:4px 10px;border-radius:10px;background:rgba(255,255,255,.05);border:1px solid rgba(255,255,255,.07);font-size:12.5px}',
+      '#mw-nm-panel .mw-nm-grid > *{min-height:27px;display:flex;align-items:center;box-shadow:inset 0 -1px 0 rgba(255,255,255,.06)}',
+      '#mw-nm-panel .mw-nm-grid > :nth-last-child(-n+2){box-shadow:none}',
+      '#mw-nm-panel .mw-nm-grid span{color:rgba(235,235,245,.56);font-size:12.5px}',
+      '#mw-nm-panel .mw-nm-grid b{font-weight:500;color:rgba(255,255,255,.92);min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}',
+      '#mw-nm-panel .mw-nm-grid b.mw-nm-ok{color:#30d158}',
+      '#mw-nm-panel .mw-nm-grid b.mw-nm-bad{color:#ff453a}',
+      '#mw-nm-panel .mw-nm-grid b.mw-nm-int{display:flex;align-items:center;gap:6px;overflow:visible}',
+      '#mw-nm-panel .mw-nm-int input{width:70px;height:24px;padding:0 7px;border-radius:5px;border:1px solid rgba(255,255,255,.12);background:rgba(0,0,0,.22);box-shadow:inset 0 1px 2px rgba(0,0,0,.22);color:#f5f5f7;font:600 12.5px/1 -apple-system,BlinkMacSystemFont,"SF Pro Text",sans-serif;text-align:right;outline:none;appearance:textfield;-moz-appearance:textfield}',
+      '#mw-nm-panel .mw-nm-int input::-webkit-outer-spin-button,#mw-nm-panel .mw-nm-int input::-webkit-inner-spin-button{-webkit-appearance:none;margin:0}',
+      '#mw-nm-panel .mw-nm-int input:focus{border-color:rgba(var(--mw-nm-acc-rgb),.8);background:rgba(0,0,0,.28);box-shadow:0 0 0 3px rgba(var(--mw-nm-acc-rgb),.28)}',
+      '#mw-nm-panel .mw-nm-int i{font-style:normal;color:rgba(235,235,245,.55);font-weight:500}',
+      '#mw-nm-panel .mw-nm-tabs-head{display:flex;align-items:center;justify-content:space-between;gap:6px;margin:0 0 8px;padding:0 2px;color:rgba(235,235,245,.52);font-size:11.5px;font-weight:600;letter-spacing:.01em}',
+      '#mw-nm-panel .mw-nm-tabs-act{display:inline-flex;gap:1px;flex:0 0 auto;padding:1px;border-radius:6px;background:rgba(255,255,255,.09);border:1px solid rgba(255,255,255,.06)}',
+      '#mw-nm-panel .mw-nm-tabs-act button{appearance:none;-webkit-appearance:none;border:0;background:transparent;color:rgba(255,255,255,.74);font:500 11px/1 -apple-system,BlinkMacSystemFont,sans-serif;padding:3px 8px;border-radius:5px;cursor:pointer}',
+      '#mw-nm-panel .mw-nm-tabs-act button:hover{background:rgba(255,255,255,.1);color:#fff}',
+      '#mw-nm-panel .mw-nm-tabs-act button:active{background:rgba(255,255,255,.16)}',
+      '#mw-nm-panel .mw-nm-tabs{display:flex;flex-direction:column;gap:5px;margin:0 0 6px;padding-right:2px;overflow:visible}',
+      '#mw-nm-panel[data-cols="2"] .mw-nm-body{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,300px);grid-template-areas:"colL colR" "colM colM";gap:12px 14px;align-items:start;align-content:start}',
+      '#mw-nm-panel[data-cols="2"] .mw-nm-colL{grid-area:colL}',
+      '#mw-nm-panel[data-cols="2"] .mw-nm-colM{grid-area:colM}',
+      '#mw-nm-panel[data-cols="2"] .mw-nm-colR{grid-area:colR}',
+      '#mw-nm-panel[data-cols="2"] .mw-nm-locs{margin-bottom:0}',
+      '#mw-nm-panel[data-cols="1"] .mw-nm-body{display:flex;flex-direction:column}',
+      '#mw-nm-panel[data-cols="3"][data-locs="0"] .mw-nm-body{grid-template-columns:228px minmax(0,1fr)}',
+      '#mw-nm-panel[data-cols="3"][data-locs="0"] .mw-nm-colR{display:none}',
+      '#mw-nm-panel[data-cols="2"][data-locs="0"] .mw-nm-body{grid-template-columns:minmax(0,1fr);grid-template-areas:"colL" "colM"}',
+      '#mw-nm-panel[data-cols="2"][data-locs="0"] .mw-nm-colR{display:none}',
+      '#mw-nm-panel[data-cols="3"] .mw-nm-body{display:grid;grid-template-columns:228px minmax(0,1fr) 288px;gap:0 14px;align-items:start;align-content:start}',
+      '#mw-nm-panel[data-cols="3"] .mw-nm-colL .mw-nm-grid{grid-template-columns:70px minmax(0,1fr);column-gap:8px;padding:4px 9px}',
+      '#mw-nm-panel[data-cols="3"] .mw-nm-colL .mw-nm-grid b{display:block;line-height:27px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}',
+      '#mw-nm-panel[data-cols="3"] .mw-nm-status .mw-nm-grid:last-child{margin-bottom:10px}',
+      '#mw-nm-panel[data-cols="3"] .mw-nm-btns{flex-direction:column;flex-wrap:nowrap;gap:6px}',
+      '#mw-nm-panel[data-cols="3"] .mw-nm-btns .mw-nm-btn{width:100%;flex:0 0 auto}',
+      '#mw-nm-panel[data-cols="3"] .mw-nm-locs{margin-bottom:0}',
+      '#mw-nm-panel[data-cols="3"] .mw-nm-locs-list{max-height:clamp(200px,calc(100vh - 340px),520px)}',
+      '#mw-nm-panel .mw-nm-manuals{display:flex;flex-direction:column;gap:5px;margin:0 0 10px;max-height:190px;overflow:auto;padding-right:2px}',
+      '#mw-nm-panel .mw-nm-manuals[hidden]{display:none!important}',
+      '#mw-nm-panel .mw-nm-perrow{padding:6px 7px;border-radius:8px;border:1px solid rgba(255,255,255,.07);background:rgba(255,255,255,.05);font-size:12.5px;line-height:1.35;color:#f5f5f7}',
+      '#mw-nm-panel .mw-nm-perrow:hover{background:rgba(255,255,255,.075);border-color:rgba(255,255,255,.12)}',
+      '#mw-nm-panel .mw-nm-tabrow{display:flex;flex-direction:column;gap:4px}',
+      '#mw-nm-panel .mw-nm-tabrow:not(.off){background:rgba(var(--mw-nm-acc-rgb),.07);border-color:rgba(var(--mw-nm-acc-rgb),.22)}',
+      '#mw-nm-panel .mw-nm-manualrow{display:grid;grid-template-columns:auto minmax(0,1fr) auto;grid-template-areas:"tag name rm" "cond cond cond";column-gap:6px;row-gap:4px;align-items:center}',
+      '#mw-nm-panel .mw-nm-manualrow .mw-nm-manualtag{grid-area:tag}',
+      '#mw-nm-panel .mw-nm-manualrow .mw-nm-pername{grid-area:name}',
+      '#mw-nm-panel .mw-nm-manualrow .mw-nm-rm{grid-area:rm;justify-self:end}',
+      '#mw-nm-panel .mw-nm-manualrow .mw-nm-itemfilter{grid-area:cond;width:100%;max-width:340px}',
+      '#mw-nm-panel .mw-nm-tabmain{display:flex;align-items:center;gap:5px;width:100%;min-width:0;cursor:pointer;user-select:none;-webkit-user-select:none}',
+      '#mw-nm-panel .mw-nm-tabmain input[type="checkbox"]{margin:0;width:14px;height:14px;accent-color:var(--mw-nm-acc);cursor:pointer;flex:0 0 14px}',
+      '#mw-nm-panel .mw-nm-tabrow.off .mw-nm-tabname{opacity:.45}',
+      '#mw-nm-panel .mw-nm-tabrow.off .mw-nm-itemfilter{opacity:.72}',
+      '#mw-nm-panel .mw-nm-tabname{flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}',
+      '#mw-nm-panel .mw-nm-tabcur{font-style:normal;font-size:10px;font-weight:600;color:var(--mw-nm-acc);background:rgba(var(--mw-nm-acc-rgb),.14);border:1px solid rgba(var(--mw-nm-acc-rgb),.3);border-radius:5px;padding:0 5px;flex:0 0 auto}',
+      '#mw-nm-panel .mw-nm-tabs-empty{font-size:12px;color:rgba(235,235,245,.5);padding:6px 2px;line-height:1.5}',
+      '#mw-nm-panel .mw-nm-pername{flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}',
+      '#mw-nm-panel .mw-nm-manualtag{font-size:10px;font-weight:600;color:var(--mw-nm-acc);background:rgba(var(--mw-nm-acc-rgb),.14);border:1px solid rgba(var(--mw-nm-acc-rgb),.3);border-radius:5px;padding:0 5px;flex:0 0 auto;line-height:1.55}',
+      '#mw-nm-panel .mw-nm-itemfilter{display:flex;align-items:center;gap:4px;min-width:0}',
+      '#mw-nm-panel .mw-nm-tabrow .mw-nm-itemfilter{padding-left:19px;width:100%;max-width:356px}',
+      '#mw-nm-panel .mw-nm-iff{display:flex;align-items:center;gap:2px;flex:1 1 0;min-width:0}',
+      '#mw-nm-panel .mw-nm-tabrow .mw-nm-iff:first-child{flex-grow:1.3}',
+      '#mw-nm-panel .mw-nm-itemfilter i{font-style:normal;color:rgba(235,235,245,.5);flex:0 0 auto;font-size:10px;line-height:1}',
+      '#mw-nm-panel .mw-nm-itemfilter input{flex:1 1 auto;width:0;min-width:0;height:22px;padding:0 5px;border-radius:5px;border:1px solid rgba(255,255,255,.1);background:rgba(0,0,0,.22);color:#f5f5f7;font:600 11px/1 -apple-system,BlinkMacSystemFont,"SF Pro Text",sans-serif;text-align:right;outline:none;box-shadow:inset 0 1px 1px rgba(0,0,0,.16)}',
+      '#mw-nm-panel .mw-nm-itemfilter input::placeholder{color:rgba(235,235,245,.3);font-weight:400}',
+      '#mw-nm-panel .mw-nm-itemfilter input.own{border-color:rgba(var(--mw-nm-acc-rgb),.55);background:rgba(var(--mw-nm-acc-rgb),.13);color:var(--mw-nm-acc-ink);box-shadow:none}',
+      '#mw-nm-panel .mw-nm-itemfilter input:focus{border-color:rgba(var(--mw-nm-acc-rgb),.85);background:rgba(0,0,0,.26);box-shadow:0 0 0 2.5px rgba(var(--mw-nm-acc-rgb),.28)}',
+      '#mw-nm-panel .mw-nm-rm{appearance:none;-webkit-appearance:none;display:flex;align-items:center;justify-content:center;width:18px;height:18px;border:0;background:transparent;color:rgba(235,235,245,.48);font:500 14px/1 -apple-system,BlinkMacSystemFont,sans-serif;cursor:pointer;padding:0;border-radius:50%;flex:0 0 auto}',
+      '#mw-nm-panel .mw-nm-rm:hover{color:#fff;background:rgba(255,255,255,.16)}',
+      '#mw-nm-panel .mw-nm-watch{margin:0 0 10px}',
+      '#mw-nm-panel .mw-nm-watch-head{display:flex;align-items:center;justify-content:space-between;gap:8px;margin:0 0 7px;padding:0 2px;color:rgba(235,235,245,.52);font-size:11.5px;font-weight:600;letter-spacing:.01em}',
+      '#mw-nm-panel .mw-nm-watch-edit{appearance:none;-webkit-appearance:none;height:22px;border:1px solid rgba(255,255,255,.13);background:rgba(255,255,255,.1);color:rgba(255,255,255,.84);font:500 11px/1 -apple-system,BlinkMacSystemFont,"SF Pro Text",sans-serif;padding:0 8px;border-radius:5px;cursor:pointer}',
+      '#mw-nm-panel .mw-nm-watch-edit:hover{background:rgba(255,255,255,.16);color:#fff}',
+      '#mw-nm-panel .mw-nm-watch-list{display:flex;flex-direction:column;gap:5px;max-height:clamp(150px,calc(100vh - 380px),380px);overflow:auto;padding-right:2px}',
+      '#mw-nm-panel .mw-nm-watch-item{display:flex;align-items:center;gap:7px;padding:6px 9px;border-radius:8px;border:1px solid rgba(255,255,255,.07);background:rgba(255,255,255,.05);font-size:12.5px;min-width:0}',
+      '#mw-nm-panel .mw-nm-watch-item .mw-nm-pername{font-weight:600;flex:0 1 auto;max-width:46%}',
+      '#mw-nm-panel .mw-nm-watch-cond{margin-left:auto;min-width:0;font-size:11px;color:rgba(235,235,245,.55);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;text-align:right}',
+      '#mw-nm-panel .mw-nm-watch-empty{font-size:12px;line-height:1.5;color:rgba(235,235,245,.5);padding:6px 2px}',
+      '#mw-nm-panel .mw-nm-add{display:flex;gap:6px;margin:0 0 9px}',
+      '#mw-nm-panel .mw-nm-add input{flex:1 1 auto;min-width:0;height:28px;padding:0 9px;border-radius:6px;border:1px solid rgba(255,255,255,.12);background:rgba(0,0,0,.22);box-shadow:inset 0 1px 2px rgba(0,0,0,.22);color:#f5f5f7;font:400 12.5px/1 -apple-system,BlinkMacSystemFont,"SF Pro Text",sans-serif;outline:none}',
+      '#mw-nm-panel .mw-nm-add input::placeholder{color:rgba(235,235,245,.38)}',
+      '#mw-nm-panel .mw-nm-add input:focus{border-color:rgba(var(--mw-nm-acc-rgb),.8);box-shadow:0 0 0 3px rgba(var(--mw-nm-acc-rgb),.28)}',
+      '#mw-nm-panel .mw-nm-add .mw-nm-btn{height:28px;padding:0 12px;font-size:12.5px;flex:0 0 auto}',
+      '#mw-nm-panel .mw-nm-msg{font-size:12px;line-height:1.5;color:rgba(235,235,245,.74);background:rgba(255,255,255,.05);border:1px solid rgba(255,255,255,.06);border-radius:8px;padding:8px 10px;margin-bottom:10px;max-height:120px;overflow:auto;word-break:break-word}',
+      '#mw-nm-panel .mw-nm-btns{display:flex;gap:8px;flex-wrap:wrap}',
+      '#mw-nm-panel .mw-nm-btn{appearance:none;-webkit-appearance:none;display:inline-flex;align-items:center;justify-content:center;height:28px;border:1px solid rgba(255,255,255,.13);background:rgba(255,255,255,.1);box-shadow:0 1px 1px rgba(0,0,0,.18),inset 0 1px 0 rgba(255,255,255,.08);color:rgba(255,255,255,.92);font:500 13px/1 -apple-system,BlinkMacSystemFont,"SF Pro Text",sans-serif;padding:0 12px;border-radius:6px;cursor:pointer;white-space:nowrap}',
+      '#mw-nm-panel .mw-nm-btn:hover{background:rgba(255,255,255,.15)}',
+      '#mw-nm-panel .mw-nm-btn:active{background:rgba(255,255,255,.07)}',
+      '#mw-nm-panel .mw-nm-btn:disabled{opacity:.45;cursor:default}',
+      '#mw-nm-panel .mw-nm-btn[hidden]{display:none!important}',
+      '#mw-nm-panel .mw-nm-btn.primary{flex:1 1 auto;background:linear-gradient(180deg,var(--mw-nm-acc-hi),var(--mw-nm-acc));color:var(--mw-nm-acc-on);border-color:rgba(var(--mw-nm-acc-rgb),.6);font-weight:600;box-shadow:0 1px 2px rgba(0,0,0,.22),inset 0 1px 0 rgba(255,255,255,.22)}',
+      '#mw-nm-panel .mw-nm-btn.primary:hover{filter:brightness(1.06);background:linear-gradient(180deg,var(--mw-nm-acc-hi),var(--mw-nm-acc))}',
+      '#mw-nm-panel .mw-nm-btn.stop{flex:1 1 auto;background:rgba(255,69,58,.16);color:#ff6961;border-color:rgba(255,69,58,.38);box-shadow:none}',
+      '#mw-nm-panel .mw-nm-btn.stop:hover{background:rgba(255,69,58,.24)}',
+      '#mw-nm-panel .mw-nm-set{position:absolute;left:0;right:0;top:40px;bottom:0;z-index:18;display:flex;flex-direction:column;background:rgb(var(--mw-nm-bg-rgb));border-radius:0 0 12px 12px}',
+      '#mw-nm-panel .mw-nm-set[hidden]{display:none!important}',
+      '#mw-nm-panel .mw-nm-set-head{display:flex;align-items:center;gap:8px;flex:0 0 auto;padding:12px 16px 9px}',
+      '#mw-nm-panel .mw-nm-set-head > b{font-size:14px;font-weight:600;letter-spacing:-.01em;color:#fff}',
+      '#mw-nm-panel .mw-nm-set-head > em{font-style:normal;font-size:11px;color:rgba(235,235,245,.48)}',
+      '#mw-nm-panel .mw-nm-set-x{appearance:none;-webkit-appearance:none;margin-left:auto;display:inline-flex;align-items:center;justify-content:center;width:24px;height:24px;padding:0;border:0;border-radius:50%;background:rgba(255,255,255,.12);color:rgba(255,255,255,.82);font:500 16px/1 -apple-system,BlinkMacSystemFont,sans-serif;cursor:pointer}',
+      '#mw-nm-panel .mw-nm-set-x:hover{background:rgba(255,255,255,.2);color:#fff}',
+      '#mw-nm-panel .mw-nm-set-scroll{flex:1 1 auto;min-height:0;overflow:auto;padding:2px 16px 14px}',
+      '#mw-nm-panel .mw-nm-set-grid{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.3fr);gap:12px;align-items:start}',
+      '#mw-nm-panel[data-cols="1"] .mw-nm-set-grid{grid-template-columns:minmax(0,1fr)}',
+      '#mw-nm-panel .mw-nm-set-left,#mw-nm-panel .mw-nm-set-right{display:flex;flex-direction:column;gap:12px;min-width:0}',
+      '#mw-nm-panel .mw-nm-set-card{padding:10px 12px 11px;border-radius:10px;background:rgba(255,255,255,.05);border:1px solid rgba(255,255,255,.07);min-width:0}',
+      '#mw-nm-panel .mw-nm-set-card .mw-nm-tabs-head{margin-bottom:8px;padding:0}',
+      '#mw-nm-panel .mw-nm-set-tt{display:flex;align-items:center;justify-content:space-between;gap:8px;margin:0 0 8px;font-size:11.5px;font-weight:600;letter-spacing:.01em;color:rgba(235,235,245,.58)}',
+      '#mw-nm-panel .mw-nm-set-row{display:flex;align-items:center;justify-content:space-between;gap:10px;min-height:32px;box-shadow:inset 0 -1px 0 rgba(255,255,255,.06)}',
+      '#mw-nm-panel .mw-nm-set-row:last-of-type{box-shadow:none}',
+      '#mw-nm-panel .mw-nm-set-row > span{font-size:12.5px;color:rgba(235,235,245,.64)}',
+      '#mw-nm-panel .mw-nm-set-row .mw-nm-int{display:inline-flex;align-items:center;gap:5px}',
+      '#mw-nm-panel .mw-nm-set-row .mw-nm-int input{width:78px;height:26px;font-size:12.5px}',
+      '#mw-nm-panel .mw-nm-set-tip{margin-top:8px;font-size:10.5px;line-height:1.5;color:rgba(235,235,245,.42)}',
+      '#mw-nm-panel .mw-nm-set-card .mw-nm-add{margin-bottom:8px}',
+      '#mw-nm-panel .mw-nm-set-card .mw-nm-manuals{max-height:none;margin-bottom:0}',
+      '#mw-nm-panel .mw-nm-set-card .mw-nm-tabs{max-height:none;overflow:visible;margin-bottom:0}',
+      '#mw-nm-panel .mw-nm-set-foot{display:flex;align-items:center;justify-content:flex-end;gap:10px;flex:0 0 auto;padding:10px 16px 14px;border-top:1px solid rgba(255,255,255,.08);background:rgb(var(--mw-nm-bg-rgb))}',
+      '#mw-nm-panel .mw-nm-set-hint{margin-right:auto;font-size:11px;color:rgba(235,235,245,.42)}',
+      '#mw-nm-panel .mw-nm-set-foot .mw-nm-btn.primary{flex:0 0 auto;min-width:104px;height:30px;padding:0 18px}',
+      '#mw-nm-panel .mw-nm-resize{position:absolute;right:0;bottom:0;width:22px;height:22px;z-index:6;cursor:nwse-resize;touch-action:none}',
+      '#mw-nm-panel .mw-nm-resize::before,#mw-nm-panel .mw-nm-resize::after{content:"";position:absolute;right:6px;bottom:6px;border-right:1.5px solid rgba(255,255,255,.36);border-bottom:1.5px solid rgba(255,255,255,.36);border-radius:0 0 2px 0}',
+      '#mw-nm-panel .mw-nm-resize::before{width:10px;height:10px}',
+      '#mw-nm-panel .mw-nm-resize::after{width:4px;height:4px}',
+      '#mw-nm-fab{position:fixed;right:16px;bottom:16px;z-index:99999;display:flex;align-items:center;gap:7px;height:34px;padding:0 12px;border-radius:999px;border:1px solid rgba(var(--mw-nm-acc-rgb),.42);background:rgb(var(--mw-nm-bg-rgb));color:#f5f5f7;font:600 12px/1 -apple-system,BlinkMacSystemFont,"SF Pro Text",sans-serif;cursor:pointer;box-shadow:0 10px 28px rgba(0,0,0,.45),inset 0 1px 0 rgba(255,255,255,.1)}',
+      '#mw-nm-fab[hidden]{display:none!important}',
+      '#mw-nm-fab[data-on="1"]{border-color:rgba(48,209,88,.4)}',
+      '#mw-nm-fab .mw-nm-fab-ico{font-size:13px;line-height:1}',
+      '#mw-nm-fab .mw-nm-fab-badge{font-style:normal;font-weight:700;font-size:11px;line-height:1;background:var(--mw-nm-acc);color:var(--mw-nm-acc-on);border-radius:999px;padding:2px 6px}',
+      '#mw-nm-fab .mw-nm-fab-badge[hidden]{display:none!important}',
+      '@keyframes mw-nm-ping{to{transform:scale(2.6);opacity:0}}',
+      '#mw-nm-panel .mw-nm-locs{margin:0 0 10px}',
+      '#mw-nm-panel .mw-nm-locs[hidden]{display:none!important}',
+      '#mw-nm-panel .mw-nm-locs-head{display:flex;align-items:center;justify-content:space-between;gap:8px;margin:0 0 7px;padding:0 2px;color:rgba(235,235,245,.52);font-size:11.5px;font-weight:600;letter-spacing:.01em}',
+      '#mw-nm-panel .mw-nm-locs-head b{font-weight:600;color:rgba(235,235,245,.52)}',
+      '#mw-nm-panel .mw-nm-locs-head button{appearance:none;-webkit-appearance:none;height:22px;border:1px solid rgba(255,255,255,.13);background:rgba(255,255,255,.1);color:rgba(255,255,255,.84);font:500 11px/1 -apple-system,BlinkMacSystemFont,sans-serif;padding:0 8px;border-radius:5px;cursor:pointer}',
+      '#mw-nm-panel .mw-nm-locs-head button:hover{background:rgba(255,255,255,.16);color:#fff}',
+      '#mw-nm-panel .mw-nm-locs-head button[hidden]{display:none!important}',
+      '#mw-nm-panel .mw-nm-locs-acts{display:flex;align-items:center;gap:5px}',
+      '#mw-nm-panel .mw-nm-locs-list{display:flex;flex-direction:column;gap:6px;max-height:200px;overflow:auto}',
+      '#mw-nm-panel .mw-nm-loccard{appearance:none;-webkit-appearance:none;display:flex;align-items:stretch;gap:8px;width:100%;padding:6px;border-radius:8px;border:1px solid rgba(255,255,255,.08);background:rgba(255,255,255,.05);color:#f5f5f7;font:inherit;text-align:left;cursor:pointer}',
+      '#mw-nm-panel .mw-nm-loccard:hover{border-color:rgba(var(--mw-nm-acc-rgb),.55);background:rgba(var(--mw-nm-acc-rgb),.08)}',
+      '#mw-nm-panel .mw-nm-loccard:focus-visible{outline:2px solid rgba(var(--mw-nm-acc-rgb),.7);outline-offset:1px}',
+      '#mw-nm-panel .mw-nm-loccard .mw-nm-mmap{width:116px;flex:0 0 116px}',
+      '#mw-nm-panel .mw-nm-mmap{margin:0;min-width:0}',
+      '#mw-nm-panel .mw-nm-mmap-pic{position:relative;display:block;width:100%;border-radius:7px;overflow:hidden;background:#3a66c4;box-shadow:inset 0 0 0 1px rgba(255,255,255,.14)}',
+      '#mw-nm-panel .mw-nm-mmap-pic img{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;display:block;user-select:none;-webkit-user-select:none}',
+      '#mw-nm-panel .mw-nm-mmap-dot{position:absolute;z-index:2;width:10px;height:10px;margin:-5px 0 0 -5px;border-radius:50%;background:#ff3b3b;box-shadow:0 0 0 2px #fff,0 1px 5px rgba(0,0,0,.65)}',
+      '#mw-nm-panel .mw-nm-mmap-dot::after{content:"";position:absolute;inset:-2px;border-radius:50%;border:2px solid #ff3b3b;animation:mw-nm-ping 1.6s ease-out infinite}',
+      '#mw-nm-panel .mw-nm-mmap.sm .mw-nm-mmap-dot{width:9px;height:9px;margin:-4.5px 0 0 -4.5px}',
+      '#mw-nm-panel .mw-nm-mmap-none{display:flex;align-items:center;justify-content:center;min-height:54px;border-radius:7px;border:1px dashed rgba(255,255,255,.16);background:rgba(255,255,255,.04);color:rgba(235,235,245,.55);font:500 10.5px/1.35 -apple-system,BlinkMacSystemFont,sans-serif;text-align:center;padding:4px}',
+      '#mw-nm-panel .mw-nm-locinfo{display:flex;flex-direction:column;justify-content:center;gap:2px;min-width:0;flex:1 1 auto}',
+      '#mw-nm-panel .mw-nm-locseller{font-weight:600;font-size:12.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:#fff}',
+      '#mw-nm-panel .mw-nm-locitem,#mw-nm-panel .mw-nm-locwhere{font-size:11.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}',
+      '#mw-nm-panel .mw-nm-locitem{color:var(--mw-nm-acc-ink)}',
+      '#mw-nm-panel .mw-nm-locwhere{color:rgba(235,235,245,.58)}',
+      '#mw-nm-locpop{position:fixed;inset:0;z-index:100000;display:flex;align-items:center;justify-content:center;padding:16px;background:rgba(0,0,0,.48);font-family:-apple-system,BlinkMacSystemFont,"SF Pro Text","SF Pro Display","PingFang SC","Helvetica Neue",Arial,sans-serif;-webkit-font-smoothing:antialiased;color:#f5f5f7;text-align:left}',
+      '#mw-nm-locpop *{box-sizing:border-box}',
+      '#mw-nm-locpop .mw-nm-locbox{width:min(640px,calc(100vw - 24px));max-height:calc(100vh - 24px);overflow:auto;padding:14px 16px 16px;border-radius:12px;background:rgb(var(--mw-nm-bg-rgb));border:1px solid rgba(var(--mw-nm-acc-rgb),.42);box-shadow:0 0 0 .5px rgba(0,0,0,.55),0 28px 64px rgba(0,0,0,.6),0 6px 18px rgba(0,0,0,.35),inset 0 1px 0 rgba(255,255,255,.1)}',
+      '#mw-nm-locpop .mw-nm-lochead{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:10px;padding:0 2px}',
+      '#mw-nm-locpop .mw-nm-loctt{font-size:14px;font-weight:600;letter-spacing:-.01em}',
+      '#mw-nm-locpop .mw-nm-locx{appearance:none;-webkit-appearance:none;border:0;background:rgba(255,255,255,.12);color:rgba(255,255,255,.82);width:24px;height:24px;border-radius:50%;font:500 16px/1 -apple-system,BlinkMacSystemFont,sans-serif;cursor:pointer;display:flex;align-items:center;justify-content:center}',
+      '#mw-nm-locpop .mw-nm-locx:hover{background:rgba(255,255,255,.2);color:#fff}',
+      '#mw-nm-locpop .mw-nm-locbody{display:flex;flex-direction:column;gap:10px}',
+      '#mw-nm-locpop .mw-nm-locbig{display:flex;flex-direction:column;gap:9px}',
+      '#mw-nm-locpop .mw-nm-locbig.many{flex-direction:row;align-items:stretch;gap:10px;padding:8px;border:1px solid rgba(255,255,255,.08);border-radius:10px;background:rgba(255,255,255,.04)}',
+      '#mw-nm-locpop .mw-nm-mmap{margin:0;min-width:0}',
+      '#mw-nm-locpop .mw-nm-locbig:not(.many) .mw-nm-mmap{width:100%;max-width:600px;margin:0 auto}',
+      '#mw-nm-locpop .mw-nm-locbig.many .mw-nm-mmap{width:150px;flex:0 0 150px;align-self:center}',
+      '#mw-nm-locpop .mw-nm-mmap-pic{position:relative;display:block;width:100%;border-radius:8px;overflow:hidden;background:#3a66c4;box-shadow:inset 0 0 0 1px rgba(255,255,255,.16)}',
+      '#mw-nm-locpop .mw-nm-mmap-pic img{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;display:block;user-select:none;-webkit-user-select:none}',
+      '#mw-nm-locpop .mw-nm-mmap-dot{position:absolute;z-index:2;width:12px;height:12px;margin:-6px 0 0 -6px;border-radius:50%;background:#ff3b3b;box-shadow:0 0 0 2px #fff,0 1px 6px rgba(0,0,0,.7)}',
+      '#mw-nm-locpop .mw-nm-mmap-dot::after{content:"";position:absolute;inset:-2px;border-radius:50%;border:2px solid #ff3b3b;animation:mw-nm-ping 1.6s ease-out infinite}',
+      '#mw-nm-locpop .mw-nm-mmap-none{display:flex;align-items:center;justify-content:center;min-height:110px;border-radius:8px;border:1px dashed rgba(255,255,255,.18);background:rgba(255,255,255,.04);color:rgba(235,235,245,.58);font-size:12px;padding:8px;text-align:center}',
+      '#mw-nm-locpop .mw-nm-locbig-info{display:flex;flex-direction:column;gap:3px;min-width:0;flex:1 1 auto;justify-content:center}',
+      '#mw-nm-locpop .mw-nm-locbig-name{font-size:12px;color:rgba(235,235,245,.58)}',
+      '#mw-nm-locpop .mw-nm-locbig-sell{font-size:15px;font-weight:600;color:#fff;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}',
+      '#mw-nm-locpop .mw-nm-locbig-meta{font-size:13px;font-weight:600;color:var(--mw-nm-acc-ink)}',
+      '#mw-nm-locpop .mw-nm-locbig-where{font-size:12px;color:rgba(235,235,245,.7)}',
+      '#mw-nm-locpop .mw-nm-locbig-nodot{font-size:11.5px;line-height:1.45;color:#ffc9d2;background:rgba(255,69,58,.1);border:1px solid rgba(255,69,58,.24);border-radius:7px;padding:5px 7px;margin-top:3px}',
+      '#mw-nm-locpop .mw-nm-locopen{align-self:flex-start;margin-top:6px;appearance:none;-webkit-appearance:none;height:28px;border:1px solid rgba(var(--mw-nm-acc-rgb),.55);background:linear-gradient(180deg,var(--mw-nm-acc-hi),var(--mw-nm-acc));color:var(--mw-nm-acc-on);font:600 12px/1 -apple-system,BlinkMacSystemFont,sans-serif;padding:0 12px;border-radius:6px;cursor:pointer;white-space:nowrap;box-shadow:0 1px 2px rgba(0,0,0,.22),inset 0 1px 0 rgba(255,255,255,.22)}',
+      '#mw-nm-locpop .mw-nm-locopen:hover{filter:brightness(1.07)}',
+      '#mw-nm-locpop .mw-nm-lochead-left{display:flex;align-items:center;gap:7px;min-width:0}',
+      '#mw-nm-locpop .mw-nm-lochead-acts{display:flex;align-items:center;gap:6px;flex:0 0 auto}',
+      '#mw-nm-locpop .mw-nm-lochist-btn{appearance:none;-webkit-appearance:none;height:24px;border:1px solid rgba(255,255,255,.13);background:rgba(255,255,255,.1);color:rgba(255,255,255,.86);font:500 11.5px/1 -apple-system,BlinkMacSystemFont,sans-serif;padding:0 9px;border-radius:6px;cursor:pointer;white-space:nowrap}',
+      '#mw-nm-locpop .mw-nm-lochist-btn:hover{background:rgba(255,255,255,.16);color:#fff}',
+      '#mw-nm-locpop .mw-nm-locback{padding:0 8px}',
+      '#mw-nm-locpop .mw-nm-lochist{max-height:min(62vh,520px);overflow:auto;gap:6px}',
+      '#mw-nm-locpop .mw-nm-histrow{appearance:none;-webkit-appearance:none;display:flex;align-items:center;gap:10px;width:100%;padding:8px 9px;border-radius:8px;border:1px solid rgba(255,255,255,.07);background:rgba(255,255,255,.05);color:#f5f5f7;font:inherit;text-align:left;cursor:pointer}',
+      '#mw-nm-locpop .mw-nm-histrow:hover{border-color:rgba(var(--mw-nm-acc-rgb),.5);background:rgba(var(--mw-nm-acc-rgb),.09)}',
+      '#mw-nm-locpop .mw-nm-histrow:focus-visible{outline:2px solid rgba(var(--mw-nm-acc-rgb),.7);outline-offset:1px}',
+      '#mw-nm-locpop .mw-nm-hist-time{flex:0 0 76px;font-size:11px;font-weight:500;color:rgba(235,235,245,.58);white-space:nowrap;font-variant-numeric:tabular-nums}',
+      '#mw-nm-locpop .mw-nm-hist-main{display:flex;flex-direction:column;gap:1px;min-width:0;flex:1 1 auto}',
+      '#mw-nm-locpop .mw-nm-hist-seller{font-size:13px;font-weight:600;color:#fff;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}',
+      '#mw-nm-locpop .mw-nm-hist-item{font-size:12px;font-weight:500;color:var(--mw-nm-acc-ink);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}',
+      '#mw-nm-locpop .mw-nm-hist-where{font-size:11.5px;color:rgba(235,235,245,.62);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}',
+      '#mw-nm-locpop .mw-nm-hist-go{flex:0 0 auto;font-size:11.5px;font-weight:600;color:var(--mw-nm-acc);white-space:nowrap}',
+      '#mw-nm-locpop .mw-nm-locempty{padding:22px 12px;border:1px dashed rgba(255,255,255,.18);border-radius:10px;background:rgba(255,255,255,.04);color:rgba(235,235,245,.62);font-size:12px;line-height:1.6;text-align:center}',
+      '#tbl .tr.mw-nm-new{background:linear-gradient(90deg,rgba(var(--mw-nm-acc-rgb),.16),rgba(var(--mw-nm-acc-rgb),0) 72%)!important;box-shadow:inset 3px 0 0 var(--mw-nm-acc)}',
+      // 最近成交标题右上角「合适的买入价」（侧栏 .hp-h + 详情 #pSales .ch）
+      '.mw-nm-buy{display:flex;flex-direction:column;align-items:flex-end;justify-content:center;gap:1px;min-width:96px;padding:5px 10px 5px 11px;border-radius:10px;background:linear-gradient(135deg,rgba(255,198,92,.17),rgba(255,198,92,.07));box-shadow:inset 0 0 0 1px rgba(255,198,92,.4),0 1px 2px rgba(0,0,0,.16);line-height:1.15;white-space:nowrap;text-align:right;flex:0 0 auto;font-family:var(--ui,-apple-system,BlinkMacSystemFont,"SF Pro Text","PingFang SC","Helvetica Neue",Arial,sans-serif);cursor:help}',
+      '.hp-h > .mw-nm-buy{grid-column:2;grid-row:1 / span 2;justify-self:end;align-self:center}',
+      '#pSales .ch > .mw-nm-buy{margin-left:auto}',
+      '.mw-nm-buy .mw-nm-buy-k{font-size:10.5px;font-weight:600;color:var(--ink3,#8d97a8);letter-spacing:.01em}',
+      '.mw-nm-buy .mw-nm-buy-v{font:800 17px/1.1 var(--ui,-apple-system,BlinkMacSystemFont,"SF Pro Text","PingFang SC","Helvetica Neue",Arial,sans-serif);color:var(--gold,#ffc65c);font-variant-numeric:tabular-nums;letter-spacing:-.01em}',
+      '.mw-nm-buy .mw-nm-buy-p{display:flex;align-items:baseline;gap:4px;margin-top:1px;padding-top:1px;border-top:1px solid rgba(255,198,92,.22)}',
+      '.mw-nm-buy .mw-nm-buy-pk{font-size:10px;font-weight:600;color:var(--ink3,#8d97a8);letter-spacing:.01em}',
+      '.mw-nm-buy .mw-nm-buy-pv{font:800 12px/1.15 var(--ui,-apple-system,BlinkMacSystemFont,"SF Pro Text","PingFang SC","Helvetica Neue",Arial,sans-serif);color:#8ee6b0;font-variant-numeric:tabular-nums;letter-spacing:-.01em}',
+      '@media(max-width:560px){.mw-nm-buy{min-width:0;padding:4px 8px}.mw-nm-buy .mw-nm-buy-k{font-size:10px}.mw-nm-buy .mw-nm-buy-v{font-size:15px}.mw-nm-buy .mw-nm-buy-pk{font-size:9.5px}.mw-nm-buy .mw-nm-buy-pv{font-size:11px}}',
+    ].join('\n');
+    (doc.head || doc.documentElement).appendChild(st);
+  }
+
+  // ======================= 面板位置 / 大小（标题栏拖动、右下角缩放、记住） =======================
+  function viewSize() {
+    return {
+      w: Math.max(1, window.innerWidth || document.documentElement.clientWidth || 1024),
+      h: Math.max(1, window.innerHeight || document.documentElement.clientHeight || 768),
+    };
+  }
+
+  // 把面板位置和大小限制在可视区域内，并保证不小于最小尺寸
+  function clampGeom(g) {
+    const v = viewSize();
+    const m = CFG.panelMargin;
+    const maxW = Math.max(CFG.panelMinWidth, v.w - m * 3);
+    const maxH = Math.max(CFG.panelMinHeight, v.h - m * 3);
+    const width = Math.max(CFG.panelMinWidth, Math.min(Math.round(Number(g.width) || CFG.panelWidth), maxW));
+    const height = Math.max(CFG.panelMinHeight, Math.min(Math.round(Number(g.height) || 0) || CFG.panelMinHeight, maxH));
+    const left = Math.max(m, Math.min(Math.round(Number(g.left) || 0), Math.max(m, v.w - width - m)));
+    const top = Math.max(m, Math.min(Math.round(Number(g.top) || 0), Math.max(m, v.h - height - m)));
+    return { left: left, top: top, width: width, height: height };
+  }
+
+  // 面板当前实际生效的宽度（没有保存几何时用默认宽度，但不超过视口）
+  function panelEffectiveWidth() {
+    const v = viewSize();
+    const m = CFG.panelMargin;
+    const maxW = Math.max(CFG.panelMinWidth, v.w - m * 3);
+    const w = panelGeom ? panelGeom.width : CFG.panelWidth;
+    return Math.max(CFG.panelMinWidth, Math.min(Math.round(w), maxW));
+  }
+
+  // 宽度足够时切成三栏工作台（>=920）或两栏（>=700），太窄时回到上下单栏
+  function applyPanelCols() {
+    if (!panel) return;
+    const w = panelEffectiveWidth();
+    panel.setAttribute('data-cols', w >= CFG.panelThreeColMin ? '3' : (w >= CFG.panelTwoColMin ? '2' : '1'));
+  }
+
+  // 把记住的位置/大小应用到面板上（panelGeom 为空 = 默认右下角、宽度用 CSS 默认值、高度自适应）
+  function applyGeom() {
+    if (!panel) return;
+    if (!panelGeom) {
+      panel.style.left = '';
+      panel.style.top = '';
+      panel.style.right = '';
+      panel.style.bottom = '';
+      panel.style.width = '';
+      panel.style.height = '';
+      applyPanelCols();
+      return;
+    }
+    panelGeom = clampGeom(panelGeom);
+    panel.style.left = panelGeom.left + 'px';
+    panel.style.top = panelGeom.top + 'px';
+    panel.style.right = 'auto';
+    panel.style.bottom = 'auto';
+    panel.style.width = panelGeom.width + 'px';
+    panel.style.height = panelGeom.height + 'px';
+    applyPanelCols();
+  }
+
+  // 最大化：铺满视口（四周留最小边距）；不改写已保存的普通位置/大小，退出时原样还原
+  function zoomGeom() {
+    const v = viewSize();
+    const m = CFG.panelMargin;
+    return clampGeom({ left: m, top: m, width: v.w - m * 2, height: v.h - m * 2 });
+  }
+
+  function syncZoomUI() {
+    if (!panel) return;
+    if (state.zoomed) panel.setAttribute('data-zoom', '1');
+    else panel.removeAttribute('data-zoom');
+    const zb = panel.querySelector('[data-act="zoom"]');
+    if (zb) {
+      zb.title = state.zoomed ? '还原面板大小' : '最大化（铺满窗口，再点还原）';
+      zb.setAttribute('aria-label', state.zoomed ? '还原面板大小' : '最大化面板');
+      zb.setAttribute('aria-pressed', state.zoomed ? 'true' : 'false');
+    }
+  }
+
+  // 拖动/缩放时退出最大化（当前最大化后的位置大小作为新的普通状态），不恢复旧尺寸
+  function exitZoomForEdit() {
+    if (!state.zoomed) return;
+    state.zoomed = false;
+    zoomRestore = null;
+    syncZoomUI();
+  }
+
+  function toggleZoom() {
+    if (!panel) return false;
+    if (state.zoomed) {
+      state.zoomed = false;
+      panelGeom = zoomRestore;
+      zoomRestore = null;
+      applyGeom();
+    } else {
+      zoomRestore = panelGeom ? Object.assign({}, panelGeom) : null;
+      state.zoomed = true;
+      panelGeom = zoomGeom();
+      applyGeom();
+    }
+    syncZoomUI();
+    return state.zoomed;
+  }
+
+  function saveGeom() {
+    try {
+      if (panelGeom) localStorage.setItem(LS_GEOM, JSON.stringify(panelGeom));
+      else localStorage.removeItem(LS_GEOM);
+    } catch (e) { /* ignore */ }
+  }
+
+  function parseGeomRaw(raw) {
+    if (!raw) return null;
+    try {
+      const o = JSON.parse(raw);
+      if (!o || typeof o !== 'object') return null;
+      const nums = ['left', 'top', 'width', 'height'].map(function (k) { return Number(o[k]); });
+      if (!nums.every(function (n) { return isFinite(n); })) return null;
+      if (nums[2] <= 0 || nums[3] <= 0) return null;
+      return { left: nums[0], top: nums[1], width: nums[2], height: nums[3] };
+    } catch (e) { return null; }
+  }
+
+  function loadGeom() {
+    panelGeom = null;
+    let migrated = false;
+    try {
+      let g = parseGeomRaw(localStorage.getItem(LS_GEOM));
+      if (!g) {
+        // 上一版（v2，两栏默认 800px）迁移：宽度仍是旧默认 800 的，说明没自己改过大小，保持右边缘不动扩到三栏默认宽度；
+        // 自己调过宽度的原样保留
+        const v2 = parseGeomRaw(localStorage.getItem(LS_GEOM_OLD));
+        if (v2) {
+          if (v2.width === 800) {
+            const v = viewSize();
+            const newW = Math.min(CFG.panelWidth, Math.max(CFG.panelMinWidth, v.w - CFG.panelMargin * 3));
+            g = { left: v2.left + v2.width - newW, top: v2.top, width: newW, height: v2.height };
+          } else {
+            g = v2;
+          }
+          migrated = true;
+        } else {
+          // 更早的单栏（默认 380px）记录迁移：保持右边缘不动，把宽度扩到三栏默认宽度
+          const old = parseGeomRaw(localStorage.getItem(LS_GEOM_V1));
+          if (old) {
+            if (old.width < CFG.panelTwoColMin) {
+              const v = viewSize();
+              const newW = Math.min(CFG.panelWidth, Math.max(CFG.panelMinWidth, v.w - CFG.panelMargin * 3));
+              g = { left: old.left + old.width - newW, top: old.top, width: newW, height: old.height };
+            } else {
+              g = old;
+            }
+            migrated = true;
+          }
+        }
+      }
+      if (!g) return;
+      panelGeom = clampGeom(g);
+    } catch (e) { panelGeom = null; }
+    if (migrated) saveGeom();
+  }
+
+  // 标题栏拖动移动 / 右下角拖动缩放；松手后记住
+  function attachPanelDrag(el) {
+    const head = el.querySelector('.mw-nm-head');
+    const grip = el.querySelector('.mw-nm-resize');
+    const onDown = function (ev, mode) {
+      if (ev.button != null && ev.button !== 0) return;
+      if (mode === 'move' && ev.target && ev.target.closest && ev.target.closest('button,input,a,select,textarea')) return;
+      ev.preventDefault();
+      const r = el.getBoundingClientRect();
+      const start = { mx: ev.clientX, my: ev.clientY, left: r.left, top: r.top, width: r.width, height: r.height };
+      const doc = el.ownerDocument || document;
+      el.classList.add('mw-nm-dragging');
+      const onMove = function (e) {
+        const dx = e.clientX - start.mx;
+        const dy = e.clientY - start.my;
+        if (dx || dy) exitZoomForEdit();
+        panelGeom = mode === 'move'
+          ? clampGeom({ left: start.left + dx, top: start.top + dy, width: start.width, height: start.height })
+          : clampGeom({ left: start.left, top: start.top, width: start.width + dx, height: start.height + dy });
+        applyGeom();
+      };
+      const onUp = function () {
+        doc.removeEventListener('pointermove', onMove);
+        doc.removeEventListener('pointerup', onUp);
+        doc.removeEventListener('pointercancel', onUp);
+        el.classList.remove('mw-nm-dragging');
+        if (panelGeom) saveGeom();
+      };
+      doc.addEventListener('pointermove', onMove);
+      doc.addEventListener('pointerup', onUp);
+      doc.addEventListener('pointercancel', onUp);
+    };
+    if (head) {
+      head.addEventListener('pointerdown', function (ev) { onDown(ev, 'move'); });
+      // macOS 习惯：双击标题栏空白处 最大化 / 还原
+      head.addEventListener('dblclick', function (ev) {
+        if (ev.target && ev.target.closest && ev.target.closest('button,input,a,select,textarea')) return;
+        toggleZoom();
+      });
+    }
+    if (grip) grip.addEventListener('pointerdown', function (ev) { onDown(ev, 'resize'); });
+  }
+
+  function setMsg(s) {
+    msgText = s;
+    if (panel) {
+      const el = panel.querySelector('[data-el="msg"]');
+      if (el) el.textContent = s;
+    }
+  }
+
+  function updateNextLabel() {
+    if (!panel) return;
+    const el = panel.querySelector('[data-el="next"]');
+    if (!el) return;
+    if (!state.enabled) { el.textContent = '—'; return; }
+    if (state.busy) { el.textContent = '检查中…'; return; }
+    if (!state.nextCheckAt) { el.textContent = '—'; return; }
+    const sec = Math.max(0, Math.ceil((state.nextCheckAt - Date.now()) / 1000));
+    el.textContent = sec + ' 秒后';
+  }
+
+  // 逐物品条件输入框（价≤ / 量≥ / 升≥ / 攻≥），和标签页勾选 / 手动物品行放在同一行
+  function makeItemFilterControls(id, name) {
+    const wrap = document.createElement('span');
+    wrap.className = 'mw-nm-itemfilter';
+    const l1 = document.createElement('i');
+    l1.textContent = '价≤';
+    const ip = document.createElement('input');
+    ip.type = 'text';
+    ip.className = 'p';
+    ip.setAttribute('data-item-id', id);
+    ip.setAttribute('data-kind', 'p');
+    ip.setAttribute('inputmode', 'decimal');
+    ip.setAttribute('autocomplete', 'off');
+    ip.setAttribute('spellcheck', 'false');
+    ip.setAttribute('aria-label', name + ' 的单独价格上限');
+    const l2 = document.createElement('i');
+    l2.textContent = '量≥';
+    const iq = document.createElement('input');
+    iq.type = 'text';
+    iq.className = 'q';
+    iq.setAttribute('data-item-id', id);
+    iq.setAttribute('data-kind', 'q');
+    iq.setAttribute('inputmode', 'numeric');
+    iq.setAttribute('autocomplete', 'off');
+    iq.setAttribute('spellcheck', 'false');
+    iq.setAttribute('aria-label', name + ' 的单独数量下限');
+    const l3 = document.createElement('i');
+    l3.textContent = '升≥';
+    const is = document.createElement('input');
+    is.type = 'text';
+    is.className = 's';
+    is.setAttribute('data-item-id', id);
+    is.setAttribute('data-kind', 's');
+    is.setAttribute('inputmode', 'numeric');
+    is.setAttribute('autocomplete', 'off');
+    is.setAttribute('spellcheck', 'false');
+    is.setAttribute('aria-label', name + ' 的装备可升级次数下限');
+    const l4 = document.createElement('i');
+    l4.textContent = '攻≥';
+    const ia = document.createElement('input');
+    ia.type = 'text';
+    ia.className = 'a';
+    ia.setAttribute('data-item-id', id);
+    ia.setAttribute('data-kind', 'a');
+    ia.setAttribute('inputmode', 'numeric');
+    ia.setAttribute('autocomplete', 'off');
+    ia.setAttribute('spellcheck', 'false');
+    ia.setAttribute('aria-label', name + ' 的装备攻击力下限');
+    [ [l1, ip], [l2, iq], [l3, is], [l4, ia] ].forEach(function (pair) {
+      const g = document.createElement('span');
+      g.className = 'mw-nm-iff';
+      g.appendChild(pair[0]);
+      g.appendChild(pair[1]);
+      wrap.appendChild(g);
+    });
+    return wrap;
+  }
+
+  function itemRowTitle(id, name, manual) {
+    const gq = state.minQty == null ? '不限' : state.minQty + ' 个';
+    return (manual ? '手动监控：' : '') + name + '（ID ' + id + '）' +
+      '\n当前生效：' + itemFilterDesc(id) +
+      '\n价格上限：留空 = 不限，填数字（支持 8m / 350k 写法）= 只对这个物品生效；数量下限：留空 = 跟随全局（' + gq + '），填「不限」= 这个物品不限数量，填数字 = 数量达到这个数及以上才通知；可升级次数（装备）：留空 = 不限，填数字 = 只通知剩余可升级次数达到这个数及以上的装备挂单；攻击力（装备）：留空 = 不限，填数字 = 只通知攻击力达到这个数及以上的装备挂单（非装备挂单均不受影响）。';
+  }
+
+  // 同步某一行的名称、条件输入框的值 / 占位符 / 高亮与悬浮说明（输入中的框不覆盖）
+  function syncItemRow(row, id, doc) {
+    const o = state.itemFilters.get(String(id)) || {};
+    const ownP = hasOwn(o, 'p');
+    const ownQ = hasOwn(o, 'q');
+    const ownS = hasOwn(o, 's');
+    const ownA = hasOwn(o, 'a');
+    const manual = row.getAttribute('data-manual') === '1';
+    const nm = resolveItemName(id);
+    const nmEl = row.querySelector('.mw-nm-pername');
+    if (nmEl) nmEl.textContent = manual && nm === ('物品 ' + id) ? String(id) : nm;
+    const ip = row.querySelector('input.p');
+    const iq = row.querySelector('input.q');
+    const is = row.querySelector('input.s');
+    const ia = row.querySelector('input.a');
+    if (ip) {
+      if (doc.activeElement !== ip) ip.value = perInputValue('p', o);
+      ip.placeholder = '不限';
+      ip.classList.toggle('own', ownP);
+    }
+    if (iq) {
+      if (doc.activeElement !== iq) iq.value = perInputValue('q', o);
+      iq.placeholder = state.minQty == null ? '不限' : String(state.minQty);
+      iq.classList.toggle('own', ownQ);
+    }
+    if (is) {
+      if (doc.activeElement !== is) is.value = perInputValue('s', o);
+      is.placeholder = '不限';
+      is.classList.toggle('own', ownS);
+    }
+    if (ia) {
+      if (doc.activeElement !== ia) ia.value = perInputValue('a', o);
+      ia.placeholder = '不限';
+      ia.classList.toggle('own', ownA);
+    }
+    row.title = itemRowTitle(id, nm, manual);
+  }
+
+  function updateUI(rowCount) {
+    if (!panel) return;
+    const doc = panel.ownerDocument || document;
+    const q = (k) => panel.querySelector('[data-el="' + k + '"]');
+    const hasTable = !!getTable() && listTabActive();
+    const items = getMonitoredItems();
+    let rows = rowCount;
+    if (rows == null) {
+      const rr = hasTable ? readRows() : null;
+      rows = rr ? rr.length : null;
+    }
+    panel.setAttribute('data-on', state.enabled ? '1' : '0');
+    panel.setAttribute('data-err', state.lastError ? '1' : '0');
+
+    const st = q('state');
+    let stateTxt;
+    if (!state.enabled) stateTxt = '未开启';
+    else if (state.busy) stateTxt = '检查中…';
+    else if (!items.length) stateTxt = '等待物品';
+    else if (state.lastError) stateTxt = '监控中（有异常）';
+    else stateTxt = '监控中 · ' + items.length + ' 个';
+    st.textContent = stateTxt;
+    st.className = state.enabled ? (state.lastError ? 'mw-nm-bad' : 'mw-nm-ok') : '';
+
+    const it = q('items');
+    if (items.length) {
+      const names = items.map(function (t) { return t.name; });
+      const head = names.slice(0, 2).join('、') + (names.length > 2 ? ' 等' : '');
+      it.textContent = items.length + ' 个 · ' + head;
+      it.title = items.map(function (t) {
+        const st2 = state.itemStatus.get(t.id);
+        let line = t.name + '（ID ' + t.id;
+        if (st2) {
+          line += st2.error ? ' · 失败：' + st2.error : ' · 在售 ' + st2.count + ' 条' + (st2.added ? '，新上架 ' + st2.added : '');
+        }
+        return line + '）';
+      }).join('\n');
+    } else {
+      it.textContent = '—';
+      it.title = '';
+    }
+
+    // 手动添加的物品：每行直接带自己的价格 / 数量输入框（留空规则与标签页行相同）
+    const idsBox = q('ids');
+    if (idsBox) {
+      idsBox.hidden = !state.manualIds.length;
+      const mSig = state.manualIds.map(function (id) { return id + ':' + resolveItemName(id); }).join('|');
+      if (idsBox.getAttribute('data-sig') !== mSig) {
+        idsBox.setAttribute('data-sig', mSig);
+        idsBox.innerHTML = '';
+        state.manualIds.forEach(function (id) {
+          const nm = resolveItemName(id);
+          const row = document.createElement('div');
+          row.className = 'mw-nm-manualrow mw-nm-perrow';
+          row.setAttribute('data-item-id', id);
+          row.setAttribute('data-manual', '1');
+          const tag = document.createElement('span');
+          tag.className = 'mw-nm-manualtag';
+          tag.textContent = '手动';
+          const nameEl = document.createElement('span');
+          nameEl.className = 'mw-nm-pername';
+          nameEl.textContent = nm === ('物品 ' + id) ? id : nm;
+          row.appendChild(tag);
+          row.appendChild(nameEl);
+          row.appendChild(makeItemFilterControls(id, nm));
+          const x = document.createElement('button');
+          x.type = 'button';
+          x.className = 'mw-nm-rm';
+          x.setAttribute('data-act', 'rmId');
+          x.setAttribute('data-id', id);
+          x.setAttribute('aria-label', '移除 ' + id);
+          x.title = '移除';
+          x.textContent = '×';
+          row.appendChild(x);
+          idsBox.appendChild(row);
+        });
+      }
+      Array.prototype.forEach.call(idsBox.querySelectorAll('.mw-nm-manualrow'), function (row) {
+        syncItemRow(row, row.getAttribute('data-item-id'), doc);
+      });
+    }
+
+    q('count').textContent = rows == null ? '—' : rows + ' 条';
+    q('last').textContent = state.lastCheckAt ? fmtTime(state.lastCheckAt) : '—';
+    q('found').textContent = state.foundTotal + ' 条';
+    q('msg').textContent = msgText;
+
+    // 新上架位置卡片（最近通知过的挂单，缩略房间地图 + 红点；点开看大图）
+    const locsBox = q('locs');
+    if (locsBox) {
+      const alerts = state.alerts || [];
+      const hist = state.history || [];
+      // 有最近位置卡片或历史记录时都显示（清空卡片后仍能用「推送历史」按钮打开历史）
+      locsBox.hidden = !alerts.length && !hist.length;
+      panel.setAttribute('data-locs', locsBox.hidden ? '0' : '1');
+      const lh = q('locsHead');
+      if (lh) lh.textContent = alerts.length ? ('新上架位置（' + alerts.length + '）') : '新上架位置';
+      const hBtn = q('histBtn');
+      if (hBtn) {
+        hBtn.hidden = !hist.length;
+        hBtn.textContent = '推送历史（' + hist.length + '）';
+      }
+      const cBtn = q('clearLocsBtn');
+      if (cBtn) cBtn.hidden = !alerts.length;
+      const listEl = q('locsList');
+      if (listEl) {
+        listEl.hidden = !alerts.length;
+        if (alerts.length) {
+          const sig = alerts.map(function (a) {
+            return [a.uid, a.seller, a.itemName, a.ch, a.room, a.x, a.y, a.unit, a.qty, a.priceText, a.qtyText].join(':');
+          }).join('|');
+          if (listEl.getAttribute('data-sig') !== sig) {
+            listEl.setAttribute('data-sig', sig);
+            listEl.innerHTML = '';
+            alerts.forEach(function (a) { listEl.appendChild(makeAlertCard(a)); });
+          }
+        } else if (listEl.firstChild) {
+          listEl.innerHTML = '';
+          listEl.removeAttribute('data-sig');
+        }
+      }
+    }
+
+    const badge = panel.querySelector('.mw-nm-sub');
+    if (badge) badge.textContent = intervalBadge(state.intervalSec);
+    syncSoundUI();
+    syncZoomUI();
+    const led = panel.querySelector('.mw-nm-led');
+    if (led) {
+      const ledTxt = state.enabled ? (state.lastError ? '监控中（有异常）' : '监控中') : '未开启';
+      led.title = '监控状态：' + ledTxt;
+      led.setAttribute('aria-label', '监控状态：' + ledTxt);
+    }
+    const intWrap = q('intWrap');
+    if (intWrap) intWrap.title = '每 ' + intervalZh(state.intervalSec) + '检查一次（可改 ' + CFG.minIntervalSec + '–' + CFG.maxIntervalSec + ' 秒，回车或点别处生效）';
+    const inp = q('interval');
+    if (inp) {
+      if (doc.activeElement !== inp) inp.value = String(state.intervalSec);
+      inp.min = String(CFG.minIntervalSec);
+      inp.max = String(CFG.maxIntervalSec);
+    }
+    const intSum = q('intSum');
+    if (intSum) {
+      intSum.textContent = intervalZh(state.intervalSec);
+      intSum.title = '每 ' + intervalZh(state.intervalSec) + '检查一次（点「设置」可改）';
+    }
+    const qtySum = q('qtySum');
+    if (qtySum) {
+      qtySum.textContent = state.minQty == null ? '不限' : '≥ ' + state.minQty + ' 个';
+      qtySum.title = state.minQty == null ? '数量不限（点「设置」可改）' : '只通知数量不少于 ' + state.minQty + ' 个的新上架';
+    }
+    // 主面板只读摘要：当前监控中的物品 + 各自生效条件（修改请点「设置」）
+    const watchHead = q('watchHead');
+    const watchList = q('watchList');
+    if (watchHead && watchList) {
+      const watched = getMonitoredItems();
+      watchHead.textContent = '监控的物品（' + watched.length + ' 个）';
+      const wSig = watched.map(function (t) {
+        return t.id + ':' + t.name + ':' + (t.manual ? '1' : '0') + ':' + itemCondSummary(t.id);
+      }).join('|');
+      if (watchList.getAttribute('data-sig') !== wSig) {
+        watchList.setAttribute('data-sig', wSig);
+        watchList.innerHTML = '';
+        if (!watched.length) {
+          const empty = document.createElement('div');
+          empty.className = 'mw-nm-watch-empty';
+          empty.textContent = '还没有监控中的物品：点「修改」或左下角「设置」勾选标签页，或添加物品 ID。';
+          watchList.appendChild(empty);
+        }
+        watched.forEach(function (t) {
+          const row = document.createElement('div');
+          row.className = 'mw-nm-watch-item' + (t.manual ? ' manual' : '');
+          row.setAttribute('data-item-id', t.id);
+          if (t.manual) {
+            const tag = document.createElement('span');
+            tag.className = 'mw-nm-manualtag';
+            tag.textContent = '手动';
+            row.appendChild(tag);
+          }
+          const nm = document.createElement('span');
+          nm.className = 'mw-nm-pername';
+          nm.textContent = (t.manual && t.name === ('物品 ' + t.id)) ? String(t.id) : t.name;
+          row.appendChild(nm);
+          const cond = document.createElement('span');
+          cond.className = 'mw-nm-watch-cond';
+          cond.textContent = itemCondSummary(t.id);
+          row.appendChild(cond);
+          row.title = itemRowTitle(t.id, t.name, !!t.manual);
+          watchList.appendChild(row);
+        });
+      }
+    }
+    const qInp = q('minQty');
+    if (qInp) {
+      if (doc.activeElement !== qInp) qInp.value = state.minQty == null ? '' : String(state.minQty);
+      qInp.placeholder = '不限';
+    }
+    const qWrap = q('qtyWrap');
+    if (qWrap) {
+      qWrap.title = state.minQty == null
+        ? '数量下限：不限（所有数量的新上架都通知）。填数字后只通知数量不少于它的新上架（例如填 1：1 个及以上才通知，装备填 1 即可）'
+        : '只通知数量不少于 ' + state.minQty + ' 个的新上架（留空 = 不限）';
+    }
+
+    // 已打开标签页的勾选列表：自己勾选要监控哪些标签页
+    const tabsBox = q('tabs');
+    const tabsHead = q('tabsHead');
+    if (tabsBox) {
+      const openTabs = getAllOpenTabs();
+      const checkedCount = openTabs.filter(function (t) { return tabChecked(t.id); }).length;
+      if (tabsHead) tabsHead.textContent = '监控的标签页（已选 ' + checkedCount + '/' + openTabs.length + '）';
+      const sig = openTabs.map(function (t) {
+        return t.id + ':' + t.name + ':' + (t.active ? '1' : '0') + ':' + (tabChecked(t.id) ? '1' : '0');
+      }).join('|');
+      if (tabsBox.getAttribute('data-sig') !== sig) {
+        tabsBox.setAttribute('data-sig', sig);
+        tabsBox.innerHTML = '';
+        if (!openTabs.length) {
+          const empty = document.createElement('div');
+          empty.className = 'mw-nm-tabs-empty';
+          empty.textContent = '没有已打开的物品标签页；可以在下面输入物品 ID 添加监控。';
+          tabsBox.appendChild(empty);
+        }
+        openTabs.forEach(function (t) {
+          const row = document.createElement('div');
+          row.className = 'mw-nm-tabrow mw-nm-perrow' + (tabChecked(t.id) ? '' : ' off');
+          row.setAttribute('data-item-id', t.id);
+          const main = document.createElement('label');
+          main.className = 'mw-nm-tabmain';
+          const cbx = document.createElement('input');
+          cbx.type = 'checkbox';
+          cbx.checked = tabChecked(t.id);
+          cbx.setAttribute('data-tab-id', t.id);
+          const nm = document.createElement('span');
+          nm.className = 'mw-nm-tabname mw-nm-pername';
+          nm.textContent = t.name;
+          main.appendChild(cbx);
+          main.appendChild(nm);
+          if (t.active) {
+            const cur = document.createElement('em');
+            cur.className = 'mw-nm-tabcur';
+            cur.textContent = '当前';
+            main.appendChild(cur);
+          }
+          row.appendChild(main);
+          row.appendChild(makeItemFilterControls(t.id, t.name));
+          tabsBox.appendChild(row);
+        });
+      }
+      // 同一行里的价≤ / 量≥ 输入框：同步当前值、占位符、黄框与悬浮说明（输入中不覆盖）
+      Array.prototype.forEach.call(tabsBox.querySelectorAll('.mw-nm-tabrow'), function (row) {
+        syncItemRow(row, row.getAttribute('data-item-id'), doc);
+      });
+    }
+
+    const tog = panel.querySelector('[data-act="toggle"]');
+    tog.textContent = state.enabled ? '暂停监控' : '开启监控';
+    tog.classList.toggle('primary', !state.enabled);
+    tog.classList.toggle('stop', state.enabled);
+
+    const chk = panel.querySelector('[data-act="check"]');
+    chk.hidden = !state.enabled;
+    chk.disabled = state.busy;
+
+    const minBtn = panel.querySelector('[data-act="min"]');
+    if (minBtn) {
+      minBtn.title = '最小化（收起到右下角小胶囊）';
+      minBtn.setAttribute('aria-label', '最小化');
+    }
+
+    updateNextLabel();
+
+    if (fab) {
+      const ft = fab.querySelector('[data-el="fabTxt"]');
+      if (ft) ft.textContent = state.enabled ? '新上架监控中' : '新上架监控';
+      const fb = fab.querySelector('[data-el="fabBadge"]');
+      if (fb) {
+        fb.hidden = !(state.foundTotal > 0);
+        fb.textContent = state.foundTotal > 99 ? '99+' : String(state.foundTotal);
+      }
+      fab.setAttribute('data-on', state.enabled ? '1' : '0');
+      fab.setAttribute('data-err', state.lastError ? '1' : '0');
+    }
+  }
+
+  function setMinimized(v, silent) {
+    if (v) setThemePop(false);
+    state.minimized = !!v;
+    if (!silent) {
+      try { localStorage.setItem(LS_MIN, v ? '1' : '0'); } catch (e) { /* ignore */ }
+    }
+    if (panel) panel.setAttribute('data-min', v ? '1' : '0');
+    if (fab) fab.hidden = !v || state.closed;
+    if (!v) updateUI();
+  }
+
+  // 红点：关闭面板（本次页面内隐藏，不写入本地存储，刷新页面即恢复）
+  function closePanel() {
+    if (!panel) return;
+    setThemePop(false);
+    setSettingsOpen(false);
+    state.closed = true;
+    panel.setAttribute('data-closed', '1');
+    if (fab) fab.hidden = true;
+  }
+
+  function openPanel() {
+    state.closed = false;
+    if (panel) panel.removeAttribute('data-closed');
+    if (fab) fab.hidden = !state.minimized;
+    applyGeom();
+    updateUI();
+    return true;
+  }
+
+  // 设置页：默认隐藏，点「设置」打开；点「保存」或 Esc 收起（修改实时生效并自动保存）
+  function setSettingsOpen(open) {
+    if (!panel) return false;
+    const page = panel.querySelector('[data-el="setPage"]');
+    if (!page) return false;
+    const next = open == null ? !!page.hidden : !!open;
+    state.settingsOpen = next;
+    page.hidden = !next;
+    if (next) {
+      setThemePop(false);
+      panel.setAttribute('data-settings', '1');
+      page.scrollTop = 0;
+      const sc = page.querySelector('.mw-nm-set-scroll');
+      if (sc) sc.scrollTop = 0;
+      updateUI();
+    } else {
+      panel.removeAttribute('data-settings');
+    }
+    const btns = panel.querySelectorAll('[data-act="settings"]');
+    for (const b of btns) {
+      b.setAttribute('aria-expanded', next ? 'true' : 'false');
+      b.classList.toggle('on', next);
+    }
+    return next;
+  }
+
+  function saveSettings() {
+    setSettingsOpen(false);
+    return true;
+  }
+
+  // 面板 HTML（标题栏可拖动移动面板，右下角可拖动调整大小）
+  // 主面板只显示状态 / 监控摘要 / 消息 / 新上架位置；检查间隔、数量下限、标签页条件、添加物品都收进「设置」页
+  function panelHTML() {
+    return [
+      '<div class="mw-nm-head" title="按住拖动可移动面板">',
+      '  <span class="mw-nm-lights">',
+      '    <button type="button" class="mw-nm-light mw-nm-close" data-act="close" title="关闭面板（刷新页面恢复）" aria-label="关闭面板"></button>',
+      '    <button type="button" class="mw-nm-light mw-nm-min" data-act="min" title="最小化（收起到右下角小胶囊）" aria-label="最小化"></button>',
+      '    <button type="button" class="mw-nm-light mw-nm-zoom" data-act="zoom" title="最大化 / 还原" aria-label="最大化或还原面板"></button>',
+      '  </span>',
+      '  <b class="mw-nm-title">新上架监控</b>',
+      '  <span class="mw-nm-light mw-nm-led" role="status" aria-label="监控状态：未开启"></span>',
+      '  <button type="button" class="mw-nm-theme-btn" data-act="theme" title="换个面板颜色（方便和网站区分）" aria-label="换个面板颜色" aria-expanded="false"><i class="mw-nm-theme-dot" aria-hidden="true"></i>配色</button>',
+      '  <button type="button" class="mw-nm-snd" data-act="sound" title="通知提示音：开（点击静音）" aria-label="通知提示音已开启（点击静音）" aria-pressed="true">',
+      '    <svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true"><path d="M2 5.8h2.4L7.6 3v10L4.4 10.2H2z" fill="currentColor"/><path class="mw-nm-snd-wave" d="M9.7 5.4c.8.8.8 4.4 0 5.2M11.5 3.8c1.9 1.9 1.9 6.5 0 8.4" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/><path class="mw-nm-snd-slash" d="M2.6 2.6l10.8 10.8" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>',
+      '  </button>',
+      '  <span class="mw-nm-sub">30s</span>',
+      '</div>',
+      '<div class="mw-nm-theme-pop" data-el="themePop" hidden>',
+      '  <div class="mw-nm-theme-tt">面板颜色<em>选个跟网站不一样的</em></div>',
+      '  <div class="mw-nm-swatches" data-el="swatches"></div>',
+      '  <div class="mw-nm-theme-custom"><label>自定义<input type="color" data-el="themeColor" value="#ffc65c" aria-label="自定义面板颜色"></label><button type="button" data-act="themeReset">恢复默认</button></div>',
+      '</div>',
+      '<div class="mw-nm-body">',
+      '  <div class="mw-nm-col mw-nm-colL">',
+      '    <div class="mw-nm-status">',
+      '      <div class="mw-nm-grid">',
+      '        <span>状态</span><b data-el="state">未开启</b>',
+      '        <span>当前在售</span><b data-el="count">—</b>',
+      '        <span>新上架累计</span><b data-el="found">0 条</b>',
+      '        <span>上次检查</span><b data-el="last">—</b>',
+      '        <span>下次检查</span><b data-el="next">—</b>',
+      '      </div>',
+      '      <div class="mw-nm-grid">',
+      '        <span>检查间隔</span><b data-el="intSum">30 秒</b>',
+      '        <span>数量 ≥</span><b data-el="qtySum">不限</b>',
+      '        <span>监控物品</span><b data-el="items">—</b>',
+      '      </div>',
+      '    </div>',
+      '    <div class="mw-nm-btns">',
+      '      <button type="button" class="mw-nm-btn primary" data-act="toggle">开启监控</button>',
+      '      <button type="button" class="mw-nm-btn" data-act="check" hidden>立即检查</button>',
+      '      <button type="button" class="mw-nm-btn" data-act="test">测试通知</button>',
+      '      <button type="button" class="mw-nm-btn mw-nm-setbtn" data-act="settings" title="打开设置：检查间隔、数量下限、监控的标签页与逐物品条件" aria-expanded="false"><svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true"><path d="M6.8 1.5h2.4l.35 1.75c.36.13.7.31 1.02.52l1.66-.66 1.2 2.08-1.3 1.2c.04.38.04.75 0 1.12l1.3 1.2-1.2 2.08-1.66-.66c-.32.21-.66.39-1.02.52l-.35 1.75H6.8l-.35-1.75a4.9 4.9 0 0 1-1.02-.52l-1.66.66-1.2-2.08 1.3-1.2a5.3 5.3 0 0 1 0-1.12l-1.3-1.2 1.2-2.08 1.66.66c.32-.21.66-.39 1.02-.52L6.8 1.5Z" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round"/><circle cx="8" cy="7.9" r="1.9" fill="none" stroke="currentColor" stroke-width="1.2"/></svg>设置</button>',
+      '    </div>',
+      '  </div>',
+      '  <div class="mw-nm-col mw-nm-colM">',
+      '    <div class="mw-nm-watch">',
+      '      <div class="mw-nm-watch-head"><span data-el="watchHead">监控的物品</span><button type="button" class="mw-nm-watch-edit" data-act="settings" title="打开设置修改监控的物品和条件" aria-expanded="false">修改</button></div>',
+      '      <div class="mw-nm-watch-list" data-el="watchList"></div>',
+      '    </div>',
+      '    <div class="mw-nm-msg" data-el="msg"></div>',
+      '  </div>',
+      '  <div class="mw-nm-col mw-nm-colR">',
+      '    <div class="mw-nm-locs" data-el="locs" hidden>',
+      '      <div class="mw-nm-locs-head"><b data-el="locsHead">新上架位置</b><span class="mw-nm-locs-acts"><button type="button" data-el="histBtn" data-act="openHistory" title="查看所有被推送过的新上架位置（点开看房间位置图）" hidden>推送历史（0）</button><button type="button" data-el="clearLocsBtn" data-act="clearLocs" title="清空最近的位置卡片（推送历史保留）">清空</button></span></div>',
+      '      <div class="mw-nm-locs-list" data-el="locsList"></div>',
+      '    </div>',
+      '  </div>',
+      '</div>',
+      '<div class="mw-nm-set" data-el="setPage" hidden>',
+      '  <div class="mw-nm-set-head"><b>设置</b><em>改好后点「保存」收起设置</em><button type="button" class="mw-nm-set-x" data-act="saveSettings" title="保存并收起设置（Esc）" aria-label="保存并关闭设置">×</button></div>',
+      '  <div class="mw-nm-set-scroll">',
+      '    <div class="mw-nm-set-grid">',
+      '      <div class="mw-nm-set-left">',
+      '        <section class="mw-nm-set-card">',
+      '          <div class="mw-nm-set-tt">检查频率与数量</div>',
+      '          <div class="mw-nm-set-row"><span>检查间隔</span><b class="mw-nm-int" data-el="intWrap"><input type="number" data-el="interval" min="5" max="3600" step="1" value="30" inputmode="numeric" aria-label="检查间隔（秒）"><i>秒</i></b></div>',
+      '          <div class="mw-nm-set-row"><span>数量 ≥</span><b class="mw-nm-int mw-nm-qty" data-el="qtyWrap"><input type="text" data-el="minQty" value="" inputmode="numeric" autocomplete="off" spellcheck="false" placeholder="不限" aria-label="只通知数量不少于这个数的新上架（全局）"><i>个</i></b></div>',
+      '          <div class="mw-nm-set-tip">检查间隔改完回车或点别处生效；数量下限留空 = 不限（所有数量都通知）。</div>',
+      '        </section>',
+      '        <section class="mw-nm-set-card">',
+      '          <div class="mw-nm-set-tt">手动添加物品</div>',
+      '          <div class="mw-nm-add">',
+      '            <input type="text" data-el="addId" placeholder="输入物品 ID，如 2000000" inputmode="numeric" autocomplete="off" spellcheck="false" aria-label="要添加监控的物品 ID">',
+      '            <button type="button" class="mw-nm-btn" data-act="addId" title="添加后即使没有打开这个物品的标签页也会一直监控">添加</button>',
+      '          </div>',
+      '          <div class="mw-nm-manuals" data-el="ids" hidden></div>',
+      '          <div class="mw-nm-set-tip">添加后即使没有打开这个物品的标签页也会一直监控；每行可单独设置价≤ / 量≥ / 升≥ / 攻≥。</div>',
+      '        </section>',
+      '      </div>',
+      '      <div class="mw-nm-set-right">',
+      '        <section class="mw-nm-set-card">',
+      '          <div class="mw-nm-tabs-head"><span data-el="tabsHead">监控的标签页</span><span class="mw-nm-tabs-act"><button type="button" data-act="tabsAll">全选</button><button type="button" data-act="tabsNone">全不选</button></span></div>',
+      '          <div class="mw-nm-tabs" data-el="tabs"></div>',
+      '          <div class="mw-nm-set-tip">勾选要监控的标签页；每行价≤ / 量≥ / 升≥ / 攻≥ 只对该物品生效（价格留空 = 不限，数量留空 = 跟随全局）。</div>',
+      '        </section>',
+      '      </div>',
+      '    </div>',
+      '  </div>',
+      '  <div class="mw-nm-set-foot"><span class="mw-nm-set-hint">修改会实时生效并自动保存</span><button type="button" class="mw-nm-btn primary" data-act="saveSettings">保存</button></div>',
+      '</div>',
+      '<div class="mw-nm-resize" data-el="resize" title="拖动调整面板大小" aria-hidden="true"></div>',
+    ].join('');
+  }
+
+  // 创建面板元素
+  function buildPanel(doc) {
+    const el = doc.createElement('div');
+    el.id = 'mw-nm-panel';
+    el.setAttribute('data-min', '0');
+    el.setAttribute('data-locs', '0');
+    el.innerHTML = panelHTML();
+    buildThemeSwatches(el);
+    bindPanel(el);
+    attachPanelDrag(el);
+    return el;
+  }
+
+  // 给面板元素绑定交互
+  function bindPanel(el) {
+    el.addEventListener('click', function (ev) {
+      const pop = el.querySelector('[data-el="themePop"]');
+      if (pop && !pop.hidden) {
+        const inPop = ev.target.closest ? ev.target.closest('[data-el="themePop"]') : null;
+        const onThemeBtn = ev.target.closest ? ev.target.closest('[data-act="theme"]') : null;
+        if (!inPop && !onThemeBtn) setThemePop(false);
+      }
+      const b = ev.target.closest ? ev.target.closest('[data-act]') : null;
+      if (!b) return;
+      const act = b.getAttribute('data-act');
+      if (act === 'theme') { setThemePop(); return; }
+      if (act === 'themePick') { setTheme(b.getAttribute('data-color')); setThemePop(false); return; }
+      if (act === 'themeReset') { setTheme(null); setThemePop(false); return; }
+      if (act === 'toggle') { if (state.enabled) disable(); else enable(); }
+      else if (act === 'check') { if (state.enabled) tick({ manual: true }); }
+      else if (act === 'test') { testNotification(); }
+      else if (act === 'sound') { setSound(!state.soundOn, true); }
+      else if (act === 'close') { closePanel(); }
+      else if (act === 'min') { setMinimized(true); }
+      else if (act === 'zoom') { toggleZoom(); }
+      else if (act === 'addId') {
+        const inp = el.querySelector('[data-el="addId"]');
+        if (inp) { addManualItem(inp.value); inp.value = ''; }
+      }
+      else if (act === 'rmId') { removeManualItem(b.getAttribute('data-id')); }
+      else if (act === 'tabsAll') { setAllTabs(true); }
+      else if (act === 'tabsNone') { setAllTabs(false); }
+      else if (act === 'openLoc') {
+        const uid = b.getAttribute('data-uid');
+        const rec = state.alerts.find(function (a) { return a.uid === uid; });
+        if (rec) openLocationPop(rec);
+      }
+      else if (act === 'openHistory') { openHistoryPop(); }
+      else if (act === 'clearLocs') { clearAlerts(); }
+      else if (act === 'settings') { setSettingsOpen(true); }
+      else if (act === 'saveSettings') { saveSettings(); }
+    });
+    el.addEventListener('keydown', function (ev) {
+      const t = ev.target;
+      if (ev.key === 'Escape' && state.settingsOpen) { ev.preventDefault(); saveSettings(); return; }
+      if (ev.key === 'Enter' && t && t.getAttribute && t.getAttribute('data-el') === 'addId') {
+        ev.preventDefault();
+        addManualItem(t.value);
+        t.value = '';
+      } else if (ev.key === 'Enter' && t && t.getAttribute) {
+        const k = t.getAttribute('data-el');
+        if (k === 'interval' || k === 'minQty') { ev.preventDefault(); t.blur(); }
+        else if (t.getAttribute('data-item-id') != null && (t.getAttribute('data-kind') === 'p' || t.getAttribute('data-kind') === 'q' || t.getAttribute('data-kind') === 's' || t.getAttribute('data-kind') === 'a')) { ev.preventDefault(); t.blur(); }
+      }
+    });
+    el.addEventListener('input', function (ev) {
+      const t = ev.target;
+      if (t && t.getAttribute && t.getAttribute('data-el') === 'themeColor') setTheme(t.value);
+    });
+    el.addEventListener('change', function (ev) {
+      const t = ev.target;
+      if (!t || !t.getAttribute) return;
+      if (t.getAttribute('data-el') === 'themeColor') { setTheme(t.value); return; }
+      if (t.getAttribute('data-el') === 'interval') {
+        const raw = String(t.value == null ? '' : t.value).trim();
+        let v = parseInt(raw, 10);
+        const min = CFG.minIntervalSec, max = CFG.maxIntervalSec;
+        let out = false;
+        if (!isFinite(v)) { v = state.intervalSec; out = true; }
+        else if (v < min) { v = min; out = true; }
+        else if (v > max) { v = max; out = true; }
+        const before = state.intervalSec;
+        const applied = setIntervalSec(v);
+        t.value = String(applied);
+        if (out) {
+          setMsg('检查间隔需在 ' + min + '–' + max + ' 秒之间，已设为 ' + intervalZh(applied) + '。' +
+            (applied !== before && state.enabled ? '已按新间隔重新计时。' : ''));
+        }
+        return;
+      }
+      if (t.getAttribute('data-el') === 'minQty') {
+        const raw = String(t.value == null ? '' : t.value).trim();
+        if (raw === '') { setMinQty(null); t.value = ''; return; }
+        const cleaned = raw.replace(/[\s,个]/g, '');
+        if (!/^\d+$/.test(cleaned) || parseInt(cleaned, 10) <= 0) {
+          setMsg('数量下限请输入大于 0 的整数（例如 10 表示数量达到 10 个及以上才通知），留空 = 不限。');
+          t.value = state.minQty == null ? '' : String(state.minQty);
+          return;
+        }
+        setMinQty(cleaned);
+        t.value = state.minQty == null ? '' : String(state.minQty);
+        return;
+      }
+      const fItemId = t.getAttribute('data-item-id');
+      const fKind = t.getAttribute('data-kind');
+      if (fItemId != null && (fKind === 'p' || fKind === 'q' || fKind === 's' || fKind === 'a')) {
+        const raw = String(t.value == null ? '' : t.value).trim();
+        const res = setItemFilter(fItemId, fKind, raw);
+        const nm = resolveItemName(fItemId);
+        if (!res.ok) {
+          setMsg(fKind === 'p'
+            ? '「' + nm + '」的价格上限请输入大于 0 的数字（支持 5m / 350k 写法）；留空或填「不限」= 不限制价格。'
+            : fKind === 'q'
+              ? '「' + nm + '」的数量下限请输入大于 0 的整数（如 10 表示 10 个及以上）；填「不限」= 该物品不限制数量，留空 = 跟随全局。'
+              : fKind === 's'
+                ? '「' + nm + '」的可升级次数请输入大于 0 的整数（如 7 表示剩余可升级次数达到 7 次及以上才通知）；留空或填「不限」= 不限制（非装备挂单不受影响）。'
+                : '「' + nm + '」的攻击力请输入大于 0 的整数（如 92 表示攻击力达到 92 及以上才通知）；留空或填「不限」= 不限制（非装备挂单不受影响）。');
+        }
+        // 无论成功还是被拒绝，都按当前实际状态回填输入框
+        const o = state.itemFilters.get(String(fItemId)) || {};
+        t.value = perInputValue(fKind, o);
+        return;
+      }
+      const tabId = t.getAttribute('data-tab-id');
+      if (tabId != null) {
+        setTabChecked(tabId, !!t.checked);
+        return;
+      }
+    });
+  }
+
+  function mountUI() {
+    if (panel && panel.isConnected) return;
+    injectCSS(document);
+    panel = buildPanel(document);
+    if (state.closed) panel.setAttribute('data-closed', '1');
+    const mountRoot = document.body || document.documentElement;
+    mountRoot.appendChild(panel);
+    applyGeom();
+    applyTheme();
+    syncZoomUI();
+    if (state.settingsOpen) setSettingsOpen(true);
+
+    // 面板挂载后，“收起”用的小胶囊按钮
+    const oldFab = document.getElementById('mw-nm-fab');
+    if (oldFab) oldFab.remove();
+    fab = makeFab();
+    fab.hidden = true;
+    mountRoot.appendChild(fab);
+    fab.addEventListener('click', function () { setMinimized(false); });
+
+    if (state.minimized) setMinimized(true, true);
+    else setMinimized(false, true);
+    updateUI();
+    try { updateBuyPriceUI(); } catch (e) { /* ignore */ }
+  }
+
+  // 右下角小按钮（面板收起成胶囊时显示；点击展开面板）
+  function makeFab() {
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.id = 'mw-nm-fab';
+    b.innerHTML = '<span class="mw-nm-fab-ico">🔔</span><span data-el="fabTxt">新上架监控</span><i class="mw-nm-fab-badge" data-el="fabBadge" hidden>0</i>';
+    return b;
+  }
+
+  // 启动时自动加载面板：挂载 UI、恢复设置与上次的开启状态
+  function loadPanel() {
+    if (state.loaded) { setMinimized(false); return; }
+    state.loaded = true;
+    mountUI();
+    setMinimized(false);
+    startObserver();
+    try { console.info('[mesos 新上架监控] v' + VERSION + ' 面板已加载（#mw-nm-panel）'); } catch (e) { /* ignore */ }
+
+    let on = false;
+    try { on = localStorage.getItem(LS_ON) === '1'; } catch (e) { /* ignore */ }
+    if (on) {
+      // 上次开启着监控：加载后自动恢复（重新记基线，不误报）
+      state.enabled = true;
+      resetBaselines();
+      state.foundTotal = 0;
+      state.notifState = ('Notification' in window) ? Notification.permission : 'unsupported';
+      startTicker();
+      setTimeout(function () { if (state.enabled) tick(); }, 1200);
+    }
+    updateUI();
+  }
+
+  // ======================= 监听页面变化 =======================
+  // 开启监控后，如果用户打开/关闭了物品标签、切换物品或改了筛选，尽快重新检查
+  function startObserver() {
+    if (observer || !window.MutationObserver || !document.body) return;
+    observer = new MutationObserver(function () {
+      scheduleBuyPriceUI();
+      if (!state.enabled || state.busy) return;
+      clearTimeout(observerTimer);
+      observerTimer = setTimeout(function () {
+        if (!state.enabled || state.busy) return;
+        const tabsSig = getMonitoredItems().map(function (t) { return t.id; }).join(',');
+        if (tabsSig !== state.tabsSig) { tick(); return; }
+        if (getTable() && listTabActive() && getSignature() !== state.baselineSig) tick();
+      }, 700);
+    });
+    observer.observe(document.body, { childList: true, subtree: true });
+  }
+
+  // ======================= 启动 =======================
+  function boot() {
+    // 先恢复上次保存的检查间隔，再挂载面板（面板输入框会显示当前值）
+    try {
+      const raw = localStorage.getItem(LS_INT);
+      if (raw != null) {
+        const v = Math.round(Number(raw));
+        if (isFinite(v) && v > 0) {
+          state.intervalSec = Math.max(CFG.minIntervalSec, Math.min(CFG.maxIntervalSec, v));
+        }
+      }
+    } catch (e) { /* ignore */ }
+    // 恢复手动添加的物品 ID 列表
+    try {
+      const rawIds = localStorage.getItem(LS_IDS);
+      if (rawIds) {
+        const arr = JSON.parse(rawIds);
+        if (Array.isArray(arr)) {
+          const seenIds = new Set();
+          state.manualIds = [];
+          for (const x of arr) {
+            const sid = String(x);
+            if (/^\d{3,8}$/.test(sid) && !seenIds.has(sid)) { seenIds.add(sid); state.manualIds.push(sid); }
+            if (state.manualIds.length >= CFG.maxManual) break;
+          }
+        }
+      }
+    } catch (e) { state.manualIds = []; }
+    // 恢复标签页勾选状态（旧版“同时监控所有标签页”开关会自动迁移）
+    loadTabSel();
+    // 恢复数量下限（只通知数量不少于它的挂单）
+    try {
+      const rawQty = localStorage.getItem(LS_MINQTY);
+      if (rawQty != null) {
+        const qv = Math.round(Number(rawQty));
+        if (isFinite(qv) && qv > 0) state.minQty = qv;
+      }
+    } catch (e) { /* ignore */ }
+    // 恢复每个物品独立设置的价格上限 / 数量下限
+    loadItemFilters();
+    // 恢复上次拖动/缩放后的面板位置和大小（没有记录就用默认右下角）
+    loadGeom();
+    // 恢复上次选择的面板配色（默认琥珀金）
+    loadTheme();
+    // 恢复通知提示音开关（默认开启）
+    loadSound();
+    // 浏览器要求先有用户交互才允许播放声音：任意点按/按键后解锁 AudioContext
+    document.addEventListener('pointerdown', function () { if (state.soundOn) ensureAudio(); }, true);
+    document.addEventListener('keydown', function () { if (state.soundOn) ensureAudio(); }, true);
+    // 恢复推送历史（被通知过的新上架位置）
+    loadHistory();
+    // 直接显示面板（不自动开启监控：只有上次开着监控时才会自动恢复）
+    loadPanel();
+
+    window.addEventListener('hashchange', function () {
+      if (state.loaded && state.enabled) setTimeout(function () { if (state.enabled) tick(); }, 1100);
+    });
+    // 窗口尺寸变化后，把记住的面板位置/大小重新限制在可视区域内
+    window.addEventListener('resize', function () {
+      if (state.zoomed) { panelGeom = zoomGeom(); applyGeom(); return; }
+      applyGeom();
+      if (panelGeom) saveGeom();
+    });
+
+    setInterval(function () {
+      if (!document.body) return;
+      // 页面把面板节点清掉了（站点整页重绘 / 路由切换等）→ 自动重新挂载
+      if (!document.getElementById('mw-nm-panel') && !document.getElementById('mw-nm-boot-err')) {
+        panel = null; fab = null;
+        try { mountUI(); } catch (e) { /* ignore */ }
+      }
+      // 打开的标签页有变化（新开/关闭/切换）时，即使没在检查也刷新勾选列表
+      if (panel) {
+        try {
+          const osig = openTabsSig();
+          if (osig !== state.openTabsSig) { state.openTabsSig = osig; updateUI(); }
+        } catch (e) { /* ignore */ }
+      }
+      if (state.enabled && !state.busy) updateNextLabel();
+      try { updateBuyPriceUI(); } catch (e) { /* ignore */ }
+    }, 1000);
+  }
+
+  // 启动失败时在页面上显示一个红色提示框，避免“什么都没出现”无从排查
+  function showBootError(err) {
+    try {
+      const box = document.createElement('div');
+      box.id = 'mw-nm-boot-err';
+      box.style.cssText = 'position:fixed;right:16px;bottom:16px;z-index:2147483647;max-width:340px;padding:10px 12px;border-radius:10px;background:#3b0d14;color:#ffe4e8;border:1px solid #ff9dae;font:12px/1.5 system-ui,sans-serif;box-shadow:0 8px 24px rgba(0,0,0,.4)';
+      box.textContent = '新上架监控脚本启动失败：' + ((err && err.message) ? err.message : String(err));
+      (document.body || document.documentElement).appendChild(box);
+    } catch (e) { /* ignore */ }
+  }
+
+  let booted = false;
+  function bootSafe() {
+    if (booted) return;
+    booted = true;
+    try {
+      boot();
+      try { console.info('[mesos 新上架监控] v' + VERSION + ' 已就绪：面板已显示在右下角（默认不开启监控，点「开启监控」开始检查）'); } catch (e) { /* ignore */ }
+    } catch (e) {
+      try { console.error('[mesos 新上架监控] 启动失败', e); } catch (e2) { /* ignore */ }
+      showBootError(e);
+    }
+  }
+
+  // 等 <body> 出现再启动（document-start 注入也能用）
+  function whenBody(fn) {
+    if (document.body) { fn(); return; }
+    let tries = 0;
+    const t = setInterval(function () {
+      if (document.body || ++tries > 200) {
+        clearInterval(t);
+        if (document.body) fn();
+      }
+    }, 100);
+    window.addEventListener('DOMContentLoaded', function () {
+      if (document.body) { clearInterval(t); fn(); }
+    }, { once: true });
+  }
+  whenBody(bootSafe);
+
+  // 调试/测试用接口（不影响正常使用）
+  window.__mwNM = {
+    version: VERSION,
+    state: state,
+    tick: tick,
+    enable: enable,
+    disable: disable,
+    loadPanel: loadPanel,
+    geom: function () { return panelGeom ? Object.assign({}, panelGeom) : null; },
+    resetGeom: function () {
+      panelGeom = null;
+      try { localStorage.removeItem(LS_GEOM); localStorage.removeItem(LS_GEOM_OLD); localStorage.removeItem(LS_GEOM_V1); } catch (e) { /* ignore */ }
+      applyGeom();
+      return true;
+    },
+    refresh: forceReload,
+    sort: ensureSeenDesc,
+    readRows: readRows,
+    getSignature: getSignature,
+    items: getMonitoredItems,
+    fetchItemRows: fetchItemRows,
+    setIntervalSec: setIntervalSec,
+    setTheme: setTheme,
+    resetTheme: function () { return setTheme(null); },
+    closePanel: closePanel,
+    openPanel: openPanel,
+    openSettings: function () { return setSettingsOpen(true); },
+    closeSettings: saveSettings,
+    saveSettings: saveSettings,
+    settingsOpen: function () { return !!state.settingsOpen; },
+    toggleZoom: toggleZoom,
+    zoomed: function () { return state.zoomed; },
+    setSound: setSound,
+    sound: function () { return state.soundOn; },
+    playSound: playNotifySound,
+    theme: function () {
+      return {
+        color: themeColor,
+        defaultColor: DEFAULT_THEME,
+        presets: THEME_PRESETS.map(function (t) { return { key: t.key, name: t.name, color: t.color }; }),
+      };
+    },
+    parseThemeColor: function (raw) { const p = parseHexColor(raw); return p ? p.hex : null; },
+    addItem: addManualItem,
+    removeItem: removeManualItem,
+    manualIds: function () { return state.manualIds.slice(); },
+    setMinQty: setMinQty,
+    parseQtyText: parseQtyText,
+    setItemFilter: setItemFilter,
+    getItemFilter: getItemFilter,
+    parseItemFilterInput: parseItemFilterInput,
+    itemFilters: function () {
+      const o = {};
+      for (const [k, v] of state.itemFilters) o[k] = Object.assign({}, v);
+      return o;
+    },
+    setTabChecked: setTabChecked,
+    setAllTabs: setAllTabs,
+    tabChecked: tabChecked,
+    tabs: getAllOpenTabs,
+    parsePriceText: parsePriceText,
+    calcSuitableBuyPrice: calcSuitableBuyPrice,
+    fmtBuyPrice: fmtBuyPrice,
+    recentSalePrices: recentSalePrices,
+    updateBuyPriceUI: updateBuyPriceUI,
+    alerts: function () { return state.alerts.slice(); },
+    clearAlerts: clearAlerts,
+    history: function () { return state.history.slice(); },
+    clearHistory: clearHistory,
+    openHistory: openHistoryPop,
+    openLocation: openLocationPop,
+    closeLocation: closeLocationPop,
+    openOriginalStore: openOriginalStore,
+    roomMapUrl: roomMapUrl,
+    roomBounds: roomBounds,
+    roomDotPct: roomDotPct,
+  };
+})();
