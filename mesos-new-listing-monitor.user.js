@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         mesos.watch 新上架监控（30秒刷新 + 多物品 + 浏览器通知）
 // @namespace    https://mesos.watch/
-// @version      3.11.0
+// @version      3.12.0
 // @updateURL    https://raw.githubusercontent.com/refanbanzhang/mesos-userscript/main/mesos-new-listing-monitor.user.js
 // @downloadURL  https://raw.githubusercontent.com/refanbanzhang/mesos-userscript/main/mesos-new-listing-monitor.user.js
 // @description  打开页面后直接在右下角显示监控面板（默认不开启，点「开启监控」开始）；面板可拖动标题栏移动、拖动右下角调整大小并自动记住位置和大小。定时刷新在售列表保持“出现”最新在前；自己勾选要监控哪些物品标签页，也可手动添加物品 ID；每个物品独立设置价格上限（留空 = 不限）、数量下限、装备可升级次数下限和攻击力下限（只通知单价低于该物品上限、数量不少于下限、剩余可升级次数与攻击力均不少于要求的新上架）；发现新上架时发送浏览器通知（通知正文带物品名、可升级次数与攻击力），点击通知或面板里的「新上架位置」可看原站房间小地图和红点定位，并有「推送历史」查看所有被推送过的新上架位置图；检查间隔可自定义。
@@ -25,7 +25,7 @@
   window.__mwNewMonitorLoaded = true;
   // 运行标记：在控制台输入 document.documentElement.dataset.mwNm 可确认脚本是否真的执行了
   try { document.documentElement.setAttribute('data-mw-nm', '1'); } catch (e) { /* ignore */ }
-  const VERSION = '3.11.0';
+  const VERSION = '3.12.0';
 
   // ======================= 配置 =======================
   const CFG = {
@@ -3938,8 +3938,25 @@
     return false;
   }
 
+  // 命中目标（发现符合条件的新上架）时把监控窗口自动带到最前：
+  // 独立窗口直接聚焦置前（被其它窗口遮挡或最小化时也会弹到前面）；页面内面板若被最小化 / 关闭则自动恢复显示，并尝试聚焦浏览器窗口
+  function bringMonitorToFront() {
+    try {
+      if (isPopout()) {
+        popWin.focus();
+        return;
+      }
+    } catch (e) { /* ignore */ }
+    try {
+      if (state.closed) openPanel();
+      if (state.minimized) setMinimized(false, true);
+    } catch (e) { /* ignore */ }
+    try { window.focus(); } catch (e) { /* ignore */ }
+  }
+
   // 多物品通知：标题带物品名；点击通知会切到对应物品标签页，并打开该挂单的房间位置图（红点标出店铺）
   function notifyItemAdded(item, added, recs) {
+    bringMonitorToFront();
     const icon = iconUrl();
     const list = recs && recs.length ? recs : added.map(function (r) { return makeAlert(item.id, item.name, r); });
     if (added.length <= CFG.maxIndividualNotices) {
@@ -3983,6 +4000,7 @@
 
   // DOM 回退模式的通知（单物品）：同样带位置小地图
   function notifyNew(added, recs) {
+    bringMonitorToFront();
     const item = getItemName();
     const itemId = getItemId();
     const icon = iconUrl();
