@@ -1,0 +1,1862 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark">
+<title>成交价控制台 · mesos.watch 新上架监控</title>
+<meta name="description" content="查看 mesos.watch 成交价历史：价格走势、价位分布、时段热力图与逐日明细。纯静态页面，可直接读取私有 Gist 或导入 JSON。">
+<style>
+  :root {
+    --bg: #080b10;
+    --bg-2: #0c1119;
+    --panel: #101722;
+    --panel-2: #141d2b;
+    --panel-3: #192435;
+    --line: rgba(148, 163, 184, .16);
+    --line-soft: rgba(148, 163, 184, .09);
+    --text: #e8eef7;
+    --text-2: #b6c2d4;
+    --muted: #7f8da3;
+    --amber: #ffc65c;
+    --amber-2: #ffb133;
+    --amber-soft: rgba(255, 198, 92, .14);
+    --green: #34d399;
+    --green-soft: rgba(52, 211, 153, .14);
+    --blue: #56b6f5;
+    --red: #f87171;
+    --rose: #fb7185;
+    --radius: 16px;
+    --mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace;
+    --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans SC", sans-serif;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; padding: 0; }
+  body {
+    min-height: 100vh;
+    color: var(--text);
+    font-family: var(--sans);
+    font-size: 14px;
+    line-height: 1.55;
+    background:
+      radial-gradient(1100px 520px at 12% -8%, rgba(255, 198, 92, .10), transparent 62%),
+      radial-gradient(900px 500px at 96% 2%, rgba(86, 182, 245, .08), transparent 60%),
+      linear-gradient(180deg, #0a0e15 0%, var(--bg) 48%, #070a0e 100%);
+    background-attachment: fixed;
+    -webkit-font-smoothing: antialiased;
+  }
+  button, input, select { font: inherit; color: inherit; }
+  button { cursor: pointer; }
+  a { color: var(--amber); text-decoration: none; }
+  a:hover { text-decoration: underline; }
+  [hidden] { display: none !important; }
+  ::selection { background: rgba(255, 198, 92, .28); }
+  ::-webkit-scrollbar { width: 10px; height: 10px; }
+  ::-webkit-scrollbar-thumb { background: rgba(148, 163, 184, .22); border-radius: 99px; border: 2px solid transparent; background-clip: padding-box; }
+  ::-webkit-scrollbar-thumb:hover { background: rgba(148, 163, 184, .34); background-clip: padding-box; }
+  ::-webkit-scrollbar-track { background: transparent; }
+
+  /* ---------- top bar ---------- */
+  .topbar {
+    position: sticky; top: 0; z-index: 30;
+    display: flex; align-items: center; justify-content: space-between; gap: 16px;
+    padding: 14px clamp(16px, 3vw, 34px);
+    background: rgba(9, 13, 20, .82);
+    border-bottom: 1px solid var(--line-soft);
+    backdrop-filter: blur(14px);
+    -webkit-backdrop-filter: blur(14px);
+  }
+  .brand { display: flex; align-items: center; gap: 12px; min-width: 0; }
+  .brand-mark {
+    width: 38px; height: 38px; flex: 0 0 auto; border-radius: 11px;
+    display: grid; place-items: center;
+    background: linear-gradient(145deg, rgba(255, 198, 92, .22), rgba(255, 198, 92, .05));
+    border: 1px solid rgba(255, 198, 92, .34);
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, .10), 0 8px 24px rgba(0, 0, 0, .35);
+  }
+  .brand-mark svg { width: 22px; height: 22px; }
+  .brand-txt { min-width: 0; }
+  .brand-txt h1 { margin: 0; font-size: 16px; font-weight: 700; letter-spacing: .02em; white-space: nowrap; }
+  .brand-txt p { margin: 1px 0 0; font-size: 11px; letter-spacing: .12em; color: var(--muted); text-transform: uppercase; white-space: nowrap; }
+  .top-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; justify-content: flex-end; }
+  .pill {
+    display: inline-flex; align-items: center; gap: 8px;
+    height: 34px; padding: 0 12px; border-radius: 99px;
+    border: 1px solid var(--line); background: rgba(255, 255, 255, .03);
+    color: var(--text-2); font-size: 12px; white-space: nowrap; max-width: 320px;
+  }
+  .pill .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--muted); flex: 0 0 auto; box-shadow: 0 0 0 3px rgba(148, 163, 184, .12); }
+  .pill.is-on .dot { background: var(--green); box-shadow: 0 0 0 3px rgba(52, 211, 153, .15); }
+  .pill span { overflow: hidden; text-overflow: ellipsis; }
+  .btn {
+    display: inline-flex; align-items: center; justify-content: center; gap: 7px;
+    height: 34px; padding: 0 14px; border-radius: 10px;
+    border: 1px solid var(--line); background: rgba(255, 255, 255, .045);
+    color: var(--text); font-size: 12.5px; font-weight: 600; white-space: nowrap;
+    transition: background .15s, border-color .15s, transform .1s, opacity .15s;
+  }
+  .btn:hover { background: rgba(255, 255, 255, .085); border-color: rgba(255, 255, 255, .24); }
+  .btn:active { transform: translateY(1px); }
+  .btn:disabled { opacity: .5; cursor: not-allowed; }
+  .btn.primary {
+    background: linear-gradient(180deg, #ffcf76, var(--amber-2));
+    color: #241704; border-color: rgba(255, 212, 128, .7);
+    box-shadow: 0 8px 22px rgba(255, 179, 51, .20), inset 0 1px 0 rgba(255, 255, 255, .38);
+  }
+  .btn.primary:hover { filter: brightness(1.05); background: linear-gradient(180deg, #ffd689, #ffb740); }
+  .btn.ghost { background: transparent; }
+  .btn.sm { height: 29px; padding: 0 10px; font-size: 12px; border-radius: 8px; }
+  .btn .spin { width: 12px; height: 12px; border-radius: 50%; border: 2px solid currentColor; border-right-color: transparent; animation: spin .7s linear infinite; }
+  @keyframes spin { to { transform: rotate(360deg); } }
+
+  /* ---------- layout ---------- */
+  .page { max-width: 1480px; margin: 0 auto; padding: 22px clamp(14px, 3vw, 34px) 46px; }
+  .layout { display: grid; grid-template-columns: 252px minmax(0, 1fr); gap: 18px; align-items: start; }
+  .sidebar {
+    position: sticky; top: 82px; min-width: 0;
+    background: linear-gradient(180deg, rgba(18, 26, 39, .92), rgba(13, 19, 29, .92));
+    border: 1px solid var(--line-soft); border-radius: var(--radius);
+    padding: 12px; box-shadow: 0 18px 44px rgba(0, 0, 0, .25);
+  }
+  .side-head { display: flex; align-items: center; justify-content: space-between; padding: 2px 4px 9px; }
+  .side-head b { font-size: 12px; letter-spacing: .08em; color: var(--muted); text-transform: uppercase; }
+  .side-head span { font-size: 11.5px; color: var(--muted); }
+  .search-box { position: relative; margin-bottom: 9px; }
+  .search-box input {
+    width: 100%; height: 34px; padding: 0 10px 0 31px; border-radius: 9px;
+    border: 1px solid var(--line); background: rgba(5, 8, 12, .55); color: var(--text);
+    font-size: 12.5px; outline: none;
+  }
+  .search-box input:focus { border-color: rgba(255, 198, 92, .55); box-shadow: 0 0 0 3px rgba(255, 198, 92, .11); }
+  .search-box svg { position: absolute; left: 10px; top: 50%; transform: translateY(-50%); width: 13px; height: 13px; opacity: .55; }
+  .item-list { display: flex; flex-direction: column; gap: 5px; max-height: min(64vh, 640px); overflow: auto; padding-right: 2px; }
+  .item-btn {
+    display: block; width: 100%; text-align: left; padding: 9px 10px; border-radius: 10px;
+    border: 1px solid transparent; background: transparent; color: var(--text-2);
+    transition: background .14s, border-color .14s, color .14s;
+  }
+  .item-btn:hover { background: rgba(255, 255, 255, .045); color: var(--text); }
+  .item-btn.on { background: var(--amber-soft); border-color: rgba(255, 198, 92, .32); color: var(--text); }
+  .item-btn .ib-name { display: block; font-size: 12.5px; font-weight: 650; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .item-btn .ib-id { font-family: var(--mono); font-size: 10.5px; color: var(--muted); margin-right: 6px; }
+  .item-btn .ib-meta { display: flex; justify-content: space-between; gap: 8px; margin-top: 3px; font-size: 10.5px; color: var(--muted); font-family: var(--mono); }
+  .item-btn.on .ib-meta { color: rgba(232, 238, 247, .7); }
+  .side-empty { padding: 18px 8px; text-align: center; color: var(--muted); font-size: 12px; }
+  .side-foot { margin-top: 10px; padding: 10px 5px 2px; border-top: 1px solid var(--line-soft); font-size: 11px; color: var(--muted); line-height: 1.6; }
+
+  .content { min-width: 0; display: flex; flex-direction: column; gap: 16px; }
+  .item-head { display: flex; align-items: flex-end; justify-content: space-between; gap: 14px; flex-wrap: wrap; padding: 2px 2px 0; }
+  .item-title-wrap { min-width: 0; }
+  .item-eyebrow { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 11px; letter-spacing: .09em; color: var(--muted); text-transform: uppercase; margin-bottom: 5px; }
+  .item-eyebrow .tag { padding: 2px 7px; border-radius: 99px; border: 1px solid var(--line); font-family: var(--mono); letter-spacing: 0; font-size: 10.5px; color: var(--text-2); background: rgba(255, 255, 255, .03); }
+  .item-title { margin: 0; font-size: clamp(20px, 2.4vw, 28px); line-height: 1.2; font-weight: 760; letter-spacing: -.01em; overflow-wrap: anywhere; }
+  .item-sub { margin: 6px 0 0; font-size: 12.5px; color: var(--muted); }
+  .item-sub b { color: var(--text-2); font-weight: 600; }
+
+  /* ---------- stat cards ---------- */
+  .stat-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; }
+  .stat-card {
+    position: relative; overflow: hidden;
+    background: linear-gradient(180deg, rgba(20, 29, 43, .92), rgba(13, 19, 29, .92));
+    border: 1px solid var(--line-soft); border-radius: var(--radius);
+    padding: 15px 16px 14px; min-height: 114px;
+    box-shadow: 0 14px 36px rgba(0, 0, 0, .20);
+  }
+  .stat-card::before { content: ""; position: absolute; left: 0; top: 0; right: 0; height: 1px; background: linear-gradient(90deg, transparent, rgba(255, 255, 255, .12), transparent); }
+  .stat-card.accent { border-color: rgba(255, 198, 92, .28); background: linear-gradient(160deg, rgba(255, 198, 92, .12), rgba(16, 23, 34, .92) 62%); }
+  .stat-card.accent::after { content: ""; position: absolute; width: 120px; height: 120px; right: -44px; top: -50px; border-radius: 50%; background: radial-gradient(circle, rgba(255, 198, 92, .22), transparent 70%); pointer-events: none; }
+  .stat-k { display: flex; align-items: center; gap: 6px; font-size: 11.5px; color: var(--muted); letter-spacing: .03em; white-space: nowrap; }
+  .stat-v { margin-top: 9px; font-family: var(--mono); font-size: clamp(22px, 2.2vw, 30px); font-weight: 700; line-height: 1.1; letter-spacing: -.02em; overflow-wrap: anywhere; }
+  .stat-card.accent .stat-v { color: var(--amber); }
+  .stat-card.green .stat-v { color: var(--green); }
+  .stat-d { margin-top: 8px; font-size: 11.5px; color: var(--muted); line-height: 1.45; }
+  .stat-d b { color: var(--text-2); font-weight: 600; }
+  .badge {
+    display: inline-flex; align-items: center; height: 19px; padding: 0 7px; border-radius: 99px;
+    font-size: 10.5px; font-weight: 650; letter-spacing: .02em; white-space: nowrap;
+    border: 1px solid rgba(255, 198, 92, .34); background: rgba(255, 198, 92, .13); color: var(--amber);
+  }
+  .badge.green { border-color: rgba(52, 211, 153, .32); background: rgba(52, 211, 153, .12); color: var(--green); }
+  .badge.muted { border-color: var(--line); background: rgba(255, 255, 255, .04); color: var(--muted); }
+  .badge.blue { border-color: rgba(86, 182, 245, .32); background: rgba(86, 182, 245, .12); color: var(--blue); }
+
+  /* ---------- cards / charts ---------- */
+  .charts-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
+  .card {
+    background: linear-gradient(180deg, rgba(18, 26, 39, .92), rgba(13, 19, 29, .92));
+    border: 1px solid var(--line-soft); border-radius: var(--radius);
+    padding: 16px 18px 14px; min-width: 0;
+    box-shadow: 0 18px 44px rgba(0, 0, 0, .22);
+  }
+  .card.span-2 { grid-column: 1 / -1; }
+  .card-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; flex-wrap: wrap; margin-bottom: 10px; }
+  .card-head h3 { margin: 0; font-size: 14px; font-weight: 680; letter-spacing: .01em; }
+  .card-head p { margin: 3px 0 0; font-size: 11.5px; color: var(--muted); }
+  .chart-legend { display: flex; align-items: center; gap: 14px; flex-wrap: wrap; font-size: 11px; color: var(--muted); margin: -2px 0 8px; }
+  .chart-legend i { display: inline-block; width: 9px; height: 9px; border-radius: 3px; margin-right: 5px; vertical-align: -1px; }
+  .chart-legend .sw-line { width: 16px; height: 2px; border-radius: 2px; }
+  .chart-wrap { position: relative; width: 100%; }
+  .chart-wrap svg { display: block; width: 100%; height: auto; overflow: visible; }
+  .chart-tip {
+    position: absolute; z-index: 5; pointer-events: none;
+    min-width: 138px; max-width: 260px; padding: 9px 11px; border-radius: 10px;
+    background: rgba(8, 12, 18, .96); border: 1px solid rgba(255, 255, 255, .16);
+    box-shadow: 0 14px 34px rgba(0, 0, 0, .48);
+    font-size: 11.5px; line-height: 1.55; color: var(--text-2);
+  }
+  .chart-tip .tt-t { font-family: var(--mono); font-size: 11px; color: var(--text); font-weight: 700; margin-bottom: 4px; }
+  .chart-tip .tt-r { display: flex; justify-content: space-between; gap: 16px; }
+  .chart-tip .tt-r b { font-family: var(--mono); color: var(--text); font-weight: 600; }
+  .chart-tip .tt-r b.amber { color: var(--amber); }
+  .chart-tip .tt-r b.green { color: var(--green); }
+  .range-group { display: inline-flex; padding: 3px; border-radius: 10px; background: rgba(5, 8, 12, .55); border: 1px solid var(--line-soft); gap: 2px; }
+  .range-group button { height: 25px; padding: 0 9px; border: 0; border-radius: 7px; background: transparent; color: var(--muted); font-size: 11.5px; font-weight: 600; }
+  .range-group button:hover { color: var(--text); }
+  .range-group button.on { background: rgba(255, 198, 92, .16); color: var(--amber); box-shadow: inset 0 0 0 1px rgba(255, 198, 92, .24); }
+  .chart-empty { display: grid; place-items: center; min-height: 190px; color: var(--muted); font-size: 12.5px; text-align: center; padding: 20px; border: 1px dashed var(--line); border-radius: 12px; background: rgba(255, 255, 255, .015); }
+
+  /* ---------- table ---------- */
+  .table-wrap { overflow-x: auto; border: 1px solid var(--line-soft); border-radius: 12px; background: rgba(5, 8, 12, .26); }
+  table { width: 100%; border-collapse: collapse; font-size: 12px; min-width: 760px; }
+  th, td { padding: 9px 13px; text-align: right; white-space: nowrap; border-bottom: 1px solid var(--line-soft); }
+  th { font-size: 10.5px; letter-spacing: .07em; color: var(--muted); text-transform: uppercase; font-weight: 650; background: rgba(255, 255, 255, .025); position: sticky; top: 0; }
+  th:first-child, td:first-child { text-align: left; }
+  td { font-family: var(--mono); color: var(--text-2); }
+  td:first-child { font-family: var(--sans); color: var(--text); }
+  tr:last-child td { border-bottom: 0; }
+  tbody tr:hover td { background: rgba(255, 255, 255, .025); }
+  td.hi { color: var(--amber); font-weight: 650; }
+  td.fast { color: var(--green); }
+  td.dim { color: var(--muted); }
+  .table-foot { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-top: 10px; font-size: 11.5px; color: var(--muted); flex-wrap: wrap; }
+
+  /* ---------- empty state ---------- */
+  .empty-hero { max-width: 1080px; margin: 18px auto 0; }
+  .hero-card {
+    position: relative; overflow: hidden;
+    border-radius: 22px; border: 1px solid var(--line-soft);
+    background: linear-gradient(155deg, rgba(22, 32, 48, .94), rgba(11, 16, 25, .96) 62%);
+    padding: clamp(22px, 4vw, 44px);
+    box-shadow: 0 30px 80px rgba(0, 0, 0, .34);
+  }
+  .hero-card::before { content: ""; position: absolute; width: 520px; height: 520px; right: -160px; top: -260px; border-radius: 50%; background: radial-gradient(circle, rgba(255, 198, 92, .16), transparent 68%); pointer-events: none; }
+  .hero-card::after { content: ""; position: absolute; width: 460px; height: 460px; left: -200px; bottom: -300px; border-radius: 50%; background: radial-gradient(circle, rgba(86, 182, 245, .12), transparent 68%); pointer-events: none; }
+  .hero-tag { display: inline-flex; align-items: center; gap: 7px; padding: 4px 10px; border-radius: 99px; border: 1px solid rgba(255, 198, 92, .28); background: rgba(255, 198, 92, .09); color: var(--amber); font-size: 11px; font-weight: 650; letter-spacing: .04em; }
+  .hero-card h2 { position: relative; z-index: 1; margin: 16px 0 8px; font-size: clamp(24px, 3.6vw, 38px); line-height: 1.16; letter-spacing: -.015em; max-width: 720px; }
+  .hero-card h2 em { font-style: normal; color: var(--amber); }
+  .hero-lead { position: relative; z-index: 1; margin: 0; max-width: 650px; color: var(--text-2); font-size: 14px; }
+  .hero-actions { position: relative; z-index: 1; display: flex; gap: 10px; flex-wrap: wrap; margin-top: 22px; }
+  .hero-actions .btn { height: 40px; padding: 0 18px; border-radius: 11px; font-size: 13.5px; }
+  .hero-steps { position: relative; z-index: 1; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; margin-top: 28px; }
+  .step { padding: 14px 15px; border-radius: 13px; border: 1px solid var(--line-soft); background: rgba(255, 255, 255, .025); }
+  .step .n { display: inline-grid; place-items: center; width: 22px; height: 22px; border-radius: 7px; background: rgba(255, 198, 92, .14); color: var(--amber); font-family: var(--mono); font-size: 11px; font-weight: 700; margin-bottom: 9px; }
+  .step b { display: block; font-size: 13px; margin-bottom: 4px; }
+  .step p { margin: 0; font-size: 12px; color: var(--muted); line-height: 1.6; }
+  .step code { font-family: var(--mono); font-size: 11px; color: var(--amber); background: rgba(255, 198, 92, .08); padding: 1px 5px; border-radius: 5px; white-space: nowrap; }
+  .storage-note { max-width: 1080px; margin: 14px auto 0; padding: 0 4px; font-size: 11.5px; color: var(--muted); display: flex; gap: 8px; align-items: flex-start; line-height: 1.65; }
+  .storage-note svg { flex: 0 0 auto; width: 14px; height: 14px; margin-top: 2px; opacity: .7; }
+
+  /* ---------- modal ---------- */
+  .modal { position: fixed; inset: 0; z-index: 60; display: grid; place-items: center; padding: 18px; }
+  .modal-backdrop { position: absolute; inset: 0; background: rgba(3, 6, 10, .72); backdrop-filter: blur(6px); -webkit-backdrop-filter: blur(6px); }
+  .modal-panel {
+    position: relative; z-index: 1; width: min(620px, 100%); max-height: min(86vh, 760px); overflow: auto;
+    background: linear-gradient(180deg, #141e2d, #0f1622);
+    border: 1px solid rgba(255, 255, 255, .13); border-radius: 20px;
+    box-shadow: 0 34px 90px rgba(0, 0, 0, .58);
+    padding: 22px 22px 20px;
+  }
+  .modal-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 14px; margin-bottom: 16px; }
+  .modal-head h3 { margin: 0; font-size: 17px; }
+  .modal-head p { margin: 4px 0 0; font-size: 12px; color: var(--muted); }
+  .icon-x { width: 30px; height: 30px; flex: 0 0 auto; display: grid; place-items: center; border-radius: 9px; border: 1px solid var(--line); background: rgba(255, 255, 255, .04); color: var(--text-2); font-size: 18px; line-height: 1; }
+  .icon-x:hover { background: rgba(255, 255, 255, .09); color: var(--text); }
+  .tabs { display: inline-flex; padding: 3px; gap: 2px; border-radius: 11px; background: rgba(4, 7, 11, .55); border: 1px solid var(--line-soft); margin-bottom: 16px; }
+  .tabs button { height: 30px; padding: 0 13px; border: 0; border-radius: 8px; background: transparent; color: var(--muted); font-size: 12.5px; font-weight: 600; }
+  .tabs button:hover { color: var(--text); }
+  .tabs button.on { background: rgba(255, 198, 92, .15); color: var(--amber); box-shadow: inset 0 0 0 1px rgba(255, 198, 92, .25); }
+  .field { margin-bottom: 13px; }
+  .field label { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 12px; color: var(--text-2); margin-bottom: 6px; }
+  .field label span { color: var(--muted); font-size: 11px; }
+  .field input[type="text"], .field input[type="password"] {
+    width: 100%; height: 38px; padding: 0 11px; border-radius: 10px;
+    border: 1px solid var(--line); background: rgba(4, 7, 11, .55); color: var(--text);
+    font-family: var(--mono); font-size: 12px; outline: none;
+  }
+  .field input:focus { border-color: rgba(255, 198, 92, .55); box-shadow: 0 0 0 3px rgba(255, 198, 92, .10); }
+  .field input::placeholder { color: #5e6b7e; }
+  .input-row { display: flex; gap: 7px; }
+  .input-row input { flex: 1 1 auto; min-width: 0; }
+  .input-row .btn { flex: 0 0 auto; height: 38px; border-radius: 10px; }
+  .hint { font-size: 11.5px; color: var(--muted); line-height: 1.65; margin: 6px 0 0; }
+  .hint code { font-family: var(--mono); color: var(--amber); background: rgba(255, 198, 92, .08); padding: 1px 5px; border-radius: 5px; font-size: 10.5px; }
+  .check { display: flex; align-items: center; gap: 8px; font-size: 12px; color: var(--muted); cursor: pointer; user-select: none; margin: 4px 0 2px; }
+  .check input { width: 15px; height: 15px; accent-color: var(--amber); }
+  .dropzone {
+    display: grid; place-items: center; text-align: center; gap: 6px;
+    padding: 30px 18px; border: 1.5px dashed rgba(255, 198, 92, .34); border-radius: 14px;
+    background: rgba(255, 198, 92, .035); transition: background .15s, border-color .15s; cursor: pointer;
+  }
+  .dropzone:hover, .dropzone.drag { background: rgba(255, 198, 92, .09); border-color: rgba(255, 198, 92, .7); }
+  .dropzone b { font-size: 13.5px; }
+  .dropzone span { font-size: 11.5px; color: var(--muted); }
+  .dropzone .dz-ico { width: 34px; height: 34px; border-radius: 10px; display: grid; place-items: center; background: rgba(255, 198, 92, .12); color: var(--amber); margin-bottom: 2px; }
+  .modal-status { min-height: 20px; margin-top: 12px; font-size: 12px; line-height: 1.55; color: var(--muted); }
+  .modal-status.err { color: #ff9b9b; }
+  .modal-status.ok { color: var(--green); }
+  .modal-foot { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; margin-top: 16px; padding-top: 14px; border-top: 1px solid var(--line-soft); }
+  .modal-foot .left { font-size: 11px; color: var(--muted); line-height: 1.55; }
+  .modal-foot .right { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+
+  .footer { max-width: 1480px; margin: 26px auto 0; padding: 0 clamp(14px, 3vw, 34px); color: #5f6c80; font-size: 11px; line-height: 1.7; display: flex; justify-content: space-between; gap: 18px; flex-wrap: wrap; }
+  .footer code { font-family: var(--mono); color: #8291a7; }
+
+  .toast {
+    position: fixed; left: 50%; bottom: 26px; transform: translateX(-50%) translateY(12px);
+    z-index: 80; padding: 10px 15px; border-radius: 11px;
+    background: rgba(12, 18, 28, .96); border: 1px solid rgba(255, 255, 255, .16);
+    box-shadow: 0 18px 44px rgba(0, 0, 0, .45); color: var(--text); font-size: 12.5px;
+    opacity: 0; pointer-events: none; transition: opacity .2s, transform .2s; max-width: min(92vw, 520px);
+  }
+  .toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
+
+  /* ---------- responsive ---------- */
+  @media (max-width: 1120px) {
+    .stat-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  }
+  @media (max-width: 920px) {
+    .layout { grid-template-columns: minmax(0, 1fr); }
+    .sidebar { position: static; overflow: hidden; }
+    .item-list { flex-direction: row; max-height: none; overflow-x: auto; padding-bottom: 3px; width: 100%; }
+    .item-btn { min-width: 176px; flex: 0 0 auto; }
+    .side-foot { display: none; }
+    .hero-steps { grid-template-columns: 1fr; }
+  }
+  @media (max-width: 760px) {
+    .charts-grid { grid-template-columns: 1fr; }
+    .brand-txt p { display: none; }
+    .pill { max-width: 180px; }
+    .topbar { gap: 8px; padding-top: 11px; padding-bottom: 11px; }
+    .card { padding: 14px 13px 12px; }
+    .stat-card { padding: 13px 13px 12px; min-height: 104px; }
+  }
+  @media (max-width: 520px) {
+    .stat-grid { grid-template-columns: 1fr 1fr; gap: 9px; }
+    .stat-v { font-size: 21px; }
+    .top-actions .btn .btn-label-long { display: none; }
+    .brand-mark { width: 34px; height: 34px; }
+  }
+</style>
+</head>
+<body>
+
+<header class="topbar">
+  <div class="brand">
+    <div class="brand-mark" aria-hidden="true">
+      <svg viewBox="0 0 24 24" fill="none">
+        <path d="M4 17.5 9 12l3.5 3L20 6.5" stroke="#ffc65c" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+        <path d="M15 6.5h5v5" stroke="#ffc65c" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+        <path d="M4 20.5h16" stroke="rgba(255,198,92,.35)" stroke-width="1.6" stroke-linecap="round"/>
+      </svg>
+    </div>
+    <div class="brand-txt">
+      <h1>成交价控制台</h1>
+      <p>Mesos Price History</p>
+    </div>
+  </div>
+  <div class="top-actions">
+    <div class="pill" id="sourcePill" title="当前数据源"><i class="dot"></i><span id="sourcePillText">未连接数据</span></div>
+    <button type="button" class="btn ghost" id="btnRefresh" hidden title="重新读取当前数据源">
+      <svg width="13" height="13" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M20 12a8 8 0 1 1-2.34-5.66M20 4v5h-5" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+      <span>刷新</span>
+    </button>
+    <button type="button" class="btn" id="btnSource" title="连接 Gist 或导入 JSON 文件">
+      <svg width="13" height="13" viewBox="0 0 24 24" fill="none" aria-hidden="true"><ellipse cx="12" cy="5" rx="8" ry="3" stroke="currentColor" stroke-width="2"/><path d="M4 5v6c0 1.66 3.58 3 8 3s8-1.34 8-3V5M4 11v6c0 1.66 3.58 3 8 3s8-1.34 8-3v-6" stroke="currentColor" stroke-width="2"/></svg>
+      <span>数据源</span>
+    </button>
+  </div>
+</header>
+
+<main class="page">
+  <!-- empty state -->
+  <section class="empty-hero" id="emptyState">
+    <div class="hero-card">
+      <span class="hero-tag">MESOS.WATCH · 成交价历史</span>
+      <h2>把积累的成交记录，<br>变成一眼看懂的<em>价格图表</em>。</h2>
+      <p class="hero-lead">数据来自油猴脚本归档的成交价历史（本地 IndexedDB，可同步到私有 GitHub Gist）。控制台是纯静态页面：直接读取你的 Gist，或者导入导出的 JSON 文件，不会上传数据到任何第三方。</p>
+      <div class="hero-actions">
+        <button type="button" class="btn primary" id="heroGist">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M12 2a10 10 0 0 0-3.16 19.49c.5.09.68-.22.68-.48v-1.7c-2.78.6-3.37-1.34-3.37-1.34-.45-1.16-1.11-1.47-1.11-1.47-.91-.62.07-.61.07-.61 1 .07 1.54 1.03 1.54 1.03.9 1.53 2.34 1.09 2.91.83.09-.65.35-1.09.63-1.34-2.22-.25-4.56-1.11-4.56-4.95 0-1.09.39-1.98 1.03-2.68-.1-.25-.45-1.27.1-2.64 0 0 .84-.27 2.75 1.02a9.56 9.56 0 0 1 5 0c1.91-1.29 2.75-1.02 2.75-1.02.55 1.37.2 2.39.1 2.64.64.7 1.03 1.59 1.03 2.68 0 3.85-2.34 4.7-4.57 4.95.36.31.68.92.68 1.85v2.74c0 .27.18.58.69.48A10 10 0 0 0 12 2Z" fill="currentColor"/></svg>
+          连接 Gist 读取
+        </button>
+        <button type="button" class="btn" id="heroImport">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M12 16V4m0 0 4 4m-4-4L8 8M4 16v3a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-3" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          导入本地 JSON
+        </button>
+        <button type="button" class="btn ghost" id="heroDemo">载入示例数据看看</button>
+      </div>
+      <div class="hero-steps">
+        <div class="step">
+          <span class="n">1</span>
+          <b>打开 mesos.watch 物品页</b>
+          <p>脚本自动把「最近成交」归档到浏览器：IndexedDB 库 <code>mw-nm-prices</code>，表 <code>buckets</code>。</p>
+        </div>
+        <div class="step">
+          <span class="n">2</span>
+          <b>设置页连接私有 Gist</b>
+          <p>在脚本设置里填 GitHub 细粒度 Token → 新建 / 填入 Gist。每 15 分钟自动合并，数据在 <code>mw-prices.json</code>。</p>
+        </div>
+        <div class="step">
+          <span class="n">3</span>
+          <b>在这里看图</b>
+          <p>填同一个 Token 和 Gist ID 即可加载；或点脚本设置里的「导出」下载 <code>mw-prices-*.json</code> 拖进来。</p>
+        </div>
+      </div>
+    </div>
+    <div class="storage-note">
+      <svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><circle cx="12" cy="12" r="9" stroke="currentColor" stroke-width="2"/><path d="M12 11v5M12 8v.01" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+      <span>数据存在哪里：脚本把每笔成交按 15 分钟桶写入浏览器的 IndexedDB（14 天后并成日桶，保留 120 天），Token 与 Gist ID 存在 <code>mw-nm-gist-v1</code>，可选同步到你自己的私有 GitHub Gist。这个页面不保存你的历史数据，Token 仅保存在当前浏览器本地并只用于请求 <code>api.github.com</code>。</span>
+    </div>
+  </section>
+
+  <!-- dashboard -->
+  <div class="layout" id="dashboard" hidden>
+    <aside class="sidebar">
+      <div class="side-head"><b>物品</b><span id="itemCount">0</span></div>
+      <div class="search-box">
+        <svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><circle cx="11" cy="11" r="7" stroke="currentColor" stroke-width="2"/><path d="m20 20-3.5-3.5" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+        <input type="text" id="itemSearch" placeholder="搜索物品 ID / 名称" autocomplete="off" spellcheck="false" aria-label="搜索物品">
+      </div>
+      <div class="item-list" id="itemList"></div>
+      <div class="side-foot" id="sideFoot">数据只读展示 · 切换物品即时重算</div>
+    </aside>
+    <section class="content" id="content"></section>
+  </div>
+</main>
+
+<div class="footer">
+  <span>成交价控制台 · 配合 <a href="https://github.com/refanbanzhang/mesos-userscript" target="_blank" rel="noopener">mesos-new-listing-monitor</a> 油猴脚本使用</span>
+  <span>价格按站点货币单位显示 · 时间为浏览器本地时区</span>
+</div>
+
+<!-- data source modal -->
+<div class="modal" id="sourceModal" hidden role="dialog" aria-modal="true" aria-labelledby="modalTitle">
+  <div class="modal-backdrop" data-close="1"></div>
+  <div class="modal-panel">
+    <div class="modal-head">
+      <div>
+        <h3 id="modalTitle">连接成交数据</h3>
+        <p>选择一种方式读取归档；页面不会修改云端数据。</p>
+      </div>
+      <button type="button" class="icon-x" data-close="1" aria-label="关闭">×</button>
+    </div>
+
+    <div class="tabs" role="tablist">
+      <button type="button" class="tab on" data-tab="gist" role="tab">GitHub Gist</button>
+      <button type="button" class="tab" data-tab="file" role="tab">导入 JSON 文件</button>
+    </div>
+
+    <div id="tabGist">
+      <div class="field">
+        <label for="gistToken">GitHub Token <span>只需 Gist 权限</span></label>
+        <div class="input-row">
+          <input type="password" id="gistToken" placeholder="github_pat_… 或 ghp_…" autocomplete="off" spellcheck="false">
+          <button type="button" class="btn ghost" id="toggleToken" title="显示 / 隐藏 Token">显示</button>
+        </div>
+        <p class="hint">Token 只保存在当前浏览器本地（可在下方取消记住），只会发给 <code>api.github.com</code>。在 GitHub Settings → Developer settings 创建 fine-grained token，仅勾选 <b>Gists</b> 读 / 写即可。</p>
+      </div>
+      <div class="field">
+        <label for="gistId">Gist ID 或链接</label>
+        <input type="text" id="gistId" placeholder="粘贴 Gist 链接或 ID（在脚本设置里可复制）" autocomplete="off" spellcheck="false">
+        <p class="hint">对应 Gist 里的文件 <code>mw-prices.json</code>。留空会从 URL 参数 <code>?gist=</code> 读取。</p>
+      </div>
+      <label class="check"><input type="checkbox" id="rememberCfg" checked>记住连接信息（保存在本机浏览器的 localStorage）</label>
+      <div class="modal-status" id="gistStatus"></div>
+      <div class="modal-foot">
+        <span class="left">控制台是纯静态页面，直接向 GitHub API 读取私有 Gist。</span>
+        <span class="right"><button type="button" class="btn primary" id="btnLoadGist">连接并加载</button></span>
+      </div>
+    </div>
+
+    <div id="tabFile" hidden>
+      <div class="dropzone" id="dropzone" tabindex="0" role="button" aria-label="选择或拖入 JSON 文件">
+        <span class="dz-ico">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M12 16V4m0 0 4 4m-4-4L8 8M4 16v3a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-3" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        </span>
+        <b>点击选择，或把 JSON 拖到这里</b>
+        <span>支持脚本「导出」的 mw-prices-*.json，也支持直接从 Gist 下载的文件</span>
+      </div>
+      <input type="file" id="fileInput" accept=".json,application/json" hidden>
+      <p class="hint" style="margin-top:12px">在 mesos.watch 页面打开控制台执行 <code>__mwNM.priceExport()</code> 会下载 <code>mw-prices-YYYYMMDD.json</code>；也可以在脚本设置页点「导出」。JSON 只在本页面解析，不会上传。</p>
+      <div class="modal-status" id="fileStatus"></div>
+      <div class="modal-foot">
+        <span class="left">文件包含 <code>items: { 物品ID: [[ts, res, n, un, p, u], ...] }</code>。</span>
+        <span class="right"><button type="button" class="btn ghost" id="btnDemoInModal">载入示例数据</button></span>
+      </div>
+    </div>
+  </div>
+</div>
+
+<div class="toast" id="toast" role="status" aria-live="polite"></div>
+
+<script>
+(function () {
+  'use strict';
+
+  const CFG_KEY = 'mw-console-cfg-v1';
+  const DAY = 86400000;
+  const HALF_LIFE = 7;      // 与脚本 PH_HIST_HALF_LIFE 一致：时间衰减半衰期（天）
+  const MIN_N = 20;         // 与脚本 PH_HIST_MIN_N 一致：参考价至少 20 笔
+
+  const $ = (sel, root) => (root || document).querySelector(sel);
+  const esc = (s) => String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+  const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+  const fmtInt = (n) => Math.round(Number(n) || 0).toLocaleString('en-US');
+  const fmtPct = (v) => (v * 100).toFixed(v < 0.1 ? 1 : 0) + '%';
+
+  function fmtPrice(n) {
+    if (n == null || !isFinite(n)) return '—';
+    const sign = n < 0 ? '-' : '';
+    const a = Math.abs(n);
+    if (a >= 1e9) return sign + trimNum(a / 1e9, 2) + 'b';
+    if (a >= 1e6) return sign + trimNum(a / 1e6, 2) + 'm';
+    if (a >= 10000) return sign + trimNum(a / 1000, 1) + 'k';
+    if (a >= 1000) return sign + trimNum(a / 1000, 2) + 'k';
+    return sign + trimNum(a, a % 1 ? 1 : 0);
+  }
+  function trimNum(v, d) {
+    return String(Number(v.toFixed(d)));
+  }
+  function fmtExact(n) {
+    if (n == null || !isFinite(n)) return '—';
+    return Math.round(n).toLocaleString('en-US');
+  }
+  function pad2(n) { return n < 10 ? '0' + n : '' + n; }
+  function dayStartLocal(ts) { const d = new Date(ts); d.setHours(0, 0, 0, 0); return d.getTime(); }
+  function fmtDay(ts) { const d = new Date(ts); return d.getFullYear() + '-' + pad2(d.getMonth() + 1) + '-' + pad2(d.getDate()); }
+  function fmtMD(ts) { const d = new Date(ts); return pad2(d.getMonth() + 1) + '-' + pad2(d.getDate()); }
+  function fmtDateTime(ts) {
+    if (!ts) return '';
+    const d = new Date(ts);
+    return fmtDay(ts) + ' ' + pad2(d.getHours()) + ':' + pad2(d.getMinutes());
+  }
+  function weekdayName(dayIdx) { return ['周日', '周一', '周二', '周三', '周四', '周五', '周六'][dayIdx]; }
+  // 周一 = 0 … 周日 = 6
+  function mondayIdx(date) { return (date.getDay() + 6) % 7; }
+  function fmtDurationRange(ts) {
+    if (!ts) return '';
+    const d = new Date(ts);
+    return fmtDay(ts) + ' ' + pad2(d.getHours()) + ':' + pad2(d.getMinutes());
+  }
+
+  // ======================= 数据解析 / 聚合 =======================
+  function cleanCountMap(obj) {
+    const m = new Map();
+    if (!obj || typeof obj !== 'object') return m;
+    for (const k of Object.keys(obj)) {
+      const p = Number(k);
+      const c = Number(obj[k]);
+      if (isFinite(p) && p > 0 && isFinite(c) && c > 0) m.set(p, (m.get(p) || 0) + c);
+    }
+    return m;
+  }
+
+  function parseInput(raw) {
+    if (typeof raw === 'string') raw = JSON.parse(raw);
+    if (!raw || typeof raw !== 'object') throw new Error('JSON 内容不是对象');
+    let itemsObj = raw.items;
+    if (!itemsObj && raw.data && typeof raw.data === 'object') itemsObj = raw.data.items;
+    if (!itemsObj && raw.items == null && raw.buckets) itemsObj = raw; // 容错：{ itemId: [...] }
+    if (!itemsObj || typeof itemsObj !== 'object' || Array.isArray(itemsObj)) {
+      throw new Error('找不到 items 字段（需要脚本 priceExportData() 的格式）');
+    }
+    const names = (raw.names && typeof raw.names === 'object') ? raw.names : {};
+    const normalized = {};
+    let itemCount = 0;
+    for (const id of Object.keys(itemsObj)) {
+      const arr = itemsObj[id];
+      if (!Array.isArray(arr) || !arr.length) continue;
+      const buckets = [];
+      for (const row of arr) {
+        if (!Array.isArray(row) || row.length < 5) continue;
+        const ts = Number(row[0]);
+        let res = Number(row[1]);
+        const n = Number(row[2]);
+        const un = Number(row[3]) || 0;
+        if (!isFinite(ts) || !isFinite(n) || n <= 0) continue;
+        if (!isFinite(res) || res <= 0) res = 900000;
+        const pMap = cleanCountMap(row[4]);
+        if (!pMap.size) continue;
+        const uMap = cleanCountMap(row[5]);
+        buckets.push({ ts: ts, res: res, n: n, un: un, pMap: pMap, uMap: uMap });
+      }
+      if (buckets.length) {
+        buckets.sort((a, b) => a.ts - b.ts);
+        normalized[String(id)] = buckets;
+        itemCount++;
+      }
+    }
+    if (!itemCount) throw new Error('JSON 里没有可展示的成交桶数据');
+    return { raw: raw, items: normalized, names: names, updatedAt: Number(raw.updatedAt) || 0, app: raw.app || '' };
+  }
+
+  function quantileEntries(entries, q, totalOverride) {
+    if (!entries || !entries.length) return null;
+    let total = totalOverride != null ? totalOverride : 0;
+    if (totalOverride == null) { for (const e of entries) total += e[1]; }
+    if (!(total > 0)) return null;
+    const target = q * total;
+    let acc = 0;
+    for (const e of entries) {
+      acc += e[1];
+      if (acc >= target - 1e-9) return e[0];
+    }
+    return entries[entries.length - 1][0];
+  }
+
+  function emptyAgg(day) {
+    return { day: day, n: 0, un: 0, p: new Map(), u: new Map() };
+  }
+  function addBucketToAgg(agg, b) {
+    agg.n += b.n;
+    agg.un += b.un;
+    for (const e of b.pMap) agg.p.set(e[0], (agg.p.get(e[0]) || 0) + e[1]);
+    for (const e of b.uMap) agg.u.set(e[0], (agg.u.get(e[0]) || 0) + e[1]);
+  }
+
+  // 按日聚合：同一自然日若同时存在 15 分钟细桶与日桶，优先使用细桶，避免重复计算
+  function buildDaily(buckets) {
+    const fine = new Map();
+    const coarse = new Map();
+    for (const b of buckets) {
+      const day = dayStartLocal(b.ts);
+      const target = b.res < DAY ? fine : coarse;
+      let agg = target.get(day);
+      if (!agg) { agg = emptyAgg(day); target.set(day, agg); }
+      addBucketToAgg(agg, b);
+    }
+    const daySet = new Set();
+    for (const k of fine.keys()) daySet.add(k);
+    for (const k of coarse.keys()) daySet.add(k);
+    const out = [];
+    for (const day of Array.from(daySet).sort((a, b) => a - b)) {
+      const agg = fine.get(day) || coarse.get(day);
+      const entries = Array.from(agg.p.entries()).sort((a, b) => a[0] - b[0]);
+      let total = 0;
+      let sum = 0;
+      for (const e of entries) { total += e[1]; sum += e[0] * e[1]; }
+      if (!entries.length || !(total > 0)) continue;
+      out.push({
+        day: day,
+        n: agg.n,
+        un: agg.un,
+        entries: entries,
+        min: entries[0][0],
+        max: entries[entries.length - 1][0],
+        p25: quantileEntries(entries, 0.25, total),
+        median: quantileEntries(entries, 0.5, total),
+        p75: quantileEntries(entries, 0.75, total),
+        avg: sum / total,
+      });
+    }
+    return out;
+  }
+
+  function weightedQuantile(map, q) {
+    const entries = Array.from(map.entries()).sort((a, b) => a[0] - b[0]);
+    let total = 0;
+    for (const e of entries) total += e[1];
+    if (!(total > 0)) return null;
+    const target = q * total;
+    let acc = 0;
+    for (const e of entries) {
+      acc += e[1];
+      if (acc >= target - 1e-9) return e[0];
+    }
+    return entries[entries.length - 1][0];
+  }
+
+  // 历史口径参考价（与脚本 historyBuy 同思路）：近 7 天，不足 20 笔放宽到 30 天；
+  // 权重 = 0.5 ^ (距最新成交天数 ÷ 7)，按权重取中位价与 25% 分位。
+  function computeQuote(buckets) {
+    let latest = 0;
+    for (const b of buckets) {
+      const end = b.ts + Math.min(b.res, DAY);
+      if (end > latest) latest = end;
+    }
+    if (!latest) return null;
+    const refNow = Math.min(Date.now(), latest);
+    function windowQuote(days) {
+      const cut = refNow - days * DAY;
+      const wmap = new Map();
+      let count = 0;
+      for (const b of buckets) {
+        const mid = b.ts + Math.min(b.res, DAY) / 2;
+        if (mid < cut) continue;
+        const ageDays = Math.max(0, (refNow - mid) / DAY);
+        const w = Math.pow(0.5, ageDays / HALF_LIFE);
+        for (const e of b.pMap) {
+          wmap.set(e[0], (wmap.get(e[0]) || 0) + e[1] * w);
+          count += e[1];
+        }
+      }
+      if (!count) return { days: days, n: 0, count: 0, median: null, p25: null, p75: null };
+      return {
+        days: days,
+        n: count,
+        median: weightedQuantile(wmap, 0.5),
+        p25: weightedQuantile(wmap, 0.25),
+        p75: weightedQuantile(wmap, 0.75),
+      };
+    }
+    const w7 = windowQuote(7);
+    let chosen = w7;
+    if (w7.count < MIN_N) {
+      const w30 = windowQuote(30);
+      if (w30.count > w7.count) chosen = w30;
+      else chosen = w7;
+    }
+    chosen.enough = chosen.count >= MIN_N;
+    chosen.refNow = refNow;
+    return chosen;
+  }
+
+  function buildModel(parsed) {
+    const items = {};
+    let globalP = new Map();
+    let globalU = new Map();
+    for (const id of Object.keys(parsed.items)) {
+      const buckets = parsed.items[id];
+      const daily = buildDaily(buckets);
+      if (!daily.length) continue;
+      let totalN = 0, totalUn = 0, minP = Infinity, maxP = -Infinity, sumP = 0, sumCount = 0;
+      const allP = new Map();
+      const allU = new Map();
+      for (const d of daily) {
+        totalN += d.n;
+        totalUn += d.un;
+        if (d.min < minP) minP = d.min;
+        if (d.max > maxP) maxP = d.max;
+        sumP += d.avg * d.n;
+        sumCount += d.n;
+        for (const e of d.entries) allP.set(e[0], (allP.get(e[0]) || 0) + e[1]);
+      }
+      for (const b of buckets) {
+        for (const e of b.uMap) allU.set(e[0], (allU.get(e[0]) || 0) + e[1]);
+      }
+      for (const e of allP) globalP.set(e[0], (globalP.get(e[0]) || 0) + e[1]);
+      for (const e of allU) globalU.set(e[0], (globalU.get(e[0]) || 0) + e[1]);
+      const quote = computeQuote(buckets);
+      const firstDay = daily[0].day;
+      const lastDay = daily[daily.length - 1].day;
+      items[id] = {
+        id: id,
+        name: parsed.names[id] ? String(parsed.names[id]) : '',
+        buckets: buckets,
+        daily: daily,
+        totalN: totalN,
+        totalUn: totalUn,
+        avgP: sumCount ? sumP / sumCount : null,
+        minP: isFinite(minP) ? minP : null,
+        maxP: isFinite(maxP) ? maxP : null,
+        allP: allP,
+        allU: allU,
+        quote: quote,
+        firstDay: firstDay,
+        lastDay: lastDay,
+        activeDays: daily.length,
+        spanDays: Math.round((lastDay - firstDay) / DAY) + 1,
+      };
+    }
+    const ids = Object.keys(items);
+    if (!ids.length) throw new Error('数据里没有有效的成交记录');
+    ids.sort((a, b) => (items[b].totalN - items[a].totalN) || (items[b].lastDay - items[a].lastDay) || a.localeCompare(b));
+    return {
+      items: items,
+      order: ids,
+      updatedAt: parsed.updatedAt,
+      names: parsed.names,
+      globalN: Array.from(globalP.values()).reduce((s, v) => s + v, 0),
+      globalUn: Array.from(globalU.values()).reduce((s, v) => s + v, 0),
+      globalP: globalP,
+    };
+  }
+
+  // ======================= 状态 =======================
+  const state = {
+    source: null,       // {type:'gist'|'file'|'demo', label, gistId?, token?, file?, at?}
+    model: null,
+    activeId: null,
+    range: 'all',
+    search: '',
+    showAllRows: false,
+    modalTab: 'gist',
+    busy: false,
+  };
+
+  function loadCfg() {
+    try {
+      const raw = localStorage.getItem(CFG_KEY);
+      if (!raw) return { token: '', gistId: '', remember: true };
+      const c = JSON.parse(raw);
+      return {
+        token: typeof c.token === 'string' ? c.token : '',
+        gistId: typeof c.gistId === 'string' ? c.gistId : '',
+        remember: c.remember !== false,
+      };
+    } catch (e) { return { token: '', gistId: '', remember: true }; }
+  }
+  function saveCfg(cfg) {
+    try {
+      if (!cfg.remember) { localStorage.removeItem(CFG_KEY); return; }
+      localStorage.setItem(CFG_KEY, JSON.stringify({ token: cfg.token || '', gistId: cfg.gistId || '', remember: true }));
+    } catch (e) { /* ignore */ }
+  }
+
+  // ======================= 提示 =======================
+  let toastTimer = 0;
+  function toast(msg) {
+    const el = $('#toast');
+    if (!el) return;
+    el.textContent = msg;
+    el.classList.add('show');
+    if (toastTimer) clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => el.classList.remove('show'), 2600);
+  }
+
+  // ======================= 渲染：顶部 / 空态 =======================
+  function setPill(text, on) {
+    const pill = $('#sourcePill');
+    const t = $('#sourcePillText');
+    if (t) t.textContent = text;
+    if (pill) pill.classList.toggle('is-on', !!on);
+    const btnRefresh = $('#btnRefresh');
+    if (btnRefresh) btnRefresh.hidden = !state.source;
+  }
+
+  function showEmpty() {
+    $('#emptyState').hidden = false;
+    $('#dashboard').hidden = true;
+    setPill('未连接数据', false);
+  }
+
+  function showDashboard() {
+    $('#emptyState').hidden = true;
+    $('#dashboard').hidden = false;
+  }
+
+  function sourceLabel() {
+    if (!state.source) return '未连接数据';
+    if (state.source.type === 'gist') return 'Gist · ' + (state.source.gistId ? state.source.gistId.slice(0, 8) + '…' : '已连接');
+    if (state.source.type === 'file') return '本地 JSON · ' + (state.source.fileName || '已载入');
+    return '示例数据';
+  }
+
+  function applyData(parsed, source) {
+    const model = buildModel(parsed);
+    state.model = model;
+    state.source = source;
+    state.range = 'all';
+    state.showAllRows = false;
+    state.search = '';
+    const searchInput = $('#itemSearch');
+    if (searchInput) searchInput.value = '';
+    if (!model.items[state.activeId]) state.activeId = model.order[0];
+    showDashboard();
+    setPill(sourceLabel() + ' · ' + model.order.length + ' 物品', true);
+    renderSidebar();
+    renderContent();
+    updateSideFoot();
+  }
+
+  function updateSideFoot() {
+    const el = $('#sideFoot');
+    if (!el || !state.source) return;
+    let s = '';
+    if (state.source.type === 'gist') s = '来源：私有 Gist · ' + (state.source.gistId || '');
+    else if (state.source.type === 'file') s = '来源：本地文件 ' + (state.source.fileName || '');
+    else s = '来源：示例数据（仅演示）';
+    const m = state.model;
+    if (m && m.updatedAt) s += ' · 数据更新于 ' + fmtDateTime(m.updatedAt);
+    el.textContent = s;
+  }
+
+  // ======================= 渲染：侧栏 =======================
+  function renderSidebar() {
+    const model = state.model;
+    if (!model) return;
+    const q = state.search.trim().toLowerCase();
+    const ids = model.order.filter((id) => {
+      if (!q) return true;
+      const it = model.items[id];
+      return id.toLowerCase().includes(q) || (it.name && it.name.toLowerCase().includes(q));
+    });
+    $('#itemCount').textContent = ids.length + (ids.length !== model.order.length ? ' / ' + model.order.length : '');
+    const list = $('#itemList');
+    if (!ids.length) {
+      list.innerHTML = '<div class="side-empty">没有匹配的物品</div>';
+      return;
+    }
+    list.innerHTML = ids.map((id) => {
+      const it = model.items[id];
+      const nm = it.name || ('物品 ' + id);
+      return '<button type="button" class="item-btn' + (id === state.activeId ? ' on' : '') + '" data-item="' + esc(id) + '" title="' + esc(nm + ' · ' + id) + '">' +
+        '<span class="ib-name"><span class="ib-id">' + esc(id) + '</span>' + esc(nm) + '</span>' +
+        '<span class="ib-meta"><span>' + fmtInt(it.totalN) + ' 笔</span><span>' + fmtMD(it.lastDay) + '</span></span>' +
+        '</button>';
+    }).join('');
+  }
+
+  // ======================= 渲染：内容 =======================
+  function getActiveItem() {
+    if (!state.model || !state.activeId) return null;
+    return state.model.items[state.activeId] || null;
+  }
+
+  function itemTitle(it) {
+    return it.name || ('物品 ' + it.id);
+  }
+
+  function filteredDaily(it) {
+    const daily = it.daily;
+    if (state.range === 'all') return daily;
+    const n = Number(state.range);
+    if (!isFinite(n) || n <= 0) return daily;
+    const lastDay = daily[daily.length - 1].day;
+    const cut = lastDay - (n - 1) * DAY;
+    return daily.filter((d) => d.day >= cut);
+  }
+
+  function renderContent() {
+    const it = getActiveItem();
+    const container = $('#content');
+    if (!it) { container.innerHTML = ''; return; }
+    const quote = it.quote;
+    const srcBadge = quote && quote.enough
+      ? '<span class="badge">近 ' + quote.days + ' 天</span>'
+      : '<span class="badge muted">' + (quote && quote.count ? '样本不足 20 笔' : '近 30 天无成交') + '</span>';
+    const quoteNote = quote && quote.median != null
+      ? '时间衰减加权（半衰期 7 天）· 近 ' + quote.days + ' 天 ' + fmtInt(quote.count) + ' 笔'
+      : '近 30 天没有可用的成交记录';
+
+    container.innerHTML = '' +
+      '<div class="item-head">' +
+        '<div class="item-title-wrap">' +
+          '<div class="item-eyebrow"><span>物品 ' + esc(it.id) + '</span>' +
+            (it.spanDays ? '<span class="tag">' + fmtDay(it.firstDay) + ' → ' + fmtDay(it.lastDay) + '</span>' : '') +
+            (it.totalUn ? '<span class="tag">秒售 ' + fmtPct(it.totalUn / Math.max(1, it.totalN)) + '</span>' : '') +
+          '</div>' +
+          '<h1 class="item-title">' + esc(itemTitle(it)) + '</h1>' +
+          '<p class="item-sub">累计 <b>' + fmtInt(it.totalN) + '</b> 笔成交 · <b>' + it.activeDays + '</b> 个有成交日 · 日均 <b>' + fmtInt(it.totalN / Math.max(1, it.spanDays)) + '</b> 笔' +
+            (it.minP != null ? ' · 价格区间 <b>' + fmtPrice(it.minP) + ' – ' + fmtPrice(it.maxP) + '</b>' : '') +
+          '</p>' +
+        '</div>' +
+      '</div>' +
+
+      '<div class="stat-grid">' +
+        '<div class="stat-card accent" title="参考卖价：按时间衰减加权的成交价中位数">' +
+          '<div class="stat-k">参考卖价 ' + srcBadge + '</div>' +
+          '<div class="stat-v" data-stat="exitRef">' + (quote && quote.median != null ? fmtPrice(quote.median) : '—') + '</div>' +
+          '<div class="stat-d">' + quoteNote + '</div>' +
+        '</div>' +
+        '<div class="stat-card" title="捡漏价：按时间衰减加权的 25% 分位（低价区间）">' +
+          '<div class="stat-k">捡漏价（25% 分位）' + (quote && quote.p25 != null ? '<span class="badge blue">低价档</span>' : '') + '</div>' +
+          '<div class="stat-v" data-stat="p25" style="color:var(--blue)">' + (quote && quote.p25 != null ? fmtPrice(quote.p25) : '—') + '</div>' +
+          '<div class="stat-d">' + (quote && quote.p75 != null ? '75% 分位 <b>' + fmtPrice(quote.p75) + '</b> · ' : '') + '同口径加权分位</div>' +
+        '</div>' +
+        '<div class="stat-card green" title="数量未知 / 接口卖出耗时 ≤ 60 秒的成交">' +
+          '<div class="stat-k">秒售占比 <span class="badge green">≤ 60 秒</span></div>' +
+          '<div class="stat-v">' + fmtPct(it.totalUn / Math.max(1, it.totalN)) + '</div>' +
+          '<div class="stat-d"><b>' + fmtInt(it.totalUn) + '</b> 笔 / ' + fmtInt(it.totalN) + ' 笔 · DOM 回退口径为「数量未知」</div>' +
+        '</div>' +
+        '<div class="stat-card" title="全部历史成交的加权平均单价">' +
+          '<div class="stat-k">加权均价</div>' +
+          '<div class="stat-v">' + (it.avgP != null ? fmtPrice(it.avgP) : '—') + '</div>' +
+          '<div class="stat-d">最低 <b>' + fmtPrice(it.minP) + '</b> · 最高 <b>' + fmtPrice(it.maxP) + '</b></div>' +
+        '</div>' +
+      '</div>' +
+
+      '<div class="charts-grid">' +
+        '<article class="card span-2">' +
+          '<div class="card-head">' +
+            '<div><h3>成交价走势</h3><p>每日中位价、25%–75% 区间与成交笔数 · 单位：' + esc('站点价格') + '</p></div>' +
+            '<div class="range-group" id="rangeGroup">' +
+              ['7', '30', '90', 'all'].map((r) => '<button type="button" data-range="' + r + '" class="' + (state.range === r ? 'on' : '') + '">' + (r === 'all' ? '全部' : r + ' 天') + '</button>').join('') +
+            '</div>' +
+          '</div>' +
+          '<div class="chart-legend">' +
+            '<span><i style="background:var(--amber)"></i>中位价</span>' +
+            '<span><i style="background:rgba(255,198,92,.22)"></i>25%–75% 区间</span>' +
+            '<span><i style="background:rgba(148,163,184,.38)"></i>成交笔数（柱）</span>' +
+          '</div>' +
+          '<div class="chart-wrap" id="trendWrap"><div id="trendChart"></div><div class="chart-tip" id="trendTip" hidden></div></div>' +
+        '</article>' +
+
+        '<article class="card">' +
+          '<div class="card-head"><div><h3>价格分布</h3><p>成交笔数按单价的分布 · 全部时间</p></div></div>' +
+          '<div class="chart-legend" id="histLegend"></div>' +
+          '<div class="chart-wrap" id="histWrap"><div id="histChart"></div><div class="chart-tip" id="histTip" hidden></div></div>' +
+        '</article>' +
+
+        '<article class="card">' +
+          '<div class="card-head"><div><h3>时段热力</h3><p>近 14 天 15 分钟桶 · 周几 × 小时成交笔数</p></div></div>' +
+          '<div class="chart-legend"><span><i style="background:rgba(255,198,92,.16)"></i>少</span><span><i style="background:rgba(255,198,92,.95)"></i>多</span><span style="margin-left:auto">颜色越亮成交越活跃</span></div>' +
+          '<div class="chart-wrap" id="heatWrap"><div id="heatChart"></div><div class="chart-tip" id="heatTip" hidden></div></div>' +
+        '</article>' +
+      '</div>' +
+
+      '<article class="card">' +
+        '<div class="card-head">' +
+          '<div><h3>每日明细</h3><p id="tableSub"></p></div>' +
+          '<span class="badge muted" id="tableRangeBadge"></span>' +
+        '</div>' +
+        '<div class="table-wrap"><table>' +
+          '<thead><tr><th>日期</th><th>成交笔数</th><th>秒售</th><th>25% 分位</th><th>中位价</th><th>加权均价</th><th>最低</th><th>最高</th></tr></thead>' +
+          '<tbody id="dailyBody"></tbody>' +
+        '</table></div>' +
+        '<div class="table-foot"><span id="tableFootInfo"></span><span><button type="button" class="btn sm ghost" id="btnToggleRows" hidden></button></span></div>' +
+      '</article>';
+
+    // 事件
+    container.querySelectorAll('#rangeGroup button').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        state.range = btn.getAttribute('data-range');
+        state.showAllRows = false;
+        container.querySelectorAll('#rangeGroup button').forEach((b) => b.classList.toggle('on', b === btn));
+        renderTrend(it);
+        renderTable(it);
+      });
+    });
+    const toggleBtn = $('#btnToggleRows', container);
+    if (toggleBtn) {
+      toggleBtn.addEventListener('click', () => {
+        state.showAllRows = !state.showAllRows;
+        renderTable(it);
+      });
+    }
+    renderTrend(it);
+    renderHist(it);
+    renderHeat(it);
+    renderTable(it);
+  }
+
+  // ---------- 趋势图 ----------
+  function renderTrend(it) {
+    const wrap = $('#trendChart');
+    const tip = $('#trendTip');
+    if (!wrap) return;
+    const rows = filteredDaily(it);
+    if (!rows.length) {
+      wrap.innerHTML = '<div class="chart-empty">这个时间范围内没有成交记录</div>';
+      if (tip) tip.hidden = true;
+      return;
+    }
+    const W = 980, H = 372;
+    const M = { l: 62, r: 18, t: 18 };
+    const x0 = M.l, x1 = W - M.r;
+    const priceTop = M.t + 6;
+    const volBottom = H - 28;
+    const volH = 54;
+    const volTop = volBottom - volH;
+    const priceBottom = volTop - 18;
+    const plotW = x1 - x0;
+    const t0 = rows[0].day;
+    const t1 = rows[rows.length - 1].day;
+    const single = rows.length === 1 || t1 === t0;
+
+    let pLo = Infinity, pHi = -Infinity;
+    for (const d of rows) {
+      if (d.p25 != null && d.p25 < pLo) pLo = d.p25;
+      if (d.p75 != null && d.p75 > pHi) pHi = d.p75;
+      if (d.median != null) {
+        if (d.median < pLo) pLo = d.median;
+        if (d.median > pHi) pHi = d.median;
+      }
+    }
+    if (!isFinite(pLo) || !isFinite(pHi)) {
+      wrap.innerHTML = '<div class="chart-empty">没有可绘制的价格</div>';
+      return;
+    }
+    if (pHi === pLo) {
+      const pad = Math.max(1, Math.abs(pLo) * 0.04);
+      pLo -= pad; pHi += pad;
+    } else {
+      const pad = (pHi - pLo) * 0.12;
+      pLo -= pad; pHi += pad;
+    }
+    const yPrice = (v) => priceBottom - ((v - pLo) / (pHi - pLo)) * (priceBottom - priceTop);
+    const xAt = (day) => {
+      if (single) return (x0 + x1) / 2;
+      return x0 + ((day - t0) / (t1 - t0)) * plotW;
+    };
+    const xs = rows.map((d) => xAt(d.day));
+    const maxVol = Math.max.apply(null, rows.map((d) => d.n).concat([1]));
+    const maxDaySpan = single ? 1 : Math.max(1, Math.round((t1 - t0) / DAY) + 1);
+    const barW = clamp((plotW / maxDaySpan) * 0.55, 2, 18);
+
+    const defs = '' +
+      '<defs>' +
+        '<linearGradient id="trendArea" x1="0" y1="0" x2="0" y2="1">' +
+          '<stop offset="0%" stop-color="#ffc65c" stop-opacity=".22"/>' +
+          '<stop offset="100%" stop-color="#ffc65c" stop-opacity="0"/>' +
+        '</linearGradient>' +
+        '<linearGradient id="volGrad" x1="0" y1="0" x2="0" y2="1">' +
+          '<stop offset="0%" stop-color="#94a3b8" stop-opacity=".38"/>' +
+          '<stop offset="100%" stop-color="#94a3b8" stop-opacity=".10"/>' +
+        '</linearGradient>' +
+      '</defs>';
+
+    // horizontal grid + price ticks
+    let grid = '';
+    const ticks = 4;
+    for (let i = 0; i <= ticks; i++) {
+      const v = pLo + (pHi - pLo) * (i / ticks);
+      const y = yPrice(v);
+      grid += '<line x1="' + x0 + '" y1="' + y.toFixed(1) + '" x2="' + x1 + '" y2="' + y.toFixed(1) + '" stroke="rgba(148,163,184,.11)" stroke-dasharray="' + (i === 0 ? '0' : '3 4') + '"/>';
+      grid += '<text x="' + (x0 - 9) + '" y="' + (y + 3.5).toFixed(1) + '" text-anchor="end" fill="#7f8da3" font-size="10.5" font-family="var(--mono)">' + esc(fmtPrice(v)) + '</text>';
+    }
+    // volume baseline
+    grid += '<line x1="' + x0 + '" y1="' + volBottom + '" x2="' + x1 + '" y2="' + volBottom + '" stroke="rgba(148,163,184,.18)"/>';
+    grid += '<text x="' + (x0 - 9) + '" y="' + (volTop + 9) + '" text-anchor="end" fill="#647187" font-size="9.5">量</text>';
+
+    // volume bars
+    let bars = '';
+    for (let i = 0; i < rows.length; i++) {
+      const d = rows[i];
+      const h = Math.max(1.5, (d.n / maxVol) * (volH - 4));
+      bars += '<rect x="' + (xs[i] - barW / 2).toFixed(1) + '" y="' + (volBottom - h).toFixed(1) + '" width="' + barW.toFixed(1) + '" height="' + h.toFixed(1) + '" rx="' + Math.min(3, barW / 2).toFixed(1) + '" fill="url(#volGrad)"/>';
+    }
+
+    // band p25-p75
+    const bandTop = rows.map((d, i) => [xs[i], yPrice(d.p75 != null ? d.p75 : d.median)]);
+    const bandBot = rows.map((d, i) => [xs[i], yPrice(d.p25 != null ? d.p25 : d.median)]).reverse();
+    let band = '';
+    if (rows.length > 1) {
+      band = '<path d="M' + bandTop.map((p) => p[0].toFixed(1) + ' ' + p[1].toFixed(1)).join(' L') +
+        ' L' + bandBot.map((p) => p[0].toFixed(1) + ' ' + p[1].toFixed(1)).join(' L') + ' Z" fill="rgba(255,198,92,.17)"/>';
+    }
+
+    // median line & area
+    const medPts = rows.map((d, i) => [xs[i], yPrice(d.median)]);
+    let line = '', area = '';
+    if (rows.length > 1) {
+      const dline = 'M' + medPts.map((p) => p[0].toFixed(1) + ' ' + p[1].toFixed(1)).join(' L');
+      line = '<path d="' + dline + '" fill="none" stroke="#ffc65c" stroke-width="2.2" stroke-linejoin="round" stroke-linecap="round"/>';
+      area = '<path d="' + dline + ' L' + medPts[medPts.length - 1][0].toFixed(1) + ' ' + priceBottom + ' L' + medPts[0][0].toFixed(1) + ' ' + priceBottom + ' Z" fill="url(#trendArea)"/>';
+    }
+    let dots = '';
+    const showDots = rows.length <= 45;
+    for (let i = 0; i < rows.length; i++) {
+      if (showDots) {
+        dots += '<circle cx="' + medPts[i][0].toFixed(1) + '" cy="' + medPts[i][1].toFixed(1) + '" r="2.7" fill="#0f1622" stroke="#ffc65c" stroke-width="1.8"/>';
+      }
+    }
+
+    // x labels
+    let xLabels = '';
+    const labelIdx = [];
+    if (rows.length <= 7) {
+      for (let i = 0; i < rows.length; i++) labelIdx.push(i);
+    } else {
+      const count = Math.min(6, rows.length);
+      for (let k = 0; k < count; k++) labelIdx.push(Math.round((k * (rows.length - 1)) / (count - 1)));
+    }
+    const uniq = Array.from(new Set(labelIdx));
+    for (const i of uniq) {
+      xLabels += '<text x="' + xs[i].toFixed(1) + '" y="' + (H - 8) + '" text-anchor="middle" fill="#7f8da3" font-size="10.5" font-family="var(--mono)">' + esc(fmtMD(rows[i].day)) + '</text>';
+    }
+
+    const svg = '<svg viewBox="0 0 ' + W + ' ' + H + '" role="img" aria-label="每日成交价走势与成交量">' +
+      defs + grid + bars + band + area + line + dots + xLabels +
+      '<line id="trendCross" x1="0" y1="' + priceTop + '" x2="0" y2="' + volBottom + '" stroke="rgba(255,255,255,.35)" stroke-dasharray="3 3" opacity="0"/>' +
+      '<circle id="trendDot" cx="0" cy="0" r="4.5" fill="#ffc65c" stroke="#101722" stroke-width="2" opacity="0"/>' +
+      '<rect id="trendHit" x="' + x0 + '" y="' + M.t + '" width="' + plotW + '" height="' + (volBottom - M.t) + '" fill="transparent"/>' +
+      '</svg>';
+    wrap.innerHTML = svg;
+
+    // hover
+    const svgEl = wrap.querySelector('svg');
+    const cross = wrap.querySelector('#trendCross');
+    const dot = wrap.querySelector('#trendDot');
+    const hit = wrap.querySelector('#trendHit');
+    function showAt(clientX) {
+      const rect = svgEl.getBoundingClientRect();
+      if (!rect.width) return;
+      const sx = ((clientX - rect.left) / rect.width) * W;
+      let best = 0;
+      let bestD = Infinity;
+      for (let i = 0; i < xs.length; i++) {
+        const dd = Math.abs(xs[i] - sx);
+        if (dd < bestD) { bestD = dd; best = i; }
+      }
+      const d = rows[best];
+      const px = xs[best];
+      cross.setAttribute('x1', px.toFixed(1));
+      cross.setAttribute('x2', px.toFixed(1));
+      cross.setAttribute('opacity', '1');
+      dot.setAttribute('cx', px.toFixed(1));
+      dot.setAttribute('cy', yPrice(d.median).toFixed(1));
+      dot.setAttribute('opacity', '1');
+      if (tip) {
+        tip.hidden = false;
+        tip.innerHTML = '<div class="tt-t">' + esc(fmtDay(d.day) + ' ' + weekdayName(new Date(d.day).getDay())) + '</div>' +
+          '<div class="tt-r"><span>成交</span><b>' + fmtInt(d.n) + ' 笔</b></div>' +
+          '<div class="tt-r"><span>中位价</span><b class="amber">' + fmtPrice(d.median) + '</b></div>' +
+          '<div class="tt-r"><span>25%–75%</span><b>' + fmtPrice(d.p25) + ' – ' + fmtPrice(d.p75) + '</b></div>' +
+          '<div class="tt-r"><span>最低 / 最高</span><b>' + fmtPrice(d.min) + ' / ' + fmtPrice(d.max) + '</b></div>' +
+          (d.un ? '<div class="tt-r"><span>秒售</span><b class="green">' + fmtInt(d.un) + ' 笔</b></div>' : '');
+        const wrapRect = wrap.parentElement.getBoundingClientRect();
+        const relX = clientX - wrapRect.left;
+        const tw = tip.offsetWidth || 160;
+        let left = relX + 16;
+        if (left + tw > wrapRect.width - 6) left = Math.max(6, relX - tw - 16);
+        tip.style.left = left + 'px';
+        tip.style.top = '10px';
+      }
+    }
+    function hideTip() {
+      if (tip) tip.hidden = true;
+      cross.setAttribute('opacity', '0');
+      dot.setAttribute('opacity', '0');
+    }
+    hit.addEventListener('mousemove', (ev) => showAt(ev.clientX));
+    hit.addEventListener('mouseleave', hideTip);
+    hit.addEventListener('touchstart', (ev) => { if (ev.touches && ev.touches[0]) showAt(ev.touches[0].clientX); }, { passive: true });
+    hit.addEventListener('touchmove', (ev) => { if (ev.touches && ev.touches[0]) showAt(ev.touches[0].clientX); }, { passive: true });
+    hit.addEventListener('touchend', hideTip);
+  }
+
+  // ---------- 价格分布 ----------
+  function renderHist(it) {
+    const wrap = $('#histChart');
+    const tip = $('#histTip');
+    const legend = $('#histLegend');
+    if (!wrap) return;
+    const entries = Array.from(it.allP.entries()).sort((a, b) => a[0] - b[0]);
+    const fastMap = it.allU;
+    const hasFast = Array.from(fastMap.values()).some((v) => v > 0);
+    if (legend) {
+      legend.innerHTML = '<span><i style="background:var(--amber)"></i>全部成交</span>' +
+        (hasFast ? '<span><i style="background:var(--green)"></i>秒售（≤ 60 秒 / 数量未知）</span>' : '') +
+        '<span style="margin-left:auto">共 ' + fmtInt(it.totalN) + ' 笔</span>';
+    }
+    if (!entries.length) {
+      wrap.innerHTML = '<div class="chart-empty">没有成交记录</div>';
+      return;
+    }
+    const W = 540, H = 318;
+    const M = { l: 44, r: 12, t: 26, b: 34 };
+    const x0 = M.l, x1 = W - M.r, y0 = M.t, y1 = H - M.b;
+    const minP = entries[0][0], maxP = entries[entries.length - 1][0];
+    let bins;
+    if (entries.length <= 16) {
+      bins = entries.map((e) => ({ lo: e[0], hi: e[0], count: e[1], fast: Math.min(e[1], fastMap.get(e[0]) || 0), exact: true }));
+    } else {
+      const N = 26;
+      const span = Math.max(1, maxP - minP);
+      bins = [];
+      for (let i = 0; i < N; i++) bins.push({ lo: minP + (span * i) / N, hi: minP + (span * (i + 1)) / N, count: 0, fast: 0, exact: false });
+      for (const e of entries) {
+        const idx = clamp(Math.floor(((e[0] - minP) / span) * N), 0, N - 1);
+        bins[idx].count += e[1];
+        bins[idx].fast += Math.min(e[1], fastMap.get(e[0]) || 0);
+      }
+    }
+    const maxCount = Math.max.apply(null, bins.map((b) => b.count).concat([1]));
+    const yTicks = 4;
+    let grid = '';
+    for (let i = 0; i <= yTicks; i++) {
+      const v = (maxCount * i) / yTicks;
+      const y = y1 - (v / maxCount) * (y1 - y0);
+      grid += '<line x1="' + x0 + '" y1="' + y.toFixed(1) + '" x2="' + x1 + '" y2="' + y.toFixed(1) + '" stroke="rgba(148,163,184,.11)" stroke-dasharray="' + (i === 0 ? '0' : '3 4') + '"/>';
+      grid += '<text x="' + (x0 - 8) + '" y="' + (y + 3.5).toFixed(1) + '" text-anchor="end" fill="#7f8da3" font-size="10.5" font-family="var(--mono)">' + esc(fmtInt(v)) + '</text>';
+    }
+    const binW = (x1 - x0) / bins.length;
+    const gap = bins.length > 20 ? 2 : Math.min(7, binW * 0.28);
+    let bars = '';
+    for (let i = 0; i < bins.length; i++) {
+      const b = bins[i];
+      const x = x0 + i * binW + gap / 2;
+      const w = Math.max(1.5, binW - gap);
+      const hTotal = (b.count / maxCount) * (y1 - y0);
+      const hFast = (b.fast / maxCount) * (y1 - y0);
+      const hNormal = Math.max(0, hTotal - hFast);
+      if (b.count > 0) {
+        bars += '<rect x="' + x.toFixed(1) + '" y="' + (y1 - hTotal).toFixed(1) + '" width="' + w.toFixed(1) + '" height="' + hNormal.toFixed(1) + '" rx="' + Math.min(2.5, w / 2).toFixed(1) + '" fill="rgba(255,198,92,.86)"/>';
+        if (hFast > 0.5) {
+          bars += '<rect x="' + x.toFixed(1) + '" y="' + (y1 - hFast).toFixed(1) + '" width="' + w.toFixed(1) + '" height="' + hFast.toFixed(1) + '" rx="' + Math.min(2.5, w / 2).toFixed(1) + '" fill="rgba(52,211,153,.88)"/>';
+        }
+      }
+      bars += '<rect class="hist-hit" data-i="' + i + '" x="' + (x0 + i * binW).toFixed(1) + '" y="' + y0 + '" width="' + binW.toFixed(1) + '" height="' + (y1 - y0) + '" fill="transparent"/>';
+    }
+
+    // marker positions: p25 / median / p75 from all distribution
+    const q25 = quantileEntries(entries, 0.25);
+    const q50 = quantileEntries(entries, 0.5);
+    const q75 = quantileEntries(entries, 0.75);
+    function xPrice(p) {
+      if (bins.length === 1) return x0 + binW / 2;
+      if (maxP === minP) return x0 + (x1 - x0) / 2;
+      // exact unique-price bins → index center; continuous → price scale
+      if (bins[0].exact) {
+        let idx = 0, best = Infinity;
+        for (let i = 0; i < bins.length; i++) {
+          const dd = Math.abs(bins[i].lo - p);
+          if (dd < best) { best = dd; idx = i; }
+        }
+        return x0 + (idx + 0.5) * binW;
+      }
+      return x0 + ((p - minP) / (maxP - minP)) * (x1 - x0);
+    }
+    let marks = '';
+    const mk = [
+      { p: q25, label: '25%', color: 'rgba(86,182,245,.85)' },
+      { p: q50, label: '中位', color: 'rgba(255,255,255,.55)' },
+      { p: q75, label: '75%', color: 'rgba(148,163,184,.65)' },
+    ];
+    for (const m of mk) {
+      if (m.p == null) continue;
+      const x = xPrice(m.p);
+      marks += '<line x1="' + x.toFixed(1) + '" y1="' + (y0 - 2) + '" x2="' + x.toFixed(1) + '" y2="' + (y1 + 2) + '" stroke="' + m.color + '" stroke-width="1.2" stroke-dasharray="4 3"/>';
+      marks += '<text x="' + x.toFixed(1) + '" y="' + (y0 - 8) + '" text-anchor="middle" fill="' + m.color + '" font-size="9.5" font-family="var(--mono)">' + m.label + '</text>';
+    }
+
+    // x labels
+    let xLabels = '';
+    const labelStep = Math.max(1, Math.ceil(bins.length / 6));
+    for (let i = 0; i < bins.length; i += labelStep) {
+      const b = bins[i];
+      const label = b.exact ? fmtPrice(b.lo) : fmtPrice(b.lo);
+      const cx = x0 + (i + 0.5) * binW;
+      xLabels += '<text x="' + cx.toFixed(1) + '" y="' + (H - 10) + '" text-anchor="middle" fill="#7f8da3" font-size="10.5" font-family="var(--mono)">' + esc(label) + '</text>';
+    }
+
+    wrap.innerHTML = '<svg viewBox="0 0 ' + W + ' ' + H + '" role="img" aria-label="成交价分布直方图">' +
+      grid + bars + marks + xLabels + '</svg>';
+
+    const wrapEl = wrap.parentElement;
+    wrap.querySelectorAll('.hist-hit').forEach((r) => {
+      r.addEventListener('mouseenter', () => {
+        const i = Number(r.getAttribute('data-i'));
+        const b = bins[i];
+        if (!b || !tip) return;
+        const rangeTxt = b.exact ? fmtPrice(b.lo) : fmtPrice(b.lo) + ' – ' + fmtPrice(b.hi);
+        tip.innerHTML = '<div class="tt-t">' + esc(rangeTxt) + '</div>' +
+          '<div class="tt-r"><span>成交笔数</span><b class="amber">' + fmtInt(b.count) + ' 笔</b></div>' +
+          (hasFast ? '<div class="tt-r"><span>其中秒售</span><b class="green">' + fmtInt(b.fast) + ' 笔</b></div>' : '') +
+          '<div class="tt-r"><span>占比</span><b>' + (b.count ? fmtPct(b.count / it.totalN) : '0%') + '</b></div>';
+        tip.hidden = false;
+        const w = wrapEl.getBoundingClientRect().width;
+        const rect = r.getBoundingClientRect();
+        const wrapRect = wrapEl.getBoundingClientRect();
+        const relX = rect.left - wrapRect.left + rect.width / 2;
+        const tw = tip.offsetWidth || 150;
+        tip.style.left = clamp(relX - tw / 2, 6, Math.max(6, w - tw - 6)) + 'px';
+        tip.style.top = '26px';
+      });
+      r.addEventListener('mouseleave', () => { if (tip) tip.hidden = true; });
+    });
+  }
+
+  // ---------- 时段热力 ----------
+  function renderHeat(it) {
+    const wrap = $('#heatChart');
+    const tip = $('#heatTip');
+    if (!wrap) return;
+    const mat = Array.from({ length: 7 }, () => new Array(24).fill(0));
+    let fineCount = 0;
+    for (const b of it.buckets) {
+      if (b.res >= DAY) continue; // 只有 15 分钟桶能精确到时段
+      fineCount += b.n;
+      const d = new Date(b.ts);
+      const r = mondayIdx(d);
+      const h = d.getHours();
+      mat[r][h] += b.n;
+    }
+    if (!fineCount) {
+      wrap.innerHTML = '<div class="chart-empty">这组数据只有按日归档的旧桶<br>最近 14 天的 15 分钟桶才记录小时分布</div>';
+      if (tip) tip.hidden = true;
+      return;
+    }
+    const W = 560, H = 272;
+    const left = 42, top = 12, right = 10, bottom = 26;
+    const plotW = W - left - right;
+    const cellW = plotW / 24;
+    const rowH = (H - top - bottom) / 7;
+    let maxV = 0;
+    for (let r = 0; r < 7; r++) for (let h = 0; h < 24; h++) if (mat[r][h] > maxV) maxV = mat[r][h];
+    let cells = '';
+    for (let r = 0; r < 7; r++) {
+      const label = ['周一', '周二', '周三', '周四', '周五', '周六', '周日'][r];
+      cells += '<text x="' + (left - 8) + '" y="' + (top + r * rowH + rowH / 2 + 3.5).toFixed(1) + '" text-anchor="end" fill="#7f8da3" font-size="10.5">' + label + '</text>';
+      for (let h = 0; h < 24; h++) {
+        const v = mat[r][h];
+        const x = left + h * cellW + 1.5;
+        const y = top + r * rowH + 2;
+        const w = cellW - 3;
+        const hh = rowH - 4;
+        let fill = 'rgba(255,255,255,.035)';
+        if (v > 0) {
+          const a = 0.16 + 0.78 * Math.pow(v / maxV, 0.55);
+          fill = 'rgba(255,198,92,' + a.toFixed(3) + ')';
+        }
+        cells += '<rect class="heat-cell" data-r="' + r + '" data-h="' + h + '" x="' + x.toFixed(1) + '" y="' + y.toFixed(1) + '" width="' + w.toFixed(1) + '" height="' + hh.toFixed(1) + '" rx="4" fill="' + fill + '"/>';
+      }
+    }
+    let hourLabels = '';
+    for (let h = 0; h < 24; h += 3) {
+      const cx = left + (h + 0.5) * cellW;
+      hourLabels += '<text x="' + cx.toFixed(1) + '" y="' + (H - 8) + '" text-anchor="middle" fill="#7f8da3" font-size="10" font-family="var(--mono)">' + pad2(h) + ':00</text>';
+    }
+    wrap.innerHTML = '<svg viewBox="0 0 ' + W + ' ' + H + '" role="img" aria-label="周几与小时成交热力图">' + cells + hourLabels + '</svg>';
+    const wrapEl = wrap.parentElement;
+    wrap.querySelectorAll('.heat-cell').forEach((c) => {
+      c.addEventListener('mouseenter', () => {
+        const r = Number(c.getAttribute('data-r'));
+        const h = Number(c.getAttribute('data-h'));
+        const v = mat[r][h];
+        if (!tip) return;
+        const wd = ['周一', '周二', '周三', '周四', '周五', '周六', '周日'][r];
+        tip.innerHTML = '<div class="tt-t">' + wd + ' ' + pad2(h) + ':00 – ' + pad2(h + 1) + ':00</div>' +
+          '<div class="tt-r"><span>成交笔数</span><b class="amber">' + fmtInt(v) + ' 笔</b></div>' +
+          '<div class="tt-r"><span>占近 14 天</span><b>' + fmtPct(v / Math.max(1, fineCount)) + '</b></div>';
+        tip.hidden = false;
+        const wr = wrapEl.getBoundingClientRect();
+        const cr = c.getBoundingClientRect();
+        const tw = tip.offsetWidth || 150;
+        tip.style.left = clamp(cr.left - wr.left + cr.width / 2 - tw / 2, 6, Math.max(6, wr.width - tw - 6)) + 'px';
+        tip.style.top = '8px';
+      });
+      c.addEventListener('mouseleave', () => { if (tip) tip.hidden = true; });
+    });
+  }
+
+  // ---------- 每日明细表 ----------
+  function renderTable(it) {
+    const body = $('#dailyBody');
+    if (!body) return;
+    const rows = filteredDaily(it).slice().reverse();
+    const total = rows.length;
+    const cap = state.showAllRows ? total : 30;
+    const shown = rows.slice(0, cap);
+    body.innerHTML = shown.map((d) => {
+      const wd = weekdayName(new Date(d.day).getDay());
+      return '<tr>' +
+        '<td>' + esc(fmtDay(d.day)) + ' <span style="color:var(--muted);font-size:10.5px">' + wd + '</span></td>' +
+        '<td>' + fmtInt(d.n) + '</td>' +
+        '<td class="' + (d.un ? 'fast' : 'dim') + '">' + (d.un ? fmtInt(d.un) : '—') + '</td>' +
+        '<td class="hi">' + fmtPrice(d.p25) + '</td>' +
+        '<td>' + fmtPrice(d.median) + '</td>' +
+        '<td>' + fmtPrice(d.avg) + '</td>' +
+        '<td>' + fmtPrice(d.min) + '</td>' +
+        '<td>' + fmtPrice(d.max) + '</td>' +
+        '</tr>';
+    }).join('');
+    const badge = $('#tableRangeBadge');
+    if (badge) badge.textContent = state.range === 'all' ? '全部 ' + total + ' 天' : '近 ' + state.range + ' 天';
+    const sub = $('#tableSub');
+    if (sub) sub.textContent = '日期倒序 · 每日成交笔数、分位价与区间价';
+    const footInfo = $('#tableFootInfo');
+    if (footInfo) footInfo.textContent = '25% 分位 / 中位价 / 加权均价为当日口径；空白天没有成交。';
+    const btn = $('#btnToggleRows');
+    if (btn) {
+      if (total <= 30) {
+        btn.hidden = true;
+      } else {
+        btn.hidden = false;
+        btn.textContent = state.showAllRows ? '收起（只看最近 30 天）' : '显示全部 ' + total + ' 天';
+      }
+    }
+  }
+
+  // ======================= 数据源：Gist =======================
+  function parseGistId(input) {
+    const s = String(input || '').trim();
+    if (!s) return '';
+    const m = /([0-9a-f]{16,})/i.exec(s);
+    if (m) return m[1];
+    if (/^[0-9a-zA-Z_-]+$/.test(s)) return s;
+    return '';
+  }
+
+  async function fetchGist(gistId, token) {
+    const headers = { 'Accept': 'application/vnd.github+json' };
+    if (token) headers['Authorization'] = 'Bearer ' + token;
+    const res = await fetch('https://api.github.com/gists/' + encodeURIComponent(gistId), { headers: headers, cache: 'no-store' });
+    if (!res.ok) {
+      if (res.status === 401) throw new Error('GitHub 返回 401：Token 无效或已过期');
+      if (res.status === 404) throw new Error('GitHub 返回 404：找不到这个私有 Gist（检查 Gist ID 或 Token 的 Gist 权限）');
+      if (res.status === 403) throw new Error('GitHub 返回 403：Token 没有读取 Gist 的权限，或请求过于频繁');
+      throw new Error('GitHub 返回 HTTP ' + res.status);
+    }
+    const json = await res.json();
+    const files = json && json.files ? json.files : {};
+    let file = files['mw-prices.json'];
+    if (!file) {
+      for (const k of Object.keys(files)) {
+        if (/\.json$/i.test(k)) { file = files[k]; break; }
+      }
+    }
+    if (!file) throw new Error('这个 Gist 里没有 mw-prices.json（或其它 .json 数据文件）');
+    let text = file.content || '';
+    if (file.truncated && file.raw_url) {
+      const h2 = token ? { Authorization: 'Bearer ' + token } : {};
+      const r2 = await fetch(file.raw_url, { headers: h2, cache: 'no-store' });
+      if (!r2.ok) throw new Error('Gist 文件过大被截断，读取原始内容失败（HTTP ' + r2.status + '）');
+      text = await r2.text();
+    }
+    return JSON.parse(text);
+  }
+
+  async function loadGistFromForm() {
+    if (state.busy) return;
+    const tokenEl = $('#gistToken');
+    const idEl = $('#gistId');
+    const rememberEl = $('#rememberCfg');
+    const statusEl = $('#gistStatus');
+    const btn = $('#btnLoadGist');
+    const token = tokenEl ? tokenEl.value.trim() : '';
+    const gistInput = idEl ? idEl.value.trim() : '';
+    const gistId = parseGistId(gistInput);
+    function setErr(msg) {
+      if (statusEl) { statusEl.textContent = msg; statusEl.className = 'modal-status err'; }
+      if (btn) { btn.disabled = false; btn.textContent = '连接并加载'; }
+      state.busy = false;
+    }
+    if (!gistId) return setErr('请填写 Gist ID 或链接（https://gist.github.com/<用户>/<ID>）。');
+    if (!token) return setErr('请填写 GitHub Token（私有 Gist 需要 Token 才能读取）。');
+    state.busy = true;
+    if (btn) { btn.disabled = true; btn.innerHTML = '<span class="spin"></span>正在读取…'; }
+    if (statusEl) { statusEl.textContent = '正在请求 api.github.com…'; statusEl.className = 'modal-status'; }
+    try {
+      const raw = await fetchGist(gistId, token);
+      const parsed = parseInput(raw);
+      saveCfg({ token: token, gistId: gistId, remember: rememberEl ? rememberEl.checked : true });
+      applyData(parsed, { type: 'gist', gistId: gistId, token: token, label: 'GitHub Gist' });
+      if (statusEl) { statusEl.textContent = '已加载 ' + state.model.order.length + ' 个物品'; statusEl.className = 'modal-status ok'; }
+      state.busy = false;
+      if (btn) { btn.disabled = false; btn.textContent = '连接并加载'; }
+      closeModal();
+      toast('已从 Gist 加载 ' + state.model.order.length + ' 个物品');
+    } catch (e) {
+      setErr('加载失败：' + (e && e.message ? e.message : e));
+    }
+  }
+
+  // ======================= 数据源：JSON 文件 =======================
+  function parseJsonText(text) {
+    let raw;
+    try { raw = JSON.parse(text); }
+    catch (e) { throw new Error('不是有效的 JSON 文件'); }
+    return parseInput(raw);
+  }
+
+  async function loadFile(file, statusEl) {
+    if (!file) return;
+    const st = statusEl || $('#fileStatus');
+    if (!/\.json$/i.test(file.name || '') && !/json/i.test(file.type || '')) {
+      if (st) { st.textContent = '请选择 .json 文件（mw-prices-*.json）'; st.className = 'modal-status err'; }
+      return;
+    }
+    if (st) { st.textContent = '正在解析 ' + (file.name || 'JSON') + '…'; st.className = 'modal-status'; }
+    try {
+      const text = await file.text();
+      const parsed = parseJsonText(text);
+      applyData(parsed, { type: 'file', fileName: file.name || 'JSON', file: file, label: '本地 JSON' });
+      if (st) { st.textContent = '已加载 ' + state.model.order.length + ' 个物品'; st.className = 'modal-status ok'; }
+      closeModal();
+      toast('已加载本地 JSON：' + state.model.order.length + ' 个物品');
+    } catch (e) {
+      if (st) { st.textContent = '解析失败：' + (e && e.message ? e.message : e); st.className = 'modal-status err'; }
+    }
+  }
+
+  // ======================= 示例数据 =======================
+  function mulberry32(a) {
+    return function () {
+      a |= 0; a = (a + 0x6D2B79F5) | 0;
+      let t = Math.imul(a ^ (a >>> 15), 1 | a);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+  }
+
+  function makeDemoData() {
+    const rnd = mulberry32(20261221);
+    const now = new Date();
+    const todayStart = dayStartLocal(now.getTime());
+    const specs = [
+      { id: '2040706', name: 'Speed Scroll: Greater', base: 45000, trend: 0.16, vol: 46, fast: 0.20, wave: 0.06, tick: 500 },
+      { id: '2000001', name: "Lion's Fang", base: 8600000, trend: -0.08, vol: 9, fast: 0.10, wave: 0.09, tick: 50000 },
+      { id: '5150000', name: 'Red Potion', base: 3200, trend: 0.05, vol: 120, fast: 0.36, wave: 0.04, tick: 50 },
+    ];
+    const names = {};
+    const items = {};
+    const HOUR_W = [0.3, 0.2, 0.2, 0.2, 0.3, 0.5, 0.8, 1.2, 1.5, 1.8, 2.0, 2.2, 2.5, 2.3, 2.0, 1.9, 1.8, 2.0, 2.4, 2.8, 3.0, 2.7, 1.9, 1.0];
+    const totalW = HOUR_W.reduce((a, b) => a + b, 0);
+    function pickHour() {
+      let r = rnd() * totalW;
+      for (let h = 0; h < 24; h++) { r -= HOUR_W[h]; if (r <= 0) return h; }
+      return 12;
+    }
+    const nowHour = now.getHours();
+    for (const sp of specs) {
+      names[sp.id] = sp.name;
+      const bucketsByKey = new Map();
+      for (let ago = 44; ago >= 0; ago--) {
+        const day = todayStart - ago * DAY;
+        const dow = new Date(day).getDay();
+        const weekend = (dow === 0 || dow === 6) ? 1.28 : 0.95;
+        const progress = 1 - ago / 44;
+        const cycle = Math.sin((44 - ago) / 4.2) * sp.wave;
+        const center = sp.base * (1 + sp.trend * progress + cycle);
+        const dayVol = Math.max(2, Math.round(sp.vol * weekend * (0.7 + rnd() * 0.65)));
+        for (let i = 0; i < dayVol; i++) {
+          let hour = pickHour();
+          if (ago === 0) {
+            // 今天只生成已经发生的时段
+            if (hour > nowHour) hour = Math.max(0, nowHour - Math.floor(rnd() * 2));
+            if (hour === nowHour && now.getMinutes() < 15) hour = Math.max(0, hour - 1);
+          }
+          const minute = Math.floor(rnd() * 60);
+          const ts = day + hour * 3600000 + Math.floor(minute / 15) * 900000;
+          if (ts > now.getTime()) continue;
+          const jitter = 1 + (rnd() - 0.5) * 0.07;
+          let price = Math.round((center * jitter) / sp.tick) * sp.tick;
+          if (price < sp.tick) price = sp.tick;
+          const isFast = rnd() < sp.fast;
+          const res = ago < 14 ? 900000 : DAY;
+          const key = (res === DAY ? day : ts) + '|' + res;
+          let rec = bucketsByKey.get(key);
+          if (!rec) {
+            rec = { ts: res === DAY ? day : ts, res: res, n: 0, un: 0, p: {}, u: {} };
+            bucketsByKey.set(key, rec);
+          }
+          rec.n++;
+          rec.p[price] = (rec.p[price] || 0) + 1;
+          if (isFast) { rec.un++; rec.u[price] = (rec.u[price] || 0) + 1; }
+        }
+      }
+      const arr = Array.from(bucketsByKey.values())
+        .filter((b) => b.n > 0)
+        .sort((a, b) => a.ts - b.ts)
+        .map((b) => [b.ts, b.res, b.n, b.un, b.p, b.u]);
+      items[sp.id] = arr;
+    }
+    return { v: 1, app: 'mw-nm', demo: true, updatedAt: Date.now(), names: names, items: items };
+  }
+
+  function loadDemo() {
+    const raw = makeDemoData();
+    const parsed = parseInput(raw);
+    applyData(parsed, { type: 'demo', label: '示例数据' });
+    closeModal();
+    toast('已载入示例数据（仅用于预览图表，不会写入任何存储）');
+  }
+
+  // ======================= 刷新当前数据源 =======================
+  async function refreshCurrent() {
+    const src = state.source;
+    if (!src || state.busy) return;
+    if (src.type === 'demo') {
+      applyData(parseInput(makeDemoData()), { type: 'demo', label: '示例数据' });
+      toast('示例数据已刷新');
+      return;
+    }
+    if (src.type === 'gist') {
+      state.busy = true;
+      const btn = $('#btnRefresh');
+      if (btn) { btn.disabled = true; btn.innerHTML = '<span class="spin"></span><span>刷新中…</span>'; }
+      try {
+        const raw = await fetchGist(src.gistId, src.token);
+        const keepId = state.activeId;
+        applyData(parseInput(raw), src);
+        if (keepId && state.model.items[keepId]) selectItem(keepId);
+        toast('已刷新 Gist 数据');
+      } catch (e) {
+        toast('刷新失败：' + (e && e.message ? e.message : e));
+      } finally {
+        state.busy = false;
+        if (btn) {
+          btn.disabled = false;
+          btn.innerHTML = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M20 12a8 8 0 1 1-2.34-5.66M20 4v5h-5" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg><span>刷新</span>';
+        }
+      }
+      return;
+    }
+    if (src.type === 'file' && src.file) {
+      const st = $('#fileStatus');
+      try {
+        const text = await src.file.text();
+        const keepId = state.activeId;
+        applyData(parseJsonText(text), src);
+        if (keepId && state.model.items[keepId]) selectItem(keepId);
+        toast('已重新读取本地 JSON');
+      } catch (e) {
+        if (st) { st.textContent = '读取失败：' + (e && e.message ? e.message : e); st.className = 'modal-status err'; }
+        toast('读取失败：' + (e && e.message ? e.message : e));
+      }
+    }
+  }
+
+  // ======================= 选择物品 / 侧栏事件 =======================
+  function selectItem(id) {
+    if (!state.model || !state.model.items[id]) return;
+    state.activeId = id;
+    state.showAllRows = false;
+    renderSidebar();
+    renderContent();
+    // 滚回内容顶部（避免切换后停在旧位置）
+    try {
+      const dash = $('#dashboard');
+      if (dash) {
+        const rect = dash.getBoundingClientRect();
+        if (rect.top < 0) window.scrollTo({ top: Math.max(0, window.scrollY + rect.top - 80), behavior: 'smooth' });
+      }
+    } catch (e) { /* ignore */ }
+  }
+
+  // ======================= 模态框 =======================
+  function openModal(tab) {
+    const modal = $('#sourceModal');
+    if (!modal) return;
+    if (tab) setModalTab(tab);
+    modal.hidden = false;
+    const cfg = loadCfg();
+    const tokenEl = $('#gistToken');
+    const idEl = $('#gistId');
+    const remEl = $('#rememberCfg');
+    if (tokenEl && !tokenEl.value) tokenEl.value = cfg.token || '';
+    if (idEl && !idEl.value) {
+      const qs = new URLSearchParams(location.search);
+      idEl.value = cfg.gistId || qs.get('gist') || '';
+    }
+    if (remEl) remEl.checked = cfg.remember;
+    const focusEl = tab === 'gist' ? $('#gistToken') : $('#dropzone');
+    setTimeout(() => { try { if (focusEl) focusEl.focus(); } catch (e) { /* ignore */ } }, 30);
+  }
+  function closeModal() {
+    const modal = $('#sourceModal');
+    if (modal) modal.hidden = true;
+    const st = $('#gistStatus');
+    if (st) { st.textContent = ''; st.className = 'modal-status'; }
+    const st2 = $('#fileStatus');
+    if (st2) { st2.textContent = ''; st2.className = 'modal-status'; }
+  }
+  function setModalTab(tab) {
+    state.modalTab = tab;
+    document.querySelectorAll('.tabs .tab').forEach((b) => b.classList.toggle('on', b.getAttribute('data-tab') === tab));
+    const tg = $('#tabGist'), tf = $('#tabFile');
+    if (tg) tg.hidden = tab !== 'gist';
+    if (tf) tf.hidden = tab !== 'file';
+  }
+
+  // ======================= 事件绑定 / 启动 =======================
+  function bind() {
+    const cfg = loadCfg();
+    const qs = new URLSearchParams(location.search);
+    const qGist = qs.get('gist') || '';
+    const tokenEl = $('#gistToken');
+    const idEl = $('#gistId');
+    const remEl = $('#rememberCfg');
+    if (tokenEl) tokenEl.value = cfg.token || '';
+    if (idEl) idEl.value = cfg.gistId || qGist || '';
+    if (remEl) remEl.checked = cfg.remember;
+
+    $('#btnSource').addEventListener('click', () => openModal());
+    $('#heroGist').addEventListener('click', () => openModal('gist'));
+    $('#heroImport').addEventListener('click', () => { openModal('file'); setTimeout(() => { const f = $('#fileInput'); if (f) f.click(); }, 60); });
+    $('#heroDemo').addEventListener('click', loadDemo);
+    $('#btnDemoInModal').addEventListener('click', loadDemo);
+    $('#btnRefresh').addEventListener('click', refreshCurrent);
+
+    document.querySelectorAll('.tabs .tab').forEach((btn) => {
+      btn.addEventListener('click', () => setModalTab(btn.getAttribute('data-tab')));
+    });
+    $('#sourceModal').addEventListener('click', (ev) => {
+      if (ev.target && ev.target.getAttribute && ev.target.getAttribute('data-close') === '1') closeModal();
+    });
+    document.addEventListener('keydown', (ev) => {
+      if (ev.key === 'Escape' && !$('#sourceModal').hidden) closeModal();
+    });
+
+    $('#toggleToken').addEventListener('click', () => {
+      const inp = $('#gistToken');
+      if (!inp) return;
+      const show = inp.type === 'password';
+      inp.type = show ? 'text' : 'password';
+      $('#toggleToken').textContent = show ? '隐藏' : '显示';
+    });
+    $('#btnLoadGist').addEventListener('click', loadGistFromForm);
+    ['gistToken', 'gistId'].forEach((id) => {
+      const el = $('#' + id);
+      if (!el) return;
+      el.addEventListener('keydown', (ev) => {
+        if (ev.key === 'Enter') { ev.preventDefault(); loadGistFromForm(); }
+      });
+    });
+
+    const dz = $('#dropzone');
+    const fi = $('#fileInput');
+    if (dz && fi) {
+      dz.addEventListener('click', () => fi.click());
+      dz.addEventListener('keydown', (ev) => {
+        if (ev.key === 'Enter' || ev.key === ' ') { ev.preventDefault(); fi.click(); }
+      });
+      ['dragenter', 'dragover'].forEach((evt) => dz.addEventListener(evt, (ev) => { ev.preventDefault(); dz.classList.add('drag'); }));
+      ['dragleave', 'drop'].forEach((evt) => dz.addEventListener(evt, (ev) => { ev.preventDefault(); dz.classList.remove('drag'); }));
+      dz.addEventListener('drop', (ev) => {
+        const f = ev.dataTransfer && ev.dataTransfer.files && ev.dataTransfer.files[0];
+        if (f) loadFile(f);
+      });
+    }
+    if (fi) {
+      fi.addEventListener('change', () => {
+        const f = fi.files && fi.files[0];
+        if (f) loadFile(f);
+        fi.value = '';
+      });
+    }
+    // 空态页面也支持直接拖入 JSON
+    ['dragover', 'drop'].forEach((evt) => {
+      document.addEventListener(evt, (ev) => {
+        if (evt === 'dragover') { ev.preventDefault(); return; }
+        ev.preventDefault();
+        const f = ev.dataTransfer && ev.dataTransfer.files && ev.dataTransfer.files[0];
+        if (f && /\.json$/i.test(f.name || '')) {
+          const modal = $('#sourceModal');
+          loadFile(f, modal && !modal.hidden ? $('#fileStatus') : null);
+        }
+      });
+    });
+
+    const search = $('#itemSearch');
+    if (search) {
+      search.addEventListener('input', () => {
+        state.search = search.value || '';
+        renderSidebar();
+      });
+    }
+    const list = $('#itemList');
+    if (list) {
+      list.addEventListener('click', (ev) => {
+        const btn = ev.target && ev.target.closest ? ev.target.closest('.item-btn') : null;
+        if (btn) selectItem(btn.getAttribute('data-item'));
+      });
+    }
+  }
+
+  function init() {
+    bind();
+    // 如果本机记住了 Gist，且 URL 带 ?gist= 或已有记录，不自动请求（需要用户点击确认，避免无感访问 API）
+    showEmpty();
+    if (new URLSearchParams(location.search).get('demo') === '1') {
+      try { loadDemo(); } catch (e) { /* ignore */ }
+    }
+  }
+
+  init();
+})();
+</script>
+</body>
+</html>
