@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         mesos.watch 新上架监控（30秒刷新 + 多物品 + 浏览器通知）
 // @namespace    https://mesos.watch/
-// @version      3.5.0
+// @version      3.7.0
 // @updateURL    https://raw.githubusercontent.com/refanbanzhang/mesos-userscript/main/mesos-new-listing-monitor.user.js
 // @downloadURL  https://raw.githubusercontent.com/refanbanzhang/mesos-userscript/main/mesos-new-listing-monitor.user.js
 // @description  打开页面后直接在右下角显示监控面板（默认不开启，点「开启监控」开始）；面板可拖动标题栏移动、拖动右下角调整大小并自动记住位置和大小。定时刷新在售列表保持“出现”最新在前；自己勾选要监控哪些物品标签页，也可手动添加物品 ID；每个物品独立设置价格上限（留空 = 不限）、数量下限、装备可升级次数下限和攻击力下限（只通知单价低于该物品上限、数量不少于下限、剩余可升级次数与攻击力均不少于要求的新上架）；发现新上架时发送浏览器通知（通知正文带物品名、可升级次数与攻击力），点击通知或面板里的「新上架位置」可看原站房间小地图和红点定位，并有「推送历史」查看所有被推送过的新上架位置图；检查间隔可自定义。
@@ -25,7 +25,7 @@
   window.__mwNewMonitorLoaded = true;
   // 运行标记：在控制台输入 document.documentElement.dataset.mwNm 可确认脚本是否真的执行了
   try { document.documentElement.setAttribute('data-mw-nm', '1'); } catch (e) { /* ignore */ }
-  const VERSION = '3.5.0';
+  const VERSION = '3.7.0';
 
   // ======================= 配置 =======================
   const CFG = {
@@ -747,6 +747,22 @@
     return sorted[lo] + (sorted[hi] - sorted[lo]) * (pos - lo);
   }
 
+  // 加权分位（pairs: [{p, w}] 任意顺序）：按价格升序累计权重，首次达到 q 的价格
+  function weightedQuantileSorted(pairs, q) {
+    if (!pairs || !pairs.length) return null;
+    const arr = pairs.slice().sort(function (a, b) { return a.p - b.p; });
+    let total = 0;
+    for (const it of arr) total += it.w;
+    if (!(total > 0)) return null;
+    const goal = total * q;
+    let acc = 0;
+    for (const it of arr) {
+      acc += it.w;
+      if (acc >= goal) return it.p;
+    }
+    return arr[arr.length - 1].p;
+  }
+
   function priceStep(v) {
     return v >= 10000 ? 1000 : (v >= 1000 ? 100 : 1);
   }
@@ -776,13 +792,21 @@
 
   function calcSuitableBuyPrice(prices, opts) {
     const arr = [];
+    const wts = [];
+    const hasW = !!(opts && Array.isArray(opts.weights));
     if (prices) {
-      for (const raw of prices) {
+      for (let i = 0; i < prices.length; i++) {
+        const raw = prices[i];
         const n = (typeof raw === 'string') ? parsePriceText(raw) : Number(raw);
-        if (n != null && isFinite(n) && n > 0) arr.push(n);
+        if (n != null && isFinite(n) && n > 0) {
+          arr.push(n);
+          const w = hasW ? Number(opts.weights[i]) : 1;
+          wts.push(isFinite(w) && w > 0 ? w : 1);
+        }
       }
     }
     if (!arr.length) return null;
+    const weighted = hasW && wts.some(function (w) { return w !== 1; });
     const cfg = getBuyConfig();
     if (opts) {
       if (opts.targetPct != null) {
@@ -797,13 +821,15 @@
     const ordered = arr.slice(); // 显示顺序：最新的在前
     const sorted = arr.slice().sort(function (a, b) { return a - b; });
     const n = sorted.length;
-    const p25 = percentileSorted(sorted, 0.25);
+    // 带权重（历史口径）：p25 与中位数都按时间衰减权重；不带权重时保持原线性插值分位
+    const pairs = weighted ? ordered.map(function (p, i) { return { p: p, w: wts[i] }; }) : null;
+    const p25 = weighted ? weightedQuantileSorted(pairs, 0.25) : percentileSorted(sorted, 0.25);
     const step = priceStep(p25);
     const price = floorToStep(p25, step) || sorted[0];
     // 卖出参考价：时间加权中位数。
     // 目标收益率按买入价（成本）计：卖价 = 买价 × (1 + targetPct)，且卖价 ≤ 净卖出参考价（扣手续费）
     // → 买入上限 = (exitRef − fee) / (1 + targetPct)，向下取整；任何 ≤ 上限的买入价都保证 ≥ 目标收益率
-    const exitRef = weightedMedianOrdered(ordered);
+    const exitRef = weighted ? weightedQuantileSorted(pairs, 0.5) : weightedMedianOrdered(ordered);
     const fee = Math.round(exitRef * cfg.feePct);
     const netExit = exitRef - fee;
     const rawCeiling = netExit > 0 ? netExit / (1 + cfg.targetPct) : 0;
@@ -862,6 +888,11 @@
       trendPct: trendPct,
       recentMedian: recentMedian,
       olderMedian: olderMedian,
+      // 数据来源：'dom' = 页面「最近成交」滚动列表；'hist' = 站点成交接口（近 histDays 天，时间衰减加权）
+      src: (opts && opts.src) ? String(opts.src) : 'dom',
+      histDays: (opts && opts.histDays != null) ? opts.histDays : null,
+      halfLife: (opts && opts.histHalfLife != null) ? opts.histHalfLife : null,
+      weighted: weighted,
     };
   }
 
@@ -908,7 +939,11 @@
     } else {
       t += '买入上限 —：卖出参考价过低，算不出正的买入上限。';
     }
-    t += '捡漏价 ' + bargainDisplay + '：按下方最近 ' + res.n + ' 笔成交价的 25% 分位（偏低成交价，约四分之一成交不高于它）向下取整到 ' + stepLabel(res.step) + sampleTxt + '。';
+    if (res.src === 'hist') {
+      t += '捡漏价 ' + bargainDisplay + '：按近 ' + res.histDays + ' 天 ' + res.n + ' 笔成交价的时间加权 25% 分位（半衰期 ' + res.halfLife + ' 天，越新权重越高；偏低成交价，约四分之一成交不高于它）向下取整到 ' + stepLabel(res.step) + sampleTxt + '。';
+    } else {
+      t += '捡漏价 ' + bargainDisplay + '：按下方最近 ' + res.n + ' 笔成交价的 25% 分位（偏低成交价，约四分之一成交不高于它）向下取整到 ' + stepLabel(res.step) + sampleTxt + '。';
+    }
     if (res.targetSellAtBargain != null) {
       t += '按捡漏价 ' + bargainDisplay + ' 买入，要赚 ' + targetTxt + ' 需卖到 ' + fmtBuyMoney(res.targetSellAtBargain) +
         '；按参考价 ' + exitDisplay + ' 卖出' +
@@ -928,7 +963,7 @@
     } else {
       t += '走势：成交不足 4 笔，暂不判断近段走势。';
     }
-    return t + '仅为参考，不保证能成交。';
+    return t + (res.src === 'hist' ? '数据来自站点成交接口（近 ' + res.histDays + ' 天、绝对成交时间），不是页面下方滚动列表。' : '') + '仅为参考，不保证能成交。';
   }
 
   function makeBuyBox(doc, id) {
@@ -955,7 +990,10 @@
       box = makeBuyBox(doc, id);
       host.appendChild(box);
     }
-    const res = calcSuitableBuyPrice(recentSalePrices(listEl, rowSel));
+    // 优先站点成交接口（近 7/30 天、绝对时间、时间衰减加权）；不足或不可用时退回页面列表
+    let res = null;
+    try { res = phBuyFromApi(getItemId()); } catch (e) { res = null; }
+    if (!res) res = calcSuitableBuyPrice(recentSalePrices(listEl, rowSel));
     const ceilingDisplay = fmtBuyPrice(res ? res.ceiling : null);
     const bargainDisplay = fmtBuyPrice(res ? res.bargainPrice : null);
     const thin = !!(res && res.ceiling != null && !res.spreadOk);
@@ -965,7 +1003,8 @@
     const sig = [ceilingDisplay, bargainDisplay, targetSellDisplay, res ? res.n : 0, res ? Math.round(res.p25 * 100) : 0,
       res && res.exitRef != null ? Math.round(res.exitRef * 100) : 0,
       res ? Math.round(res.targetPct * 1000) : 0, res ? Math.round(res.feePct * 1000) : 0,
-      res ? res.trend : '', thin ? '1' : '0', res ? res.step : 0].join('|');
+      res ? res.trend : '', thin ? '1' : '0', res ? res.step : 0,
+      res ? res.src : '', res && res.histDays != null ? res.histDays : ''].join('|');
     if (box.getAttribute('data-sig') === sig) return;
     box.setAttribute('data-sig', sig);
     box.setAttribute('data-n', String(res ? res.n : 0));
@@ -980,6 +1019,8 @@
     box.setAttribute('data-trend', res && res.trend ? res.trend : '');
     box.setAttribute('data-spread-ok', thin ? '0' : (res && res.spreadOk ? '1' : '0'));
     box.setAttribute('data-margin', String(res ? res.margin : BUY_PROFIT_MARGIN));
+    box.setAttribute('data-src', res && res.src ? res.src : 'dom');
+    box.setAttribute('data-hist-days', res && res.histDays != null ? String(res.histDays) : '');
     const val = box.querySelector('.mw-nm-buy-v');
     if (val) val.textContent = ceilingDisplay;
     const p = box.querySelector('.mw-nm-buy-p');
@@ -1011,6 +1052,7 @@
       const list = pSales.querySelector('#psList') || pSales.querySelector('.ps-list');
       if (head) updateBuySource(head, list, '.ps-r', 'mw-nm-buy-detail');
     }
+    try { phOnBuyPriceTick(); } catch (e) { /* ignore */ }
   }
 
   let buyTimer = 0;
@@ -1020,6 +1062,911 @@
       buyTimer = 0;
       try { updateBuyPriceUI(); } catch (e) { /* ignore */ }
     }, 80);
+  }
+
+  // ======================= 成交价历史：采集 + 本地存储 + Gist 同步 =======================
+  // 从页面上「最近成交」列表（#sdsList / #psList，最多 150 行）逐行读取成交：
+  //   时间文字（“6分钟前”→ 约 6 分钟前）+ 频道 + 是否“数量未知”（扫到时已售罄）+ 数量 + 单价。
+  // 每次列表更新和上一份快照做“头部对齐”：顶部多出来的行 = 新成交，只记新增（不重复计数）；
+  // 更早的成交按 15 分钟桶聚合。首次见到某物品时把当前列表整窗补录（按相对时间估算成交时刻）。
+  // 存储：IndexedDB（库 mw-nm-prices / 表 buckets，按 物品+桶起点 存 {ts,res,n,un,p{},u{}}），
+  //   IndexedDB 不可用时退回 localStorage（mw-nm-pricehist-v1）。
+  //   15 分钟桶保留 14 天，更早自动并成日桶（res=86400000）保留 120 天。
+  // 同步（可选）：GitHub 私有 Gist（文件 mw-prices.json）：拉取 → 同桶同价位取较大值合并 → 回写。
+  //   Token / Gist ID 存 localStorage（mw-nm-gist-v1），在设置页填写；每 15 分钟自动同步一次。
+  const PH_DB = 'mw-nm-prices';
+  const PH_STORE = 'buckets';
+  const PH_LS = 'mw-nm-pricehist-v1';
+  const PH_META_LS = 'mw-nm-pricehist-meta-v1';
+  const PH_GIST_LS = 'mw-nm-gist-v1';
+  const PH_GIST_FILE = 'mw-prices.json';
+  const PH_CONSOLE_URL = 'https://refanbanzhang.github.io/mesos-userscript/console/'; // 成交价图表控制台（GitHub Pages，纯静态只读）
+  const PH_BUCKET_MS = 15 * 60 * 1000;   // 15 分钟桶
+  const PH_DAY_MS = 86400000;            // 日桶（更早的 15 分钟桶自动合并）
+  const PH_KEEP_15M_DAYS = 14;           // 15 分钟桶保留天数
+  const PH_KEEP_DAYS = 120;              // 日桶保留天数
+  const PH_MAX_NEW = 60;                 // 单次头部对齐最多接受多少条新成交
+  const PH_COLLECT_MIN_MS = 2000;        // 同一物品两次采集的最小间隔
+  const PH_SYNC_MS = 15 * 60 * 1000;     // 自动同步间隔（15 分钟）
+  const PH_API_DAYS = 30;                // 站点成交接口窗口（/item/{id}/sales?days=30）
+  const PH_FAST_TTS = 60;                // 卖出耗时 ≤ 60 秒视为秒售（接口 tts；DOM 回退里是「数量未知」）
+  const PH_API_LOAD_MIN_MS = 20 * 60 * 1000; // 同一物品主动调成交接口的最小间隔（低频）
+  const PH_API_GRACE_MS = 2500;          // 先等页面自己加载成交（站点切物品时通常会拉），过了这个时间还没有才由脚本补拉
+  const PH_API_FAIL_MS = 30 * 60 * 1000; // 成交接口加载失败后的冷却
+  const PH_HIST_WINDOW_DAYS = 7;         // 参考价/捡漏价历史口径默认时间窗（天）
+  const PH_HIST_MIN_N = 20;              // 历史成交至少 20 笔才用历史口径（否则回退页面列表）
+  const PH_HIST_HALF_LIFE = 7;           // 时间衰减半衰期（天）
+
+  let phData = new Map();        // Map<itemId, Map<bucketTs, {ts,res,n,un,p{},u{}}>>；p = 全部成交 价位→笔数，u = 数量未知（秒售）价位→笔数
+  let phLoaded = false;          // 是否已完成首次本地加载
+  let phInitPromise = null;
+  let phUseIdb = true;           // IndexedDB 是否可用（不可用时退回 localStorage）
+  let phDb = null;
+  let phLoadedFrom = '';         // 'idb' | 'ls' | 'memory'
+  let phLastWriteErr = '';
+  let phRecent = new Map();      // Map<itemId, {rows, at}>：上一份快照（下次对齐用，仅内存）
+  let phLastTs = new Map();      // Map<itemId, 最新一笔成交的估算时间>
+  let phLastCollectAt = new Map();
+  let phSaveTimer = 0;
+  let phPendingSaves = new Map(); // key 'itemId|ts' → 记录（防抖后批量写）
+  let phTickBusy = false;
+  let phSyncBusy = false;
+  let gistCfgCache = null;
+  // 站点成交接口（LIVE.sales）：低频、串行，不并发请求
+  let phApiBusy = false;                 // 全局同一时间最多 1 个成交接口请求在途
+  const phApiLoadAt = new Map();         // itemId → 上次主动加载时间（节流 20 分钟）
+  const phApiFailAt = new Map();         // itemId → 失败冷却到什么时候
+  const phApiSig = new Map();            // itemId → 已入库的接口数据签名（同一份数据不重复入库）
+  let phHistCache = null;                // { key, val }：历史样本缓存（数据版本或分钟变化才重算）
+  let phHistBuyCache = null;             // { key, res }：历史口径买入价结果缓存
+
+  function phEmptyBucket(ts, res) {
+    return { ts: ts, res: res, n: 0, un: 0, p: {}, u: {} };
+  }
+  function phAddCount(map, key, cnt) {
+    map[key] = (map[key] || 0) + cnt;
+  }
+  function phItemStore(itemId) {
+    let s = phData.get(itemId);
+    if (!s) { s = new Map(); phData.set(itemId, s); }
+    return s;
+  }
+  function phDayStart(ts) {
+    const d = new Date(ts);
+    d.setHours(0, 0, 0, 0);
+    return d.getTime();
+  }
+  function phClock(ts) {
+    const d = new Date(ts);
+    return (d.getMonth() + 1) + '-' + pad2(d.getDate()) + ' ' + pad2(d.getHours()) + ':' + pad2(d.getMinutes());
+  }
+
+  // 读「最近成交」列表：返回按显示顺序（最新在前）的成交数组 [{m,ch,p,unk,qty,fp}]
+  function readSaleRows(listEl, rowSel) {
+    const out = [];
+    if (!listEl) return out;
+    const rows = listEl.querySelectorAll(rowSel || '.sd-s, .ps-r');
+    for (const row of rows) {
+      const priceEl = row.querySelector('.r b') || row.querySelector('.ps-p b');
+      if (!priceEl) continue;
+      const price = parsePriceText(txt(priceEl));
+      if (price == null || !isFinite(price) || price <= 0) continue;
+      const timeEl = row.querySelector('.sd-w') || row.querySelector('.ps-w');
+      let m = null, ch = '';
+      if (timeEl) {
+        let t = '';
+        for (const nd of timeEl.childNodes) if (nd.nodeType === 3) t += nd.nodeValue;
+        if (!norm(t)) t = timeEl.textContent;
+        m = seenAgeMinutes(t);
+        const chEl = timeEl.querySelector('i');
+        ch = chEl ? txt(chEl) : '';
+      }
+      if (m == null || m < 0) m = 0;
+      const qtyEl = row.querySelector('.sd-roll') || row.querySelector('.ps-q');
+      const qtyTxt = qtyEl ? txt(qtyEl) : '';
+      const unk = /数量未知/.test(qtyTxt) || !!(qtyEl && qtyEl.querySelector('[title*="数量未知"]'));
+      out.push({
+        m: m, ch: ch, p: Math.round(price), unk: unk,
+        qty: unk ? 0 : (parseInt(qtyTxt, 10) || 0),
+        fp: ch + '|' + Math.round(price) + '|' + (unk ? 'u' : qtyTxt),
+      });
+    }
+    return out;
+  }
+
+  function phEstTs(row, now) {
+    // “6分钟前”表示 6–7 分钟前：取该分钟中点（now − (m + 0.5) 分钟）
+    return now - row.m * 60000 - 30000;
+  }
+
+  // 新快照相对上一份快照顶部多了几条成交：{s, ok}
+  //   s = 顶部新行数（0 = 没有变化）；ok=false 表示对不上（换物品 / 整块重绘 / 长时间没采）
+  // 在所有能对齐的位置里取“重叠行数最多”的那个（重叠一样长取更小的 s，宁少算不多算），
+  // 并要求顶部新行的时间文字不能比距上次采集经过的时间大太多（分钟取整 + 抖动）。
+  function phAlignNewRows(prevRows, rows, elapsedMin) {
+    const prev = prevRows.map(function (r) { return r.fp; });
+    const cur = rows.map(function (r) { return r.fp; });
+    if (!prev.length) return { s: cur.length, ok: true };
+    const maxS = Math.min(cur.length, PH_MAX_NEW);
+    const limitM = Math.ceil(elapsedMin) + 3;
+    let best = -1, bestL = 0;
+    for (let s = 0; s <= maxS; s++) {
+      const L = Math.min(prev.length, cur.length - s);
+      if (L < 1) continue;
+      let match = true;
+      for (let i = 0; i < L; i++) {
+        if (prev[i] !== cur[s + i]) { match = false; break; }
+      }
+      if (!match) continue;
+      if (s > 0) {
+        let timeOk = true;
+        for (let i = 0; i < s; i++) { if (rows[i].m > limitM) { timeOk = false; break; } }
+        if (!timeOk) continue;
+      }
+      if (L > bestL) { best = s; bestL = L; }
+    }
+    if (best < 0) return { s: 0, ok: false };
+    return { s: best, ok: true };
+  }
+
+  function phLoadMeta() {
+    try { return JSON.parse(localStorage.getItem(PH_META_LS) || '{}') || {}; } catch (e) { return {}; }
+  }
+  function phSaveMeta(itemId, lastTs, name) {
+    try {
+      const m = phLoadMeta();
+      const o = m[itemId] || {};
+      if (lastTs != null && isFinite(lastTs)) o.lastTs = lastTs;
+      if (name && name !== '当前物品') o.name = name;
+      m[itemId] = o;
+      localStorage.setItem(PH_META_LS, JSON.stringify(m));
+    } catch (e) { /* ignore */ }
+  }
+
+  // ---- 存储：IndexedDB（主）/ localStorage（回退）----
+  function phIdbApply(puts, dels) {
+    return new Promise(function (resolve, reject) {
+      if (!phDb) { reject(new Error('IndexedDB 不可用')); return; }
+      let tx;
+      try { tx = phDb.transaction(PH_STORE, 'readwrite'); } catch (e) { reject(e); return; }
+      const st = tx.objectStore(PH_STORE);
+      for (const r of (puts || [])) {
+        st.put({ k: r.item + '|' + r.ts, item: r.item, ts: r.ts, res: r.res, n: r.n, un: r.un, p: r.p, u: r.u });
+      }
+      for (const k of (dels || [])) st.delete(k);
+      tx.oncomplete = function () { resolve(true); };
+      tx.onerror = function () { reject(tx.error || new Error('IndexedDB 写入失败')); };
+      tx.onabort = function () { reject(tx.error || new Error('IndexedDB 写入中止')); };
+    });
+  }
+  function phLsSaveAll() {
+    const o = { v: 1, items: {} };
+    for (const [itemId, store] of phData) {
+      const arr = [];
+      for (const b of store.values()) arr.push([b.ts, b.res, b.n, b.un, b.p, b.u]);
+      if (arr.length) o.items[itemId] = arr;
+    }
+    localStorage.setItem(PH_LS, JSON.stringify(o));
+  }
+  async function phSaveRecords(puts, dels) {
+    if (phUseIdb && phDb) {
+      try { await phIdbApply(puts, dels); return true; }
+      catch (e) { phLastWriteErr = (e && e.message) || String(e); phUseIdb = false; phDb = null; }
+    }
+    try { phLsSaveAll(); return true; }
+    catch (e) { phLastWriteErr = (e && e.message) || String(e); return false; }
+  }
+  function phScheduleSave(records) {
+    for (const r of records) phPendingSaves.set(r.item + '|' + r.ts, r);
+    if (phSaveTimer) return;
+    phSaveTimer = setTimeout(function () {
+      phSaveTimer = 0;
+      const puts = Array.from(phPendingSaves.values());
+      phPendingSaves.clear();
+      phSaveRecords(puts, []).then(function () { phRenderGistUI(); }, function () { /* ignore */ });
+    }, 800);
+  }
+  async function phFlushSaves() {
+    if (phSaveTimer) { clearTimeout(phSaveTimer); phSaveTimer = 0; }
+    if (phPendingSaves.size) {
+      const puts = Array.from(phPendingSaves.values());
+      phPendingSaves.clear();
+      await phSaveRecords(puts, []);
+    }
+  }
+
+  // 把远端/导入的桶合并进内存：{changed, puts, items}
+  function phMergeInto(dst, p, u) {
+    let ch = false;
+    for (const k in p) {
+      const v = Math.round(Number(p[k])) || 0;
+      if (v > (dst.p[k] || 0)) { dst.p[k] = v; ch = true; }
+    }
+    for (const k in u) {
+      const v = Math.round(Number(u[k])) || 0;
+      if (v > (dst.u[k] || 0)) { dst.u[k] = v; ch = true; }
+    }
+    if (ch) {
+      dst.n = 0; for (const k in dst.p) dst.n += dst.p[k];
+      dst.un = 0; for (const k in dst.u) dst.un += dst.u[k];
+    }
+    return ch;
+  }
+  function phMergeRemote(remote) {
+    let changed = false, items = 0;
+    const putMap = new Map();
+    const ritems = (remote && typeof remote === 'object' && remote.items && typeof remote.items === 'object') ? remote.items : {};
+    for (const itemId of Object.keys(ritems)) {
+      const raw = ritems[itemId];
+      const arr = Array.isArray(raw) ? raw : ((raw && Array.isArray(raw.buckets)) ? raw.buckets : []);
+      let used = false;
+      for (const row of arr) {
+        if (!Array.isArray(row) || row.length < 5) continue;
+        const ts = Math.round(Number(row[0]));
+        const res = Math.round(Number(row[1])) === PH_DAY_MS ? PH_DAY_MS : PH_BUCKET_MS;
+        if (!isFinite(ts) || ts <= 0) continue;
+        const p = (row[4] && typeof row[4] === 'object') ? row[4] : {};
+        const u = (row[5] && typeof row[5] === 'object') ? row[5] : {};
+        const store = phItemStore(itemId);
+        const b = store.get(ts);
+        if (b && b.res !== res) continue; // 同一时间桶分辨率不同（一端已并成日桶）暂不混
+        const cand = b || phEmptyBucket(ts, res);
+        const before = cand.n + ':' + cand.un + ':' + Object.keys(cand.p).length;
+        phMergeInto(cand, p, u);
+        const nonEmpty = cand.n > 0 || cand.un > 0 || Object.keys(cand.p).length > 0 || Object.keys(cand.u).length > 0;
+        if (!nonEmpty) continue; // 空桶（没有任何价位计数）直接忽略
+        if (!b) store.set(ts, cand);
+        const after = cand.n + ':' + cand.un + ':' + Object.keys(cand.p).length;
+        if (after !== before) { changed = true; used = true; }
+        if (used) putMap.set(itemId + '|' + ts, { item: itemId, ts: ts, res: cand.res, n: cand.n, un: cand.un, p: cand.p, u: cand.u });
+      }
+      if (used) items++;
+    }
+    return { changed: changed, puts: Array.from(putMap.values()), items: items };
+  }
+
+  // 15 分钟桶 → 日桶归档 + 过期清理（加载后、每次同步前、每小时）
+  async function phRollup(nowMs) {
+    const now = nowMs || Date.now();
+    const cutoff15 = phDayStart(now - PH_KEEP_15M_DAYS * PH_DAY_MS);
+    const cutoffKeep = phDayStart(now - PH_KEEP_DAYS * PH_DAY_MS);
+    const putMap = new Map();
+    const dels = [];
+    for (const [itemId, store] of Array.from(phData.entries())) {
+      const daySet = new Set();
+      for (const [ts, b] of store) {
+        if (b.res === PH_BUCKET_MS && ts < cutoff15) daySet.add(phDayStart(ts));
+      }
+      for (const dts of daySet) {
+        const agg = phEmptyBucket(dts, PH_DAY_MS);
+        for (const [ts, b] of store) {
+          if (b.res === PH_BUCKET_MS && ts < cutoff15 && phDayStart(ts) === dts) {
+            for (const k in b.p) agg.p[k] = (agg.p[k] || 0) + b.p[k];
+            for (const k in b.u) agg.u[k] = (agg.u[k] || 0) + b.u[k];
+            agg.n += b.n; agg.un += b.un;
+          }
+        }
+        const existed = store.get(dts);
+        const dayB = (existed && existed.res === PH_DAY_MS) ? existed : null;
+        // 与已有日桶合并：同价位取较大值（多设备各自汇总同一天时不重复累加）
+        const merged = phEmptyBucket(dts, PH_DAY_MS);
+        const keysP = new Set(Object.keys(agg.p).concat(dayB ? Object.keys(dayB.p) : []));
+        for (const k of keysP) merged.p[k] = Math.max(agg.p[k] || 0, dayB ? (dayB.p[k] || 0) : 0);
+        const keysU = new Set(Object.keys(agg.u).concat(dayB ? Object.keys(dayB.u) : []));
+        for (const k of keysU) merged.u[k] = Math.max(agg.u[k] || 0, dayB ? (dayB.u[k] || 0) : 0);
+        for (const k in merged.p) merged.n += merged.p[k];
+        for (const k in merged.u) merged.un += merged.u[k];
+        store.set(dts, merged);
+        putMap.set(itemId + '|' + dts, { item: itemId, ts: dts, res: PH_DAY_MS, n: merged.n, un: merged.un, p: merged.p, u: merged.u });
+        for (const [ts, b] of Array.from(store.entries())) {
+          if (b.res === PH_BUCKET_MS && ts < cutoff15 && phDayStart(ts) === dts) {
+            store.delete(ts);
+            dels.push(itemId + '|' + ts);
+          }
+        }
+      }
+      for (const [ts, b] of Array.from(store.entries())) {
+        if (b.res === PH_DAY_MS && ts < cutoffKeep) { store.delete(ts); dels.push(itemId + '|' + ts); }
+      }
+      if (!store.size) phData.delete(itemId);
+    }
+    const puts = Array.from(putMap.values());
+    if (puts.length || dels.length) await phSaveRecords(puts, dels);
+    return { puts: puts.length, dels: dels.length };
+  }
+
+  function phInit() {
+    if (phInitPromise) return phInitPromise;
+    phInitPromise = (async function () {
+      try {
+        if (!window.indexedDB) throw new Error('no indexedDB');
+        phDb = await new Promise(function (resolve, reject) {
+          let req;
+          try { req = indexedDB.open(PH_DB, 1); } catch (e) { reject(e); return; }
+          req.onupgradeneeded = function () {
+            const db = req.result;
+            if (db && !db.objectStoreNames.contains(PH_STORE)) db.createObjectStore(PH_STORE, { keyPath: 'k' });
+          };
+          req.onsuccess = function () { resolve(req.result); };
+          req.onerror = function () { reject(req.error || new Error('IndexedDB 打开失败')); };
+          req.onblocked = function () { reject(new Error('IndexedDB 被阻塞')); };
+        });
+        const all = await new Promise(function (resolve, reject) {
+          const tx = phDb.transaction(PH_STORE, 'readonly');
+          const rq = tx.objectStore(PH_STORE).getAll();
+          rq.onsuccess = function () { resolve(rq.result || []); };
+          rq.onerror = function () { reject(rq.error || new Error('IndexedDB 读取失败')); };
+        });
+        for (const r of all) {
+          if (!r || !r.item || !isFinite(Number(r.ts))) continue;
+          const store = phItemStore(String(r.item));
+          const ts = Number(r.ts);
+          store.set(ts, { ts: ts, res: Number(r.res) === PH_DAY_MS ? PH_DAY_MS : PH_BUCKET_MS, n: Number(r.n) || 0, un: Number(r.un) || 0, p: r.p || {}, u: r.u || {} });
+        }
+        phLoadedFrom = 'idb';
+      } catch (e) {
+        phUseIdb = false;
+        phDb = null;
+        try {
+          const o = JSON.parse(localStorage.getItem(PH_LS) || 'null');
+          if (o) phMergeRemote(o);
+        } catch (e2) { /* ignore */ }
+        phLoadedFrom = 'ls';
+      }
+      phLoaded = true;
+      try { await phRollup(); } catch (e) { /* ignore */ }
+      return true;
+    })();
+    return phInitPromise;
+  }
+
+  // ---- 站点成交接口（LIVE.sales）----
+  // 页面已加载该物品成交数据时直接读内存（不发任何请求）；没有时由 phGentleLoadSales 低频串行补拉一次。
+  // 接口行：{ t: 成交时刻(Unix 秒), p: 单价, q: 数量, tts: 卖出耗时(秒), ch: 频道, st: 装备属性 }
+  function phLiveSales(itemId) {
+    if (!itemId) return null;
+    const live = safeGet(getLive, null);
+    if (!live || !live.sales) return null;
+    const s = live.sales[itemId] || live.sales[Number(itemId)];
+    if (!s || !Array.isArray(s.rows) || !s.rows.length) return null;
+    const rows = [];
+    for (const r of s.rows) {
+      if (!r) continue;
+      const t = Number(r.t), p = Number(r.p);
+      if (!isFinite(t) || t <= 0 || !isFinite(p) || p <= 0) continue;
+      const ttsN = Number(r.tts), qN = Number(r.q);
+      rows.push({
+        t: t, p: Math.round(p),
+        q: (r.q == null || r.q === '' || !isFinite(qN)) ? null : qN,
+        tts: (r.tts == null || r.tts === '' || !isFinite(ttsN)) ? null : ttsN,
+        ch: r.ch == null ? '' : String(r.ch),
+      });
+    }
+    if (!rows.length) return null;
+    rows.sort(function (a, b) { return b.t - a.t; }); // 最新的在前
+    return { days: Number(s.days) || PH_API_DAYS, at: Number(s.at) || 0, truncated: !!s.truncated, rows: rows };
+  }
+
+  // 接口成交并入桶：15 分钟桶；早于 14 天前的直接进日桶（与 phRollup 规则一致）。
+  // 同桶同价位取较大值（幂等：重复入库、多设备合并都不会翻倍）。秒售子集 u = tts ≤ 60 秒。
+  function phIngestApiRows(itemId, api, now) {
+    const store = phItemStore(itemId);
+    const cutoff15 = phDayStart(now - PH_KEEP_15M_DAYS * PH_DAY_MS);
+    const per = new Map(); // key → { ts, res, p{}, u{}, n, un }
+    let maxTs = 0;
+    for (const r of api.rows) {
+      const tMs = r.t * 1000;
+      if (tMs > maxTs) maxTs = tMs;
+      const b15 = Math.floor(tMs / PH_BUCKET_MS) * PH_BUCKET_MS;
+      const isDay = b15 < cutoff15;
+      const ts = isDay ? phDayStart(tMs) : b15;
+      const res = isDay ? PH_DAY_MS : PH_BUCKET_MS;
+      const k = ts + '|' + res;
+      let g = per.get(k);
+      if (!g) { g = { ts: ts, res: res, p: {}, u: {}, n: 0, un: 0 }; per.set(k, g); }
+      phAddCount(g.p, String(r.p), 1);
+      g.n++;
+      if (r.tts != null && r.tts <= PH_FAST_TTS) { phAddCount(g.u, String(r.p), 1); g.un++; }
+    }
+    const puts = [];
+    let changed = 0;
+    for (const g of per.values()) {
+      let b = store.get(g.ts);
+      if (b && b.res !== g.res) continue; // 同起点已有另一种分辨率的桶（极少见），交给归档处理
+      if (!b) { b = phEmptyBucket(g.ts, g.res); store.set(b.ts, b); }
+      const cn = phMergeInto(b, g.p, g.u);
+      if (cn) {
+        changed++;
+        puts.push({ item: itemId, ts: b.ts, res: b.res, n: b.n, un: b.un, p: b.p, u: b.u });
+      }
+    }
+    return { changed: changed, puts: puts, maxTs: maxTs || null };
+  }
+
+  // 内存里没有该物品的成交数据时，低频、串行地向站点接口补拉一次（全局同一时间最多 1 个请求）：
+  // 先等 2.5 秒（站点切换物品时通常自己就会拉，避免和站点并发重复请求），还没有才由脚本补拉。
+  function phGentleLoadSales(itemId) {
+    if (!itemId) return false;
+    const live = safeGet(getLive, null);
+    if (!live || typeof live.loadSales !== 'function') return false;
+    const now = Date.now();
+    if (now - (phApiLoadAt.get(itemId) || 0) < PH_API_LOAD_MIN_MS) return false;
+    if ((phApiFailAt.get(itemId) || 0) > now) return false;
+    phApiLoadAt.set(itemId, now); // 先占位，避免多个看门狗 tick 重复排程
+    setTimeout(function () {
+      try {
+        if (phLiveSales(itemId)) return; // 页面已自己加载好了
+        if (phApiBusy) { phApiLoadAt.delete(itemId); return; } // 有别的请求在途：让出，下一轮再排
+        const lv = safeGet(getLive, null);
+        if (!lv || typeof lv.loadSales !== 'function') return;
+        phApiBusy = true;
+        let p;
+        try { p = Promise.resolve(lv.loadSales(Number(itemId) || itemId, PH_API_DAYS)); }
+        catch (e) { p = Promise.reject(e); }
+        p.then(function () {
+          // 拉到了：立即从内存入库一次（force 跳过节流），之后每轮直接读内存
+          try { collectSaleHistory(true); } catch (e) { /* ignore */ }
+        }, function () {
+          phApiFailAt.set(itemId, Date.now() + PH_API_FAIL_MS);
+        }).then(function () { phApiBusy = false; });
+      } catch (e) { /* ignore */ }
+    }, PH_API_GRACE_MS);
+    return true;
+  }
+
+  // 近 N 天成交 + 时间衰减权重（越新权重越高）：先 7 天，不足 20 笔放宽到接口整窗（最多 30 天）
+  function phHistorySamples(itemId) {
+    const api = phLiveSales(itemId);
+    if (!api) return null;
+    const now = Date.now();
+    const cacheKey = itemId + '|' + api.at + '|' + api.rows.length + '|' + api.rows[0].t + '|' + Math.floor(now / 60000);
+    if (phHistCache && phHistCache.key === cacheKey) return phHistCache.val;
+    const nowSec = now / 1000;
+    const pick = function (days) {
+      const cut = nowSec - days * 86400;
+      return api.rows.filter(function (r) { return r.t >= cut; });
+    };
+    let days = PH_HIST_WINDOW_DAYS;
+    let rows = pick(days);
+    if (rows.length < PH_HIST_MIN_N) {
+      const d2 = Math.min(PH_API_DAYS, api.days || PH_API_DAYS);
+      if (d2 > days) { days = d2; rows = pick(days); }
+    }
+    let val = null;
+    if (rows.length >= PH_HIST_MIN_N) {
+      const samples = rows.map(function (r) {
+        const ageDays = Math.max(0, (nowSec - r.t) / 86400);
+        return { p: r.p, w: Math.pow(0.5, ageDays / PH_HIST_HALF_LIFE), t: r.t, tts: r.tts };
+      });
+      let fast = 0, ttsN = 0;
+      for (const r of rows) if (r.tts != null) { ttsN++; if (r.tts <= PH_FAST_TTS) fast++; }
+      val = {
+        cacheKey: cacheKey, itemId: itemId, days: days, n: rows.length, rows: rows, samples: samples,
+        fast: fast, ttsN: ttsN, halfLife: PH_HIST_HALF_LIFE, truncated: api.truncated, apiDays: api.days,
+      };
+    }
+    phHistCache = { key: cacheKey, val: val };
+    return val;
+  }
+
+  // 历史口径的参考价/捡漏价（不足 20 笔返回 null → 徽章回退页面滚动列表口径）
+  function phBuyFromApi(itemId) {
+    const hs = phHistorySamples(itemId);
+    if (!hs) return null;
+    const cfg = getBuyConfig();
+    const key = hs.cacheKey + '|' + cfg.targetPct + '|' + cfg.feePct;
+    if (phHistBuyCache && phHistBuyCache.key === key) return phHistBuyCache.res;
+    const prices = hs.rows.map(function (r) { return r.p; });
+    const weights = hs.samples.map(function (s) { return s.w; });
+    const res = calcSuitableBuyPrice(prices, {
+      weights: weights, src: 'hist', histDays: hs.days, histHalfLife: hs.halfLife,
+    });
+    phHistBuyCache = { key: key, res: res };
+    return res;
+  }
+
+  // ---- 采集 ----
+  async function collectSaleHistory(force) {
+    if (!phLoaded) return null;
+    const itemId = getItemId();
+    if (!itemId) return null;
+    const now = Date.now();
+    const lastAt = phLastCollectAt.get(itemId) || 0;
+    if (!force && now - lastAt < PH_COLLECT_MIN_MS) return null;
+
+    // 1) 优先站点成交接口（页面内存已有就直接读，不发请求；30 天逐笔 + 绝对时间）
+    let api = null;
+    try { api = phLiveSales(itemId); } catch (e) { api = null; }
+    if (api) {
+      phLastCollectAt.set(itemId, now);
+      const sig = api.days + '|' + api.rows.length + '|' + api.rows[0].t + '|' + api.rows[api.rows.length - 1].t;
+      if (phApiSig.get(itemId) === sig) {
+        return { itemId: itemId, source: 'api', added: 0, rows: api.rows.length, aligned: true, buckets: 0 };
+      }
+      const r = phIngestApiRows(itemId, api, now);
+      phApiSig.set(itemId, sig);
+      if (r.maxTs != null) {
+        phLastTs.set(itemId, r.maxTs);
+        phSaveMeta(itemId, r.maxTs, safeGet(getItemName, ''));
+      }
+      if (r.puts.length) phScheduleSave(r.puts);
+      return { itemId: itemId, source: 'api', added: r.changed, rows: api.rows.length, aligned: true, buckets: r.changed };
+    }
+
+    // 2) 内存里没有 → 低频串行补拉一次（不阻塞本次采集）
+    phGentleLoadSales(itemId);
+
+    // 3) 回退：读页面「最近成交」列表（DOM）
+    const sideSec = document.querySelector('#mkSide .sd-sales');
+    let listEl = sideSec ? (sideSec.querySelector('#sdsList') || sideSec.querySelector('.hl')) : null;
+    let rowSel = '.sd-s';
+    if (!listEl || !listEl.querySelector('.sd-s')) {
+      const pSales = document.getElementById('pSales');
+      const pl = pSales ? (pSales.querySelector('#psList') || pSales.querySelector('.ps-list')) : null;
+      if (pl && pl.querySelector('.ps-r')) { listEl = pl; rowSel = '.ps-r'; }
+      else listEl = null;
+    }
+    if (!listEl) return null;
+    const rows = readSaleRows(listEl, rowSel);
+    if (!rows.length) return null;
+    const prev = phRecent.get(itemId);
+    const meta = phLoadMeta();
+    let lastTs = phLastTs.has(itemId) ? phLastTs.get(itemId) : ((meta[itemId] && isFinite(meta[itemId].lastTs)) ? Number(meta[itemId].lastTs) : null);
+    const elapsedMin = (prev && prev.at) ? Math.max(0, (now - prev.at) / 60000) : 0;
+    let newRows = [];
+    let aligned = false;
+    if (prev && prev.rows && prev.rows.length) {
+      const al = phAlignNewRows(prev.rows, rows, elapsedMin);
+      if (al.ok) { aligned = true; newRows = rows.slice(0, al.s); }
+    }
+    if (!aligned) {
+      // 首次采集 / 对不上（换物品、整块重绘、长时间没采）→ 时间兜底：只收“比已记录最新一笔还晚 1 分钟以上”的行
+      newRows = [];
+      for (const r of rows) {
+        const ts = phEstTs(r, now);
+        if (lastTs == null || ts > lastTs + 60000) newRows.push(r);
+      }
+    }
+    phRecent.set(itemId, { rows: rows, at: now });
+    phLastCollectAt.set(itemId, now);
+    if (!newRows.length) return { itemId: itemId, added: 0, rows: rows.length, aligned: aligned, buckets: 0 };
+    const store = phItemStore(itemId);
+    const touched = new Map();
+    let maxTs = lastTs;
+    let added = 0;
+    for (const r of newRows) {
+      const ts = Math.min(phEstTs(r, now), now);
+      if (maxTs == null || ts > maxTs) maxTs = ts;
+      const bts = Math.floor(ts / PH_BUCKET_MS) * PH_BUCKET_MS;
+      let b = touched.get(bts) || store.get(bts);
+      if (!b) { b = phEmptyBucket(bts, PH_BUCKET_MS); store.set(bts, b); }
+      if (!touched.has(bts)) touched.set(bts, b);
+      phAddCount(b.p, String(r.p), 1);
+      if (r.unk) phAddCount(b.u, String(r.p), 1);
+      b.n += 1;
+      if (r.unk) b.un += 1;
+      added++;
+    }
+    if (maxTs != null) phLastTs.set(itemId, maxTs);
+    phSaveMeta(itemId, maxTs, safeGet(getItemName, ''));
+    phScheduleSave(Array.from(touched.values()).map(function (b) {
+      return { item: itemId, ts: b.ts, res: b.res, n: b.n, un: b.un, p: b.p, u: b.u };
+    }));
+    return { itemId: itemId, added: added, rows: rows.length, aligned: aligned, buckets: touched.size };
+  }
+
+  // 看门狗 / 站点重绘都会调用（节流在 collectSaleHistory 里按物品做）
+  function phOnBuyPriceTick() {
+    if (!phLoaded || phTickBusy) return;
+    phTickBusy = true;
+    collectSaleHistory(false).then(function (res) {
+      if (res && res.added) phRenderGistUI();
+    }).catch(function () { /* ignore */ }).then(function () { phTickBusy = false; });
+  }
+
+  // ---- 统计 / 序列化 ----
+  function phItemStats(itemId) {
+    const store = phData.get(itemId);
+    if (!store || !store.size) return null;
+    let n = 0, un = 0, firstTs = 0, lastTs = 0, buckets = 0;
+    for (const b of store.values()) {
+      n += b.n; un += b.un; buckets++;
+      if (!firstTs || b.ts < firstTs) firstTs = b.ts;
+      if (b.ts > lastTs) lastTs = b.ts;
+    }
+    return { itemId: itemId, buckets: buckets, n: n, un: un, firstTs: firstTs, lastTs: lastTs };
+  }
+  function phAllStats() {
+    const out = { items: 0, buckets: 0, n: 0, un: 0, firstTs: 0, lastTs: 0, byItem: {} };
+    for (const itemId of phData.keys()) {
+      const s = phItemStats(itemId);
+      if (!s) continue;
+      out.items++; out.buckets += s.buckets; out.n += s.n; out.un += s.un;
+      if (!out.firstTs || s.firstTs < out.firstTs) out.firstTs = s.firstTs;
+      if (s.lastTs > out.lastTs) out.lastTs = s.lastTs;
+      out.byItem[itemId] = s;
+    }
+    return out;
+  }
+  // 序列化：{v, app, updatedAt, items:{itemId:[[ts,res,n,un,p,u],...]}}
+  function phSerialize() {
+    const items = {};
+    for (const [itemId, store] of phData) {
+      const arr = Array.from(store.values()).sort(function (a, b) { return a.ts - b.ts; }).map(function (b) {
+        return [b.ts, b.res, b.n, b.un, b.p, b.u];
+      });
+      if (arr.length) items[itemId] = arr;
+    }
+    return { v: 1, app: 'mw-nm', updatedAt: Date.now(), items: items };
+  }
+  function phBucketsOf(itemId) {
+    const store = phData.get(itemId);
+    if (!store) return [];
+    return Array.from(store.values()).sort(function (a, b) { return a.ts - b.ts; }).map(function (b) {
+      return { ts: b.ts, res: b.res, n: b.n, un: b.un, p: Object.assign({}, b.p), u: Object.assign({}, b.u) };
+    });
+  }
+  async function phImport(data) {
+    await phInit();
+    const r = phMergeRemote(data);
+    if (r.changed) await phSaveRecords(r.puts, []);
+    phRenderGistUI();
+    return r;
+  }
+  async function phClearHistory(itemId) {
+    await phInit();
+    if (phSaveTimer) { clearTimeout(phSaveTimer); phSaveTimer = 0; }
+    phPendingSaves.clear();
+    const ids = itemId != null ? [String(itemId)] : Array.from(phData.keys());
+    const dels = [];
+    for (const id of ids) {
+      const store = phData.get(id);
+      if (!store) continue;
+      for (const ts of store.keys()) dels.push(id + '|' + ts);
+      phData.delete(id);
+      phRecent.delete(id);
+      phLastTs.delete(id);
+      phLastCollectAt.delete(id);
+    }
+    try {
+      const m = phLoadMeta();
+      for (const id of ids) delete m[id];
+      localStorage.setItem(PH_META_LS, JSON.stringify(m));
+    } catch (e) { /* ignore */ }
+    if (dels.length) await phSaveRecords([], dels);
+    if (!phUseIdb) { try { if (phData.size) phLsSaveAll(); else localStorage.removeItem(PH_LS); } catch (e) { /* ignore */ } }
+    phRenderGistUI();
+    return { cleared: ids.length, buckets: dels.length };
+  }
+
+  function phExport() {
+    const json = JSON.stringify(phSerialize());
+    const d = new Date();
+    const name = 'mw-prices-' + d.getFullYear() + pad2(d.getMonth() + 1) + pad2(d.getDate()) + '.json';
+    try {
+      const blob = new Blob([json], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url; a.download = name; a.style.display = 'none';
+      (document.body || document.documentElement).appendChild(a);
+      a.click();
+      setTimeout(function () { try { a.remove(); URL.revokeObjectURL(url); } catch (e) { /* ignore */ } }, 1000);
+    } catch (e) { /* ignore */ }
+    return { name: name, bytes: json.length, items: phData.size };
+  }
+
+  // ---- Gist 配置 / 同步 ----
+  function getGistCfg() {
+    if (!gistCfgCache) {
+      const cfg = { token: '', gistId: '', lastSyncAt: 0, lastResult: '', lastError: '' };
+      try {
+        const o = JSON.parse(localStorage.getItem(PH_GIST_LS) || 'null') || {};
+        if (typeof o.token === 'string') cfg.token = o.token;
+        if (typeof o.gistId === 'string') cfg.gistId = o.gistId;
+        if (isFinite(Number(o.lastSyncAt))) cfg.lastSyncAt = Number(o.lastSyncAt) || 0;
+        if (typeof o.lastResult === 'string') cfg.lastResult = o.lastResult;
+        if (typeof o.lastError === 'string') cfg.lastError = o.lastError;
+      } catch (e) { /* ignore */ }
+      gistCfgCache = cfg;
+    }
+    return Object.assign({}, gistCfgCache);
+  }
+  function saveGistCfg(patch) {
+    const cur = getGistCfg();
+    if (patch && typeof patch === 'object') {
+      for (const k of ['token', 'gistId', 'lastSyncAt', 'lastResult', 'lastError']) {
+        if (patch[k] !== undefined) cur[k] = patch[k];
+      }
+    }
+    gistCfgCache = cur;
+    try { localStorage.setItem(PH_GIST_LS, JSON.stringify(cur)); } catch (e) { /* ignore */ }
+    return cur;
+  }
+  function phNormGistId(raw) {
+    const s = String(raw == null ? '' : raw).trim();
+    if (!s) return '';
+    const m = /([0-9a-f]{20,40})/i.exec(s);
+    return m ? m[1] : s;
+  }
+
+  async function phGistFetch(method, path, body) {
+    const cfg = getGistCfg();
+    if (!cfg.token) throw new Error('未填写 GitHub Token');
+    let res;
+    try {
+      res = await fetch('https://api.github.com' + path, {
+        method: method,
+        headers: {
+          'Accept': 'application/vnd.github+json',
+          'Authorization': 'Bearer ' + cfg.token,
+          'Content-Type': 'application/json',
+        },
+        body: body ? JSON.stringify(body) : undefined,
+      });
+    } catch (e) {
+      throw new Error('网络错误：' + ((e && e.message) || String(e)));
+    }
+    let text = '';
+    try { text = await res.text(); } catch (e) { text = ''; }
+    if (!res.ok) {
+      let msg = '';
+      try { const j = JSON.parse(text); msg = (j && j.message) || ''; } catch (e) { msg = ''; }
+      if (res.status === 401) msg += '（Token 无效或已过期）';
+      else if (res.status === 403) msg += '（权限不足：Token 需要 gist 读写权限；或触发限流）';
+      else if (res.status === 404) msg += '（Gist 不存在，或 Token 没有访问它的权限）';
+      throw new Error('GitHub API ' + res.status + (msg ? '：' + msg : ''));
+    }
+    try { return text ? JSON.parse(text) : {}; } catch (e) { return {}; }
+  }
+
+  async function phGistCreate() {
+    await phInit();
+    await phFlushSaves();
+    const cfg = getGistCfg();
+    if (!cfg.token) throw new Error('未填写 GitHub Token');
+    const content = JSON.stringify(phSerialize());
+    const body = {
+      description: 'mesos.watch 成交价历史（新上架监控脚本自动同步，请勿手动改）',
+      public: false,
+      files: {},
+    };
+    body.files[PH_GIST_FILE] = { content: content };
+    const j = await phGistFetch('POST', '/gists', body);
+    if (!j || !j.id) throw new Error('创建 Gist 失败：返回里没有 id');
+    saveGistCfg({ gistId: String(j.id), lastSyncAt: Date.now(), lastResult: 'ok', lastError: '' });
+    phFillGistInputs();
+    return { ok: true, gistId: String(j.id), url: j.html_url || ('https://gist.github.com/' + j.id), bytes: content.length };
+  }
+
+  async function phGistPull() {
+    const cfg = getGistCfg();
+    if (!cfg.gistId) throw new Error('还没有 Gist（先点「新建 Gist」或填入已有 Gist ID）');
+    const j = await phGistFetch('GET', '/gists/' + encodeURIComponent(cfg.gistId));
+    const f = j && j.files ? j.files[PH_GIST_FILE] : null;
+    if (!f) return { ok: true, empty: true, data: null };
+    let content = f.content || '';
+    if (f.truncated || !content) {
+      // 文件过大时 API 返回 truncated：走 raw_url 取全文
+      const rawUrl = f.raw_url || ('https://gist.githubusercontent.com/' + cfg.gistId + '/raw/' + PH_GIST_FILE);
+      const raw = await fetch(rawUrl, { headers: { 'Authorization': 'Bearer ' + cfg.token } });
+      if (!raw.ok) throw new Error('下载 Gist 原文失败：HTTP ' + raw.status);
+      content = await raw.text();
+    }
+    let data = null;
+    try { data = JSON.parse(content); } catch (e) { throw new Error('Gist 内容不是有效的 JSON'); }
+    return { ok: true, data: data, updatedAt: j.updated_at || '' };
+  }
+
+  async function phGistSync() {
+    await phInit();
+    const cfg = getGistCfg();
+    if (!cfg.token) throw new Error('未填写 GitHub Token');
+    if (!cfg.gistId) return await phGistCreate();
+    await phFlushSaves();
+    let merged = 0;
+    const pulled = await phGistPull();
+    if (pulled && pulled.data) {
+      const m = phMergeRemote(pulled.data);
+      merged = m.items;
+      if (m.changed) {
+        await phSaveRecords(m.puts, []);
+        await phFlushSaves();
+      }
+    }
+    await phRollup();
+    const content = JSON.stringify(phSerialize());
+    const body = { files: {} };
+    body.files[PH_GIST_FILE] = { content: content };
+    await phGistFetch('PATCH', '/gists/' + encodeURIComponent(cfg.gistId), body);
+    saveGistCfg({ lastSyncAt: Date.now(), lastResult: 'ok', lastError: '' });
+    phRenderGistUI();
+    return { ok: true, merged: merged, bytes: content.length, gistId: cfg.gistId };
+  }
+
+  // 设置页按钮统一入口：出错不抛，把失败原因记到配置并显示在状态里
+  async function phGistAction(kind, silent) {
+    if (phSyncBusy) return { ok: false, error: '同步进行中，请稍候' };
+    phSyncBusy = true;
+    try {
+      await phInit();
+      let res;
+      if (kind === 'create') res = await phGistCreate();
+      else res = await phGistSync();
+      if (!silent) { try { setMsg(kind === 'create' ? '已新建私有 Gist 并上传本地成交历史。' : '成交价历史已同步到 Gist。'); } catch (e) { /* ignore */ } }
+      return res;
+    } catch (e) {
+      const msg = (e && e.message) || String(e);
+      saveGistCfg({ lastResult: 'err', lastError: msg });
+      if (!silent) { try { setMsg('Gist 同步失败：' + msg); } catch (e2) { /* ignore */ } }
+      return { ok: false, error: msg };
+    } finally {
+      phSyncBusy = false;
+      phRenderGistUI();
+    }
+  }
+
+  function phGistClear() {
+    gistCfgCache = null;
+    try { localStorage.removeItem(PH_GIST_LS); } catch (e) { /* ignore */ }
+    gistCfgCache = null;
+    phFillGistInputs();
+    phRenderGistUI();
+    try { setMsg('已断开 Gist：本机保存的 Token 和 Gist ID 已清除（本地历史和云端 Gist 都没删）。'); } catch (e) { /* ignore */ }
+    return true;
+  }
+
+  function phFillGistInputs() {
+    if (!panel) return;
+    const cfg = getGistCfg();
+    const tk = panel.querySelector('[data-el="gistToken"]');
+    const gi = panel.querySelector('[data-el="gistId"]');
+    const ae = document.activeElement;
+    if (tk && ae !== tk) tk.value = cfg.token || '';
+    if (gi && ae !== gi) gi.value = cfg.gistId || '';
+  }
+
+  function phRenderGistUI() {
+    if (!panel) return;
+    const stEl = panel.querySelector('[data-el="histStat"]');
+    const gsEl = panel.querySelector('[data-el="gistStat"]');
+    if (stEl) {
+      const stats = phAllStats();
+      let line;
+      if (!stats.items) {
+        line = '本地：暂无成交记录（打开带「最近成交」的物品页会自动记录）';
+      } else {
+        line = '本地：' + stats.items + ' 个物品 · ' + stats.n.toLocaleString('en-US') + ' 笔成交';
+        if (stats.un) line += '（秒售 ' + stats.un.toLocaleString('en-US') + ' 笔）';
+        line += ' · 最近 ' + (stats.lastTs ? phClock(stats.lastTs) : '—');
+        if (stats.firstTs) line += ' · 起 ' + phClock(stats.firstTs);
+      }
+      stEl.textContent = line;
+    }
+    if (gsEl) {
+      const cfg = getGistCfg();
+      let line, st;
+      if (!cfg.token) {
+        st = 'off';
+        line = '未连接：填 GitHub 细粒度 Token（只勾 gist 权限）→ 点「新建 Gist」；之后每 15 分钟自动同步一次。';
+      } else if (!cfg.gistId) {
+        st = 'wait';
+        line = '已填 Token，还没有 Gist：点「新建 Gist」创建一个私有 Gist 并上传本地历史；已有 Gist 可直接填 Gist ID。';
+      } else {
+        st = cfg.lastResult === 'err' ? 'err' : 'on';
+        line = '已连接 Gist ' + cfg.gistId.slice(0, 8) + '…';
+        if (cfg.lastSyncAt) line += ' · 上次同步 ' + phClock(cfg.lastSyncAt) + (cfg.lastResult === 'err' ? ' 失败' : ' 成功');
+        if (cfg.lastResult === 'err' && cfg.lastError) line += '：' + cfg.lastError;
+        line += ' · 每 15 分钟自动同步';
+      }
+      gsEl.textContent = line;
+      gsEl.setAttribute('data-state', st);
+    }
+    const conEl = panel.querySelector('[data-el="histConsole"]');
+    if (conEl) {
+      const cfg = getGistCfg();
+      conEl.href = PH_CONSOLE_URL + (cfg.gistId ? '?gist=' + encodeURIComponent(cfg.gistId) : '');
+    }
+    if (phLastWriteErr && stEl) stEl.title = '存储异常：' + phLastWriteErr;
   }
 
   function toCounts(rows) {
@@ -2888,6 +3835,16 @@
       '#mw-nm-panel .mw-nm-set-card .mw-nm-add{margin-bottom:8px}',
       '#mw-nm-panel .mw-nm-set-card .mw-nm-manuals{max-height:none;margin-bottom:0}',
       '#mw-nm-panel .mw-nm-set-card .mw-nm-tabs{max-height:none;overflow:visible;margin-bottom:0}',
+      '#mw-nm-panel .mw-nm-hist-stat{margin:0 0 4px;font-size:11.5px;line-height:1.5;color:rgba(235,235,245,.74);word-break:break-word}',
+      '#mw-nm-panel .mw-nm-set-row .mw-nm-hist-in{flex:1 1 auto;display:flex;justify-content:flex-end;min-width:0}',
+      '#mw-nm-panel .mw-nm-set-row .mw-nm-hist-in input{width:100%;max-width:190px;height:26px;padding:0 8px;border-radius:6px;border:1px solid rgba(255,255,255,.12);background:rgba(0,0,0,.22);box-shadow:inset 0 1px 2px rgba(0,0,0,.22);color:#f5f5f7;font:400 11.5px/1 -apple-system,BlinkMacSystemFont,"SF Pro Text",sans-serif;outline:none}',
+      '#mw-nm-panel .mw-nm-set-row .mw-nm-hist-in input::placeholder{color:rgba(235,235,245,.38)}',
+      '#mw-nm-panel .mw-nm-set-row .mw-nm-hist-in input:focus{border-color:rgba(var(--mw-nm-acc-rgb),.8);box-shadow:0 0 0 3px rgba(var(--mw-nm-acc-rgb),.28)}',
+      '#mw-nm-panel .mw-nm-gist-acts{display:flex;flex-wrap:wrap;gap:6px;margin:8px 0 0}',
+      '#mw-nm-panel .mw-nm-gist-acts .mw-nm-btn{height:26px;padding:0 10px;font-size:11.5px;flex:0 0 auto}',
+      '#mw-nm-panel .mw-nm-gist-acts a.mw-nm-btn{text-decoration:none}',
+      '#mw-nm-panel .mw-nm-gist-stat[data-state="err"]{color:#ff6961}',
+      '#mw-nm-panel .mw-nm-gist-stat[data-state="on"]{color:#5fd68a}',
       '#mw-nm-panel .mw-nm-set-foot{display:flex;align-items:center;justify-content:flex-end;gap:10px;flex:0 0 auto;padding:10px 16px 14px;border-top:1px solid rgba(255,255,255,.08);background:rgb(var(--mw-nm-bg-rgb))}',
       '#mw-nm-panel .mw-nm-set-hint{margin-right:auto;font-size:11px;color:rgba(235,235,245,.42)}',
       '#mw-nm-panel .mw-nm-set-foot .mw-nm-btn.primary{flex:0 0 auto;min-width:104px;height:30px;padding:0 18px}',
@@ -3648,6 +4605,7 @@
       const sc = page.querySelector('.mw-nm-set-scroll');
       if (sc) sc.scrollTop = 0;
       updateUI();
+      try { phFillGistInputs(); phRenderGistUI(); } catch (e) { /* ignore */ }
     } else {
       panel.removeAttribute('data-settings');
     }
@@ -3744,6 +4702,14 @@
       '          <div class="mw-nm-manuals" data-el="ids" hidden></div>',
       '          <div class="mw-nm-set-tip">添加后即使没有打开这个物品的标签页也会一直监控；每行可单独设置价≤ / 量≥ / 升≥ / 攻≥。</div>',
       '        </section>',
+      '        <section class="mw-nm-set-card mw-nm-histcard">',
+      '          <div class="mw-nm-set-tt">成交价历史与 Gist 同步</div>',
+      '          <div class="mw-nm-hist-stat" data-el="histStat">本地：暂无成交记录</div>',
+      '          <div class="mw-nm-set-row"><span>Token</span><b class="mw-nm-hist-in"><input type="password" data-el="gistToken" value="" placeholder="github_pat_…（只勾 gist）" autocomplete="off" spellcheck="false" aria-label="GitHub 细粒度 Token（gist 权限）"></b></div>',
+      '          <div class="mw-nm-set-row"><span>Gist ID</span><b class="mw-nm-hist-in"><input type="text" data-el="gistId" value="" placeholder="留空 = 新建时自动填" autocomplete="off" spellcheck="false" aria-label="Gist ID 或链接（可留空）"></b></div>',
+      '          <div class="mw-nm-gist-acts"><button type="button" class="mw-nm-btn" data-act="gistSync" title="拉取云端 Gist → 与本地合并 → 回写 Gist">立即同步</button><button type="button" class="mw-nm-btn" data-act="gistCreate" title="用上面的 Token 新建一个私有 Gist 并上传本地历史">新建 Gist</button><button type="button" class="mw-nm-btn" data-act="histExport" title="把本地成交历史下载成 JSON 文件">导出</button><a class="mw-nm-btn" data-el="histConsole" href="https://refanbanzhang.github.io/mesos-userscript/console/" target="_blank" rel="noopener" title="打开成交价图表控制台（新标签页；只读展示，不会修改数据）">图表</a><button type="button" class="mw-nm-btn" data-act="gistClear" title="清除本机保存的 Token 和 Gist ID（本地历史与云端 Gist 都不删）">断开</button></div>',
+      '          <div class="mw-nm-set-tip mw-nm-gist-stat" data-el="gistStat">未连接：填 GitHub 细粒度 Token（只勾 gist 权限）→ 点「新建 Gist」；之后每 15 分钟自动同步一次。</div>',
+      '        </section>',
       '      </div>',
       '      <div class="mw-nm-set-right">',
       '        <section class="mw-nm-set-card">',
@@ -3811,6 +4777,10 @@
       else if (act === 'clearLocs') { clearAlerts(); }
       else if (act === 'settings') { setSettingsOpen(true); }
       else if (act === 'saveSettings') { saveSettings(); }
+      else if (act === 'gistSync') { phGistAction('sync'); }
+      else if (act === 'gistCreate') { phGistAction('create'); }
+      else if (act === 'gistClear') { phGistClear(); }
+      else if (act === 'histExport') { phExport(); }
     });
     el.addEventListener('keydown', function (ev) {
       const t = ev.target;
@@ -3821,7 +4791,7 @@
         t.value = '';
       } else if (ev.key === 'Enter' && t && t.getAttribute) {
         const k = t.getAttribute('data-el');
-        if (k === 'interval' || k === 'minQty') { ev.preventDefault(); t.blur(); }
+        if (k === 'interval' || k === 'minQty' || k === 'gistToken' || k === 'gistId') { ev.preventDefault(); t.blur(); }
         else if (t.getAttribute('data-item-id') != null && (t.getAttribute('data-kind') === 'p' || t.getAttribute('data-kind') === 'q' || t.getAttribute('data-kind') === 's' || t.getAttribute('data-kind') === 'a')) { ev.preventDefault(); t.blur(); }
       }
     });
@@ -3833,6 +4803,20 @@
       const t = ev.target;
       if (!t || !t.getAttribute) return;
       if (t.getAttribute('data-el') === 'themeColor') { setTheme(t.value); return; }
+      if (t.getAttribute('data-el') === 'gistToken') {
+        const v = String(t.value == null ? '' : t.value).trim();
+        saveGistCfg({ token: v });
+        t.value = v;
+        phRenderGistUI();
+        return;
+      }
+      if (t.getAttribute('data-el') === 'gistId') {
+        const id = phNormGistId(t.value);
+        saveGistCfg({ gistId: id });
+        t.value = id;
+        phRenderGistUI();
+        return;
+      }
       if (t.getAttribute('data-el') === 'interval') {
         const raw = String(t.value == null ? '' : t.value).trim();
         let v = parseInt(raw, 10);
@@ -3915,6 +4899,7 @@
     else setMinimized(false, true);
     updateUI();
     try { updateBuyPriceUI(); } catch (e) { /* ignore */ }
+    try { phFillGistInputs(); phRenderGistUI(); } catch (e) { /* ignore */ }
   }
 
   // 右下角小按钮（面板收起成胶囊时显示；点击展开面板）
@@ -4020,6 +5005,27 @@
     loadHistory();
     // 直接显示面板（不自动开启监控：只有上次开着监控时才会自动恢复）
     loadPanel();
+    // 加载本地成交价历史（IndexedDB，失败自动退回 localStorage）并开始采集
+    try { phInit(); } catch (e) { /* ignore */ }
+    // Gist 自动同步：配好 Token + Gist ID 后每 15 分钟一次（成功或失败后都隔 15 分钟再试）
+    let phLastAutoTry = 0;
+    setInterval(function () {
+      try {
+        if (!phLoaded || phSyncBusy) return;
+        const cfg = getGistCfg();
+        if (!cfg.token || !cfg.gistId) return;
+        const now = Date.now();
+        const lastOk = cfg.lastSyncAt || 0;
+        if (cfg.lastResult !== 'err' && now - lastOk < PH_SYNC_MS) return;
+        if (now - phLastAutoTry < PH_SYNC_MS) return;
+        phLastAutoTry = now;
+        phGistAction('sync', true);
+      } catch (e) { /* ignore */ }
+    }, 20000);
+    // 每小时把旧的 15 分钟桶并成日桶（加载时也会做一次）
+    setInterval(function () {
+      try { if (phLoaded && !phSyncBusy) phRollup(); } catch (e) { /* ignore */ }
+    }, 60 * 60 * 1000);
 
     window.addEventListener('hashchange', function () {
       if (state.loaded && state.enabled) setTimeout(function () { if (state.enabled) tick(); }, 1100);
@@ -4168,5 +5174,32 @@
     roomMapUrl: roomMapUrl,
     roomBounds: roomBounds,
     roomDotPct: roomDotPct,
+    // 成交价历史（本地采集 + Gist 同步）
+    readSaleRows: readSaleRows,
+    saleHistory: function (itemId) { return phBucketsOf(itemId == null ? getItemId() : String(itemId)); },
+    saleHistoryStats: function () { return phAllStats(); },
+    collectSales: collectSaleHistory,
+    apiSales: function (itemId) {
+      const a = phLiveSales(itemId == null ? getItemId() : String(itemId));
+      if (!a) return null;
+      const last = a.rows[a.rows.length - 1], first = a.rows[0];
+      return { days: a.days, at: a.at, n: a.rows.length, truncated: a.truncated, newest: first ? { t: first.t, p: first.p, tts: first.tts, ch: first.ch } : null, oldest: last ? { t: last.t, p: last.p } : null };
+    },
+    historyBuy: function (itemId) {
+      try { return phBuyFromApi(itemId == null ? getItemId() : String(itemId)); } catch (e) { return null; }
+    },
+    priceHistReady: phInit,
+    priceRollup: phRollup,
+    priceImport: phImport,
+    priceExportData: phSerialize,
+    priceExport: phExport,
+    clearPriceHistory: phClearHistory,
+    gistConfig: getGistCfg,
+    setGistConfig: function (patch) { const c = saveGistCfg(patch || {}); phFillGistInputs(); phRenderGistUI(); return c; },
+    gistCreate: phGistCreate,
+    gistPull: phGistPull,
+    gistSync: phGistSync,
+    gistAction: phGistAction,
+    gistClear: phGistClear,
   };
 })();
