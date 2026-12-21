@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         mesos.watch 新上架监控（30秒刷新 + 多物品 + 浏览器通知）
 // @namespace    https://mesos.watch/
-// @version      3.7.1
+// @version      3.7.2
 // @updateURL    https://raw.githubusercontent.com/refanbanzhang/mesos-userscript/main/mesos-new-listing-monitor.user.js
 // @downloadURL  https://raw.githubusercontent.com/refanbanzhang/mesos-userscript/main/mesos-new-listing-monitor.user.js
 // @description  打开页面后直接在右下角显示监控面板（默认不开启，点「开启监控」开始）；面板可拖动标题栏移动、拖动右下角调整大小并自动记住位置和大小。定时刷新在售列表保持“出现”最新在前；自己勾选要监控哪些物品标签页，也可手动添加物品 ID；每个物品独立设置价格上限（留空 = 不限）、数量下限、装备可升级次数下限和攻击力下限（只通知单价低于该物品上限、数量不少于下限、剩余可升级次数与攻击力均不少于要求的新上架）；发现新上架时发送浏览器通知（通知正文带物品名、可升级次数与攻击力），点击通知或面板里的「新上架位置」可看原站房间小地图和红点定位，并有「推送历史」查看所有被推送过的新上架位置图；检查间隔可自定义。
@@ -25,7 +25,7 @@
   window.__mwNewMonitorLoaded = true;
   // 运行标记：在控制台输入 document.documentElement.dataset.mwNm 可确认脚本是否真的执行了
   try { document.documentElement.setAttribute('data-mw-nm', '1'); } catch (e) { /* ignore */ }
-  const VERSION = '3.7.1';
+  const VERSION = '3.7.2';
 
   // ======================= 配置 =======================
   const CFG = {
@@ -1322,6 +1322,22 @@
       }
       if (used) items++;
     }
+    // 远端带物品名：本地 meta 没有名字时补上（多设备同步后控制台也能显示名称）
+    const rnames = (remote && typeof remote === 'object' && remote.names && typeof remote.names === 'object') ? remote.names : {};
+    const nameIds = Object.keys(rnames);
+    if (nameIds.length) {
+      try {
+        const meta = phLoadMeta();
+        let dirty = false;
+        for (const itemId of nameIds) {
+          const nm = String(rnames[itemId] == null ? '' : rnames[itemId]).trim().slice(0, 80);
+          if (!nm || nm === '当前物品') continue;
+          const cur = meta[itemId] || {};
+          if (!cur.name) { cur.name = nm; meta[itemId] = cur; dirty = true; }
+        }
+        if (dirty) localStorage.setItem(PH_META_LS, JSON.stringify(meta));
+      } catch (e) { /* ignore */ }
+    }
     return { changed: changed, puts: Array.from(putMap.values()), items: items };
   }
 
@@ -1688,16 +1704,22 @@
     }
     return out;
   }
-  // 序列化：{v, app, updatedAt, items:{itemId:[[ts,res,n,un,p,u],...]}}
+  // 序列化：{v, app, updatedAt, names:{itemId:物品名}, items:{itemId:[[ts,res,n,un,p,u],...]}}
   function phSerialize() {
     const items = {};
+    const names = {};
+    const meta = phLoadMeta();
     for (const [itemId, store] of phData) {
       const arr = Array.from(store.values()).sort(function (a, b) { return a.ts - b.ts; }).map(function (b) {
         return [b.ts, b.res, b.n, b.un, b.p, b.u];
       });
-      if (arr.length) items[itemId] = arr;
+      if (arr.length) {
+        items[itemId] = arr;
+        const nm = meta[itemId] && meta[itemId].name;
+        if (nm) names[itemId] = String(nm);
+      }
     }
-    return { v: 1, app: 'mw-nm', updatedAt: Date.now(), items: items };
+    return { v: 1, app: 'mw-nm', updatedAt: Date.now(), names: names, items: items };
   }
   function phBucketsOf(itemId) {
     const store = phData.get(itemId);
