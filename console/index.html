@@ -326,6 +326,33 @@
   }
   .toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
 
+  /* ---------- view tabs / json list ---------- */
+  .view-tabs { display: inline-flex; padding: 3px; border-radius: 10px; background: rgba(5, 8, 12, .55); border: 1px solid var(--line-soft); gap: 2px; }
+  .view-tab { height: 28px; padding: 0 11px; border: 0; border-radius: 7px; background: transparent; color: var(--muted); font-size: 12px; font-weight: 600; white-space: nowrap; }
+  .view-tab:hover { color: var(--text); }
+  .view-tab.on { background: rgba(255, 198, 92, .16); color: var(--amber); box-shadow: inset 0 0 0 1px rgba(255, 198, 92, .24); }
+  .names-list { display: flex; flex-wrap: wrap; gap: 8px; }
+  .name-chip { display: inline-flex; align-items: center; gap: 8px; max-width: 100%; padding: 6px 10px; border-radius: 9px; border: 1px solid var(--line-soft); background: rgba(255, 255, 255, .025); color: var(--text-2); font-size: 11.5px; text-align: left; }
+  .name-chip:hover { border-color: rgba(255, 198, 92, .35); background: rgba(255, 198, 92, .07); color: var(--text); }
+  .name-chip code { font-family: var(--mono); font-size: 10.5px; color: var(--amber); white-space: nowrap; }
+  .name-chip.off { cursor: default; opacity: .65; }
+  .name-chip.off:hover { border-color: var(--line-soft); background: rgba(255, 255, 255, .025); color: var(--text-2); }
+  .list-toolbar { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; padding: 11px 14px; }
+  .lt-side { display: flex; align-items: center; gap: 9px; flex-wrap: wrap; }
+  .lt-size { display: inline-flex; align-items: center; gap: 6px; font-size: 11.5px; color: var(--muted); }
+  .lt-size select { height: 29px; padding: 0 7px; border-radius: 8px; border: 1px solid var(--line); background: rgba(5, 8, 12, .55); color: var(--text); font-size: 12px; }
+  .lt-info { font-size: 11.5px; color: var(--muted); }
+  .data-table { min-width: 1080px; }
+  .data-table td.row-raw { white-space: normal; word-break: break-all; max-width: 360px; min-width: 240px; font-size: 10.5px; color: var(--muted); }
+  .data-table td.list-item { font-family: var(--sans); color: var(--text); max-width: 170px; overflow: hidden; text-overflow: ellipsis; }
+  .price-chip { display: inline-flex; align-items: baseline; gap: 3px; padding: 1px 5px; margin: 1px 3px 1px 0; border-radius: 5px; background: rgba(255, 198, 92, .10); border: 1px solid rgba(255, 198, 92, .18); color: var(--amber); font-size: 10.5px; }
+  .price-chip i { font-style: normal; color: var(--muted); }
+  .price-chip.sec { background: rgba(52, 211, 153, .08); border-color: rgba(52, 211, 153, .18); color: var(--green); }
+  .list-pager { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; margin-top: 12px; font-size: 11.5px; color: var(--muted); }
+  .pager-ctrl { display: flex; align-items: center; gap: 5px; }
+  .pager-ctrl input { width: 56px; height: 29px; text-align: center; border-radius: 8px; border: 1px solid var(--line); background: rgba(5, 8, 12, .55); color: var(--text); font-family: var(--mono); font-size: 12px; }
+  .json-pre { margin: 0; padding: 14px; border-radius: 12px; border: 1px solid var(--line-soft); background: rgba(4, 7, 11, .6); color: var(--text-2); font-family: var(--mono); font-size: 11px; line-height: 1.65; max-height: 520px; overflow: auto; white-space: pre; tab-size: 2; }
+
   /* ---------- responsive ---------- */
   @media (max-width: 1120px) {
     .stat-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
@@ -371,6 +398,10 @@
     </div>
   </div>
   <div class="top-actions">
+    <div class="view-tabs" id="viewTabs" hidden role="tablist" aria-label="视图切换">
+      <button type="button" class="view-tab on" data-view="charts" role="tab">图表</button>
+      <button type="button" class="view-tab" data-view="list" role="tab">数据列表</button>
+    </div>
     <div class="pill" id="sourcePill" title="当前数据源"><i class="dot"></i><span id="sourcePillText">未连接数据</span></div>
     <button type="button" class="btn ghost" id="btnRefresh" hidden title="重新读取当前数据源">
       <svg width="13" height="13" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M20 12a8 8 0 1 1-2.34-5.66M20 4v5h-5" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
@@ -540,6 +571,12 @@
   function fmtExact(n) {
     if (n == null || !isFinite(n)) return '—';
     return Math.round(n).toLocaleString('en-US');
+  }
+  function fmtBytes(n) {
+    n = Number(n) || 0;
+    if (n >= 1048576) return (n / 1048576).toFixed(2) + ' MB';
+    if (n >= 1024) return (n / 1024).toFixed(1) + ' KB';
+    return n + ' B';
   }
   function pad2(n) { return n < 10 ? '0' + n : '' + n; }
   function dayStartLocal(ts) { const d = new Date(ts); d.setHours(0, 0, 0, 0); return d.getTime(); }
@@ -797,8 +834,14 @@
   const state = {
     source: null,       // {type:'gist'|'file'|'demo', label, gistId?, token?, file?, at?}
     model: null,
+    raw: null,          // 原始 JSON（供数据列表 / 原始预览）
     activeId: null,
     range: 'all',
+    view: 'charts',     // 'charts' | 'list'
+    listAll: false,     // 列表页是否展示全部物品
+    listPage: 1,
+    listPageSize: 50,
+    rawOpen: false,
     search: '',
     showAllRows: false,
     modalTab: 'gist',
@@ -908,6 +951,8 @@
   function showDashboard() {
     $('#emptyState').hidden = true;
     $('#dashboard').hidden = false;
+    const tabs = $('#viewTabs');
+    if (tabs) tabs.hidden = false;
   }
 
   function sourceLabel() {
@@ -921,9 +966,12 @@
     const model = buildModel(parsed);
     hideWaitNote();
     state.model = model;
+    state.raw = parsed.raw || null;
     state.source = source;
     state.range = 'all';
     state.showAllRows = false;
+    state.listPage = 1;
+    state.rawOpen = false;
     state.search = '';
     const searchInput = $('#itemSearch');
     if (searchInput) searchInput.value = '';
@@ -973,6 +1021,276 @@
     }).join('');
   }
 
+  // ======================= 渲染：JSON 数据列表 =======================
+  function bucketToRow(b) {
+    const p = {}, u = {};
+    for (const e of b.pMap) p[e[0]] = e[1];
+    for (const e of b.uMap) u[e[0]] = e[1];
+    return [b.ts, b.res, b.n, b.un, p, u];
+  }
+  function fmtRes(ms) {
+    if (!isFinite(ms) || ms <= 0) return '—';
+    if (ms >= DAY) return Math.round(ms / DAY) + ' 天';
+    if (ms % 3600000 === 0) return (ms / 3600000) + ' 小时';
+    return Math.round(ms / 60000) + ' 分钟';
+  }
+  function fmtCountChips(map, cls) {
+    const arr = Array.from(map.entries()).sort(function (a, b) { return a[0] - b[0]; });
+    if (!arr.length) return '<span class="dim">—</span>';
+    return arr.map(function (e) {
+      return '<span class="price-chip' + (cls ? ' ' + cls : '') + '">' + esc(fmtExact(e[0])) + '<i>×' + fmtInt(e[1]) + '</i></span>';
+    }).join('');
+  }
+  async function copyToClipboard(text, okMsg) {
+    try {
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        await navigator.clipboard.writeText(text);
+      } else {
+        const ta = document.createElement('textarea');
+        ta.value = text;
+        ta.style.position = 'fixed';
+        ta.style.opacity = '0';
+        document.body.appendChild(ta);
+        ta.select();
+        document.execCommand('copy');
+        ta.remove();
+      }
+      toast(okMsg || '已复制到剪贴板');
+    } catch (e) {
+      toast('复制失败：' + (e && e.message ? e.message : e));
+    }
+  }
+  function downloadRawJson() {
+    if (!state.raw) return;
+    try {
+      const blob = new Blob([JSON.stringify(state.raw, null, 2)], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = 'mw-prices.json';
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(function () { URL.revokeObjectURL(url); }, 1000);
+      toast('已下载 mw-prices.json');
+    } catch (e) {
+      toast('下载失败：' + (e && e.message ? e.message : e));
+    }
+  }
+
+  function renderListView() {
+    const container = $('#content');
+    if (!container) return;
+    const model = state.model;
+    if (!model) { container.innerHTML = ''; return; }
+    const all = !!state.listAll;
+    const id = state.activeId;
+    const it = model.items[id] || null;
+    const raw = state.raw || {};
+    const rawItems = (raw && raw.items && typeof raw.items === 'object' && !Array.isArray(raw.items)) ? raw.items : {};
+    const namesObj = (raw && raw.names && typeof raw.names === 'object') ? raw.names : (model.names || {});
+    const scopeItems = all ? model.order.map(function (x) { return model.items[x]; }).filter(Boolean) : (it ? [it] : []);
+    const rows = [];
+    for (const x of scopeItems) {
+      const arr = Array.isArray(rawItems[x.id]) ? rawItems[x.id] : x.buckets.map(bucketToRow);
+      for (const r of arr) rows.push({ id: x.id, row: r });
+    }
+    const totalRows = rows.length;
+    const pageSize = state.listPageSize || 50;
+    const totalPages = Math.max(1, Math.ceil(totalRows / pageSize));
+    const page = clamp(Number(state.listPage) || 1, 1, totalPages);
+    state.listPage = page;
+    const shown = rows.slice((page - 1) * pageSize, page * pageSize);
+
+    const allBuckets = model.order.reduce(function (s, x) { return s + model.items[x].buckets.length; }, 0);
+    const allSales = model.order.reduce(function (s, x) { return s + model.items[x].totalN; }, 0);
+    const scopeSales = scopeItems.reduce(function (s, x) { return s + x.totalN; }, 0);
+    const namesCount = Object.keys(namesObj).length;
+    let rawBytes = 0;
+    try { rawBytes = new Blob([JSON.stringify(raw)]).size; } catch (e) { rawBytes = 0; }
+    const scopeTitle = all ? '全部物品成交记录' : (it ? itemTitle(it) : '成交记录');
+
+    const summaryHtml =
+      '<div class="stat-grid">' +
+        '<div class="stat-card accent">' +
+          '<div class="stat-k">当前范围 · 成交桶记录</div>' +
+          '<div class="stat-v">' + fmtInt(totalRows) + '</div>' +
+          '<div class="stat-d">范围：<b>' + esc(all ? '全部 ' + model.order.length + ' 个物品' : scopeTitle) + '</b></div>' +
+        '</div>' +
+        '<div class="stat-card green">' +
+          '<div class="stat-k">当前范围 · 成交笔数</div>' +
+          '<div class="stat-v">' + fmtInt(scopeSales) + '</div>' +
+          '<div class="stat-d">全部物品累计 <b>' + fmtInt(allSales) + '</b> 笔</div>' +
+        '</div>' +
+        '<div class="stat-card">' +
+          '<div class="stat-k">物品 / 名称映射</div>' +
+          '<div class="stat-v">' + scopeItems.length + ' / ' + namesCount + '</div>' +
+          '<div class="stat-d">names 字段共 <b>' + namesCount + '</b> 项</div>' +
+        '</div>' +
+        '<div class="stat-card">' +
+          '<div class="stat-k">JSON 大小</div>' +
+          '<div class="stat-v">' + esc(fmtBytes(rawBytes)) + '</div>' +
+          '<div class="stat-d">v=' + esc(raw.v == null ? '—' : raw.v) + ' · app=' + esc(raw.app || '—') + ' · 更新于 ' + esc(fmtDateTime(model.updatedAt) || '—') + '</div>' +
+        '</div>' +
+      '</div>';
+
+    const namesHtml = namesCount ? (
+      '<div class="card">' +
+        '<div class="card-head"><div><h3>names 字段 · 物品 ID → 名称</h3><p>点击有数据的物品可切换查看其记录</p></div><span class="badge muted">' + namesCount + ' 项</span></div>' +
+        '<div class="names-list" id="namesList">' +
+          Object.keys(namesObj).map(function (nid) {
+            const has = !!model.items[nid];
+            return '<' + (has ? 'button type="button"' : 'span') + ' class="name-chip' + (has ? '' : ' off') + '"' + (has ? ' data-name-id="' + esc(nid) + '"' : '') + '>' +
+              '<code>' + esc(nid) + '</code><span>' + esc(namesObj[nid] || '（未命名）') + '</span></' + (has ? 'button' : 'span') + '>';
+          }).join('') +
+        '</div>' +
+      '</div>'
+    ) : '';
+
+    const pageSizes = [25, 50, 100, 200];
+    if (pageSizes.indexOf(pageSize) < 0) pageSizes.push(pageSize);
+    const toolbarHtml =
+      '<div class="card list-toolbar">' +
+        '<div class="lt-side">' +
+          '<button type="button" class="btn sm" id="listScopeBtn">' + (all ? '只看当前物品' : '查看全部物品') + '</button>' +
+          '<label class="lt-size">每页 <select id="listPageSize">' +
+            pageSizes.map(function (n) { return '<option value="' + n + '"' + (n === pageSize ? ' selected' : '') + '>' + n + '</option>'; }).join('') +
+          '</select></label>' +
+          '<span class="lt-info">共 ' + fmtInt(totalRows) + ' 条 · ' + esc(all ? '全部物品' : scopeTitle) + '</span>' +
+        '</div>' +
+        '<div class="lt-side">' +
+          '<button type="button" class="btn sm ghost" id="listCopyBtn">复制 JSON</button>' +
+          '<button type="button" class="btn sm ghost" id="listDownloadBtn">下载 JSON</button>' +
+          '<button type="button" class="btn sm" id="listRawBtn">' + (state.rawOpen ? '收起原始 JSON' : '展开原始 JSON') + '</button>' +
+        '</div>' +
+      '</div>';
+
+    let tableHtml;
+    if (!shown.length) {
+      tableHtml = '<div class="card"><div class="chart-empty">当前范围没有成交记录</div></div>';
+    } else {
+      const bodyRows = shown.map(function (rec, idx) {
+        const r = rec.row;
+        const isArr = Array.isArray(r);
+        const ts = isArr ? Number(r[0]) : Number(r && r.ts);
+        const res = isArr ? Number(r[1]) : Number(r && r.res);
+        const n = isArr ? Number(r[2]) : Number(r && r.n);
+        const un = isArr ? Number(r[3]) : Number(r && r.un);
+        const pTxt = isArr ? fmtCountChips(cleanCountMap(r[4])) : fmtCountChips(new Map());
+        const uTxt = isArr ? fmtCountChips(cleanCountMap(r[5]), 'sec') : fmtCountChips(new Map());
+        const rawTxt = JSON.stringify(r);
+        const itemCell = all ? '<td class="list-item" title="' + esc(rec.id + ' · ' + (model.items[rec.id].name || '')) + '">' + esc(model.items[rec.id].name || ('物品 ' + rec.id)) + '</td>' : '';
+        return '<tr>' +
+          itemCell +
+          '<td>' + esc(fmtDateTime(ts) || '—') + '</td>' +
+          '<td>' + esc(fmtRes(res)) + '</td>' +
+          '<td class="hi">' + fmtInt(n) + '</td>' +
+          '<td class="' + (un > 0 ? 'fast' : 'dim') + '">' + (un > 0 ? fmtInt(un) : '—') + '</td>' +
+          '<td style="text-align:left;white-space:normal">' + pTxt + '</td>' +
+          '<td style="text-align:left;white-space:normal">' + uTxt + '</td>' +
+          '<td class="row-raw">' + esc(rawTxt) + '</td>' +
+        '</tr>';
+      }).join('');
+      const pagerHtml =
+        '<div class="list-pager">' +
+          '<span>第 <b>' + page + '</b> / ' + totalPages + ' 页 · 共 ' + fmtInt(totalRows) + ' 条 · 每页 ' + pageSize + ' 条</span>' +
+          '<div class="pager-ctrl">' +
+            '<button type="button" class="btn sm ghost" data-page="first"' + (page <= 1 ? ' disabled' : '') + '>«</button>' +
+            '<button type="button" class="btn sm ghost" data-page="prev"' + (page <= 1 ? ' disabled' : '') + '>上一页</button>' +
+            '<input type="number" id="listPageInput" min="1" max="' + totalPages + '" value="' + page + '" aria-label="页码">' +
+            '<button type="button" class="btn sm ghost" data-page="next"' + (page >= totalPages ? ' disabled' : '') + '>下一页</button>' +
+            '<button type="button" class="btn sm ghost" data-page="last"' + (page >= totalPages ? ' disabled' : '') + '>»</button>' +
+          '</div>' +
+        '</div>';
+      tableHtml =
+        '<div class="card">' +
+          '<div class="card-head"><div><h3>成交桶记录</h3><p>每条对应 mw-prices.json 的 items 数组一行：<code>[ts, res, n, un, p, u]</code>；时间为浏览器本地时区</p></div><span class="badge muted">' + pageSize + ' / 页</span></div>' +
+          '<div class="table-wrap"><table class="data-table">' +
+            '<thead><tr>' +
+              (all ? '<th>物品</th>' : '') +
+              '<th>时间</th><th>分桶粒度 res</th><th>笔数 n</th><th>秒售 un</th><th>价格分布 p</th><th>秒售价分布 u</th><th>原始行 JSON</th>' +
+            '</tr></thead>' +
+            '<tbody>' + bodyRows + '</tbody>' +
+          '</table></div>' +
+          pagerHtml +
+        '</div>';
+    }
+
+    const rawHtml = state.rawOpen ? (
+      '<div class="card" id="rawJsonCard">' +
+        '<div class="card-head"><div><h3>完整原始 JSON</h3><p>mw-prices.json · ' + esc(fmtBytes(rawBytes)) + ' · 格式化只读预览</p></div><button type="button" class="btn sm ghost" id="listCopyRawBtn">复制原文</button></div>' +
+        '<pre class="json-pre">' + esc(JSON.stringify(raw, null, 2)) + '</pre>' +
+      '</div>'
+    ) : '';
+
+    container.innerHTML =
+      '<div class="item-head">' +
+        '<div class="item-title-wrap">' +
+          '<div class="item-eyebrow"><span>JSON 数据列表</span><span class="tag">' + (all ? '全部物品' : '当前物品') + '</span>' +
+            '<span class="tag">v=' + esc(raw.v == null ? '—' : raw.v) + ' · ' + esc(raw.app || '—') + '</span>' +
+          '</div>' +
+          '<h1 class="item-title">' + esc(scopeTitle) + '</h1>' +
+          '<p class="item-sub">原始 JSON 字段：<b>v</b> / <b>app</b> / <b>updatedAt</b> / <b>names</b> / <b>items</b> · 共 <b>' + fmtInt(allBuckets) + '</b> 个成交桶 · 更新于 <b>' + esc(fmtDateTime(model.updatedAt) || '—') + '</b></p>' +
+        '</div>' +
+      '</div>' +
+      summaryHtml +
+      namesHtml +
+      toolbarHtml +
+      tableHtml +
+      rawHtml;
+
+    // 事件绑定
+    const scopeBtn = $('#listScopeBtn', container);
+    if (scopeBtn) scopeBtn.addEventListener('click', function () {
+      state.listAll = !state.listAll;
+      state.listPage = 1;
+      renderListView();
+    });
+    const sizeSel = $('#listPageSize', container);
+    if (sizeSel) sizeSel.addEventListener('change', function () {
+      state.listPageSize = Number(sizeSel.value) || 50;
+      state.listPage = 1;
+      renderListView();
+    });
+    const rawBtn = $('#listRawBtn', container);
+    if (rawBtn) rawBtn.addEventListener('click', function () {
+      state.rawOpen = !state.rawOpen;
+      renderListView();
+    });
+    const copyBtn = $('#listCopyBtn', container);
+    if (copyBtn) copyBtn.addEventListener('click', function () {
+      copyToClipboard(JSON.stringify(state.raw || {}, null, 2), '已复制完整 JSON（' + fmtBytes(rawBytes) + '）');
+    });
+    const copyRawBtn = $('#listCopyRawBtn', container);
+    if (copyRawBtn) copyRawBtn.addEventListener('click', function () {
+      copyToClipboard(JSON.stringify(state.raw || {}, null, 2), '已复制完整 JSON（' + fmtBytes(rawBytes) + '）');
+    });
+    const downloadBtn = $('#listDownloadBtn', container);
+    if (downloadBtn) downloadBtn.addEventListener('click', downloadRawJson);
+    container.querySelectorAll('.pager-ctrl [data-page]').forEach(function (b) {
+      b.addEventListener('click', function () {
+        const act = b.getAttribute('data-page');
+        if (act === 'first') state.listPage = 1;
+        else if (act === 'prev') state.listPage = Math.max(1, page - 1);
+        else if (act === 'next') state.listPage = Math.min(totalPages, page + 1);
+        else if (act === 'last') state.listPage = totalPages;
+        renderListView();
+      });
+    });
+    const jump = $('#listPageInput', container);
+    if (jump) jump.addEventListener('change', function () {
+      state.listPage = clamp(Number(jump.value) || 1, 1, totalPages);
+      renderListView();
+    });
+    const namesWrap = $('#namesList', container);
+    if (namesWrap) namesWrap.addEventListener('click', function (ev) {
+      const b = ev.target && ev.target.closest ? ev.target.closest('[data-name-id]') : null;
+      if (!b) return;
+      state.listAll = false;
+      selectItem(b.getAttribute('data-name-id'));
+    });
+  }
+
   // ======================= 渲染：内容 =======================
   function getActiveItem() {
     if (!state.model || !state.activeId) return null;
@@ -994,6 +1312,7 @@
   }
 
   function renderContent() {
+    if (state.view === 'list') { renderListView(); return; }
     const it = getActiveItem();
     const container = $('#content');
     if (!it) { container.innerHTML = ''; return; }
@@ -1850,11 +2169,23 @@
     }
   }
 
+  // ======================= 视图切换：图表 / 数据列表 =======================
+  function setView(v) {
+    state.view = v === 'list' ? 'list' : 'charts';
+    document.querySelectorAll('#viewTabs .view-tab').forEach(function (b) {
+      b.classList.toggle('on', b.getAttribute('data-view') === state.view);
+    });
+    if (state.model) renderContent();
+    try { window.scrollTo({ top: 0, behavior: 'smooth' }); } catch (e) { /* ignore */ }
+  }
+
   // ======================= 选择物品 / 侧栏事件 =======================
   function selectItem(id) {
     if (!state.model || !state.model.items[id]) return;
     state.activeId = id;
     state.showAllRows = false;
+    state.listAll = false;
+    state.listPage = 1;
     renderSidebar();
     renderContent();
     // 滚回内容顶部（避免切换后停在旧位置）
@@ -1907,6 +2238,15 @@
     const cfg = loadCfg();
     const qs = new URLSearchParams(location.search);
     const qGist = qs.get('gist') || '';
+    if (qs.get('view') === 'list' || location.hash === '#list') {
+      state.view = 'list';
+      document.querySelectorAll('#viewTabs .view-tab').forEach(function (b) {
+        b.classList.toggle('on', b.getAttribute('data-view') === 'list');
+      });
+    }
+    document.querySelectorAll('#viewTabs .view-tab').forEach(function (b) {
+      b.addEventListener('click', function () { setView(b.getAttribute('data-view')); });
+    });
     const tokenEl = $('#gistToken');
     const idEl = $('#gistId');
     const remEl = $('#rememberCfg');
