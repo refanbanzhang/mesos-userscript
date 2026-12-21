@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         mesos.watch 新上架监控（30秒刷新 + 多物品 + 浏览器通知）
 // @namespace    https://mesos.watch/
-// @version      3.7.3
+// @version      3.10.0
 // @updateURL    https://raw.githubusercontent.com/refanbanzhang/mesos-userscript/main/mesos-new-listing-monitor.user.js
 // @downloadURL  https://raw.githubusercontent.com/refanbanzhang/mesos-userscript/main/mesos-new-listing-monitor.user.js
 // @description  打开页面后直接在右下角显示监控面板（默认不开启，点「开启监控」开始）；面板可拖动标题栏移动、拖动右下角调整大小并自动记住位置和大小。定时刷新在售列表保持“出现”最新在前；自己勾选要监控哪些物品标签页，也可手动添加物品 ID；每个物品独立设置价格上限（留空 = 不限）、数量下限、装备可升级次数下限和攻击力下限（只通知单价低于该物品上限、数量不少于下限、剩余可升级次数与攻击力均不少于要求的新上架）；发现新上架时发送浏览器通知（通知正文带物品名、可升级次数与攻击力），点击通知或面板里的「新上架位置」可看原站房间小地图和红点定位，并有「推送历史」查看所有被推送过的新上架位置图；检查间隔可自定义。
@@ -25,7 +25,7 @@
   window.__mwNewMonitorLoaded = true;
   // 运行标记：在控制台输入 document.documentElement.dataset.mwNm 可确认脚本是否真的执行了
   try { document.documentElement.setAttribute('data-mw-nm', '1'); } catch (e) { /* ignore */ }
-  const VERSION = '3.7.3';
+  const VERSION = '3.10.0';
 
   // ======================= 配置 =======================
   const CFG = {
@@ -42,9 +42,8 @@
     maxManual: 20,            // 手动添加的物品 ID 上限
     maxAlerts: 12,            // 面板「新上架位置」最多保留多少条位置卡片
     maxHistory: 100,          // 推送历史最多保留多少条（localStorage 持久化）
-    panelWidth: 960,          // 面板默认宽度（px），可拖右下角改大小并记住（默认三栏：左状态+按钮，中监控的标签页+添加+消息，右新上架位置）
-    panelTwoColMin: 700,      // 面板宽度达到该值时切成两栏（状态/位置在左，监控的标签页在右），更窄时回到上下单栏
-    panelThreeColMin: 920,    // 面板宽度达到该值时切成三栏工作台（状态+按钮 / 标签页+添加+消息 / 新上架位置）
+    panelWidth: 960,          // 面板默认宽度（px），可拖右下角改大小并记住（主视图是通知列表：宽时通知卡片自动排两列）
+    panelTwoColMin: 700,      // 面板宽度达到该值时设置页用双栏（主视图通知卡片按宽度自动分列），更窄时单栏
     panelMinWidth: 320,       // 面板最小宽度
     panelMinHeight: 240,      // 面板最小高度
     panelMargin: 4,           // 面板距离窗口边缘的最小间距
@@ -68,6 +67,7 @@
   const LS_GEOM_V1 = 'mw-nm-geom-v1';   // 更早的单栏默认记录（升级时迁移一次）
   const LS_THEME = 'mw-nm-theme-v1';   // 面板配色（#rrggbb；默认琥珀金 #ffc65c）
   const LS_HISTORY = 'mw-nm-history-v1'; // 推送历史：被通知过的所有新上架（含房间/坐标），刷新后仍在
+  const LS_PURCH = 'mw-nm-purchases-v1'; // 买入标记与成本记录：每条新上架「买到 / 没买到」及实际买入价、数量
   const LS_SOUND = 'mw-nm-sound-v1';   // 通知提示音开关（'0' = 静音；默认开启）
   const DEFAULT_THEME = '#ffc65c';
   const THEME_PRESETS = [
@@ -106,6 +106,7 @@
     lastError: '',
     alerts: [],               // 最近通知过的新上架位置（含房间/坐标，面板「新上架位置」与弹窗展示）
     history: [],              // 推送历史：所有被通知过的新上架（最新在前，最多 CFG.maxHistory 条，LS_HISTORY 持久化）
+    purchases: [],            // 买入标记：按 uid 记录每条新上架「买到 / 没买到」、实际买入价与数量（LS_PURCH 持久化）
     alertSeq: 0,
     foundTotal: 0,
     monitoredCount: 0,
@@ -119,7 +120,7 @@
   let panelGeom = null;    // 用户拖动/缩放后的面板位置和大小 { left, top, width, height }；null = 默认右下角
   let zoomRestore = null;  // 最大化前记住的 panelGeom（可能为 null = 默认右下角），还原时用
   let themeColor = DEFAULT_THEME; // 当前面板主色（#rrggbb）
-  let msgText = '点击「开启监控」：默认每 30 秒检查一次，只监控已勾选的标签页物品；有新上架时弹出浏览器通知。点「设置」可改检查间隔、数量下限、监控的标签页和每个物品的价格/数量/升级/攻击条件。';
+  let msgText = '点击下方「开启监控」开始检查；有新上架时会立刻显示在这里。';
   let observer = null;
   let observerTimer = 0;
   let highlightTimer = 0;
@@ -2616,6 +2617,12 @@
   // ======================= 通知提示音 =======================
   let audioCtx = null;      // 复用的 WebAudio 上下文（浏览器要求先有用户交互才允许出声）
   let soundLastAt = 0;      // 上次响铃时间（同一批多条通知只响一次）
+  let ringTimer = 0;        // 未处理时重复响铃的定时器
+  let ringLeft = 0;         // 还剩几次重复响铃
+  const SOUND_ROUNDS = 3;        // 每次响铃连响 3 遍「叮咚叮咚」（每遍 4 个音，三角波更亮更响）
+  const SOUND_ROUND_GAP = 1.12;  // 每遍之间的间隔（秒）
+  const SOUND_REPEAT_MS = 6000;  // 新上架后未处理时，每隔 6 秒再响一轮
+  const SOUND_MAX_REPEATS = 5;   // 最多重复 5 次（约 30 秒），点页面/通知/静音即停
 
   function ensureAudio() {
     if (!state.soundOn) return null;
@@ -2633,7 +2640,39 @@
     } catch (e) { return null; }
   }
 
-  // 用 WebAudio 合成两声「叮咚」提示音（不依赖外部音频文件；1.2 秒内连续通知只响一次）
+  // 合成一轮醒目的「叮咚叮咚」×3：三角波（比正弦波更亮、更有穿透力），每遍音量递增
+  function playChimeSequence(ac) {
+    const t0 = ac.currentTime + 0.02;
+    const master = ac.createGain();
+    master.gain.setValueAtTime(0.82, t0);
+    master.connect(ac.destination);
+    const notes = [
+      [880, 0.00, 0.30],     // A5 叮
+      [1318.5, 0.17, 0.34],  // E6 咚
+      [880, 0.44, 0.30],
+      [1318.5, 0.61, 0.40],
+    ];
+    for (let r = 0; r < SOUND_ROUNDS; r++) {
+      const rt = t0 + r * SOUND_ROUND_GAP;
+      const lvl = 0.42 + r * 0.08; // 0.42 → 0.50 → 0.58，越响越难忽略
+      notes.forEach(function (n) {
+        const t = rt + n[1];
+        const osc = ac.createOscillator();
+        const g = ac.createGain();
+        osc.type = 'triangle';
+        osc.frequency.setValueAtTime(n[0], t);
+        g.gain.setValueAtTime(0.0001, t);
+        g.gain.exponentialRampToValueAtTime(lvl, t + 0.012);
+        g.gain.exponentialRampToValueAtTime(0.0001, t + n[2]);
+        osc.connect(g);
+        g.connect(master);
+        osc.start(t);
+        osc.stop(t + n[2] + 0.04);
+      });
+    }
+  }
+
+  // 播放一轮提示音（3 遍叮咚叮咚）；1.2 秒内连续通知只响一次
   function playNotifySound() {
     if (!state.soundOn) return false;
     const now = Date.now();
@@ -2641,24 +2680,43 @@
     const ac = ensureAudio();
     if (!ac) return false;
     try {
-      const t0 = ac.currentTime + 0.02;
-      [[880, 0, 0.5], [1318.5, 0.15, 0.62]].forEach(function (n) {
-        const t = t0 + n[1];
-        const osc = ac.createOscillator();
-        const g = ac.createGain();
-        osc.type = 'sine';
-        osc.frequency.setValueAtTime(n[0], t);
-        g.gain.setValueAtTime(0.0001, t);
-        g.gain.exponentialRampToValueAtTime(0.24, t + 0.015);
-        g.gain.exponentialRampToValueAtTime(0.0001, t + n[2]);
-        osc.connect(g);
-        g.connect(ac.destination);
-        osc.start(t);
-        osc.stop(t + n[2] + 0.05);
-      });
+      playChimeSequence(ac);
       soundLastAt = now;
       return true;
     } catch (e) { return false; }
+  }
+
+  // 停止重复响铃（用户点了页面 / 通知 / 静音 / 回到窗口时调用）
+  function stopRingRepeat() {
+    const was = !!ringTimer || ringLeft > 0;
+    if (ringTimer) { clearTimeout(ringTimer); ringTimer = 0; }
+    ringLeft = 0;
+    if (was) syncSoundUI();
+  }
+
+  function scheduleRingRepeat() {
+    if (ringTimer) { clearTimeout(ringTimer); ringTimer = 0; }
+    if (!state.soundOn || ringLeft <= 0) return;
+    ringTimer = setTimeout(function () {
+      ringTimer = 0;
+      if (!state.soundOn || ringLeft <= 0) { syncSoundUI(); return; }
+      ringLeft -= 1;
+      soundLastAt = 0; // 绕过 1.2 秒节流
+      playNotifySound();
+      if (ringLeft > 0) scheduleRingRepeat();
+      else syncSoundUI();
+    }, SOUND_REPEAT_MS);
+  }
+
+  // 新上架 / 测试通知：立即响一轮，之后每隔 6 秒再响一轮（最多 5 次），直到用户处理
+  function startAlertSound() {
+    if (!state.soundOn) return false;
+    stopRingRepeat();
+    const ok = playNotifySound();
+    ringLeft = SOUND_MAX_REPEATS;
+    scheduleRingRepeat();
+    syncSoundUI();
+    return ok;
   }
 
   function syncSoundUI() {
@@ -2666,9 +2724,10 @@
     const b = panel.querySelector('[data-act="sound"]');
     if (!b) return;
     b.classList.toggle('off', !state.soundOn);
+    b.classList.toggle('ringing', !!ringTimer);
     b.setAttribute('aria-pressed', state.soundOn ? 'true' : 'false');
     b.setAttribute('aria-label', state.soundOn ? '通知提示音已开启（点击静音）' : '通知提示音已关闭（点击开启）');
-    b.title = state.soundOn ? '通知提示音：开（点击静音）' : '通知提示音：关（点击开启）';
+    b.title = state.soundOn ? '通知提示音：开（三连响，未处理每 6 秒重复，点击静音）' : '通知提示音：关（点击开启）';
   }
 
   function setSound(on, preview) {
@@ -2677,6 +2736,7 @@
       if (state.soundOn) localStorage.removeItem(LS_SOUND);
       else localStorage.setItem(LS_SOUND, '0');
     } catch (e) { /* ignore */ }
+    if (!state.soundOn) stopRingRepeat();
     syncSoundUI();
     if (state.soundOn && preview) { soundLastAt = 0; playNotifySound(); }
     return state.soundOn;
@@ -2691,8 +2751,9 @@
     if (!('Notification' in window) || Notification.permission !== 'granted') return false;
     try {
       const n = new Notification(title, options);
-      playNotifySound();
+      startAlertSound();
       n.onclick = function () {
+        stopRingRepeat();
         try { window.focus(); n.close(); } catch (e) { /* ignore */ }
         if (typeof onClick === 'function') {
           try { onClick(); } catch (e) { /* ignore */ }
@@ -2937,8 +2998,461 @@
     return pad2(d.getMonth() + 1) + '-' + pad2(d.getDate()) + ' ' + hm;
   }
 
-  // 面板「新上架位置」里的一张卡片（缩略地图 + 卖家/物品/价格/房间）
+  // ======================= 买入标记与成本统计 =======================
+  // 每条被推送的新上架（按 uid）可以标记「买到 / 没买到」；买到时记录实际买入单价与数量（默认取挂单单价与数量），
+  // 存在 localStorage（LS_PURCH），「成本统计」弹窗按物品汇总总花费 / 笔数 / 件数 / 均价。
+  let markEdit = null; // { uid }：正在修改买入价 / 数量的记录（只存内存）
+
+  // 挂单的默认单价（元/个）与默认数量（个）：接口记录用 unit/qty，DOM 回退记录从价格 / 数量文字解析
+  function alertUnitPrice(a) {
+    if (!a) return null;
+    const u = Number(a.unit) || 0;
+    if (u > 0) return Math.round(u * 100) / 100;
+    const pt = parsePriceText(a.priceText);
+    return pt != null ? pt : null;
+  }
+  function alertQtyNum(a) {
+    if (!a) return 1;
+    const q = Number(a.qty) || 0;
+    if (q > 1) return Math.round(q);
+    if (a.qtyText) {
+      const m = /(\d[\d,]*)/.exec(String(a.qtyText));
+      if (m) {
+        const n = parseInt(m[1].replace(/,/g, ''), 10);
+        if (isFinite(n) && n > 0) return n;
+      }
+    }
+    return q > 0 ? Math.round(q) : 1;
+  }
+  function fmtCoins(n) {
+    const v = Number(n);
+    if (!isFinite(v)) return 0;
+    return Math.round(v * 100) / 100;
+  }
+  // 成本统计里的金额：千分位、最多两位小数
+  function fmtMoney(n) {
+    const v = fmtCoins(n);
+    return v.toLocaleString('en-US', { maximumFractionDigits: 2 });
+  }
+  // 买入单价 / 数量输入解析：拒绝负数与非法文字（parsePriceText 会把 "-2" 当成 2，这里先挡掉）
+  function parseBuyPrice(v) {
+    const s = String(v == null ? '' : v).trim();
+    if (!s || /[-−]/.test(s)) return null;
+    const n = parsePriceText(s);
+    return (n != null && n > 0) ? n : null;
+  }
+  function parseBuyQty(v) {
+    const s = String(v == null ? '' : v).replace(/[\s,个]/g, '');
+    if (!/^\d+$/.test(s)) return null;
+    const n = parseInt(s, 10);
+    return (isFinite(n) && n > 0) ? n : null;
+  }
+
+  // 规范化一条买入标记（从 localStorage 恢复或新写入时都走这里）
+  function normPurchase(p) {
+    if (!p || typeof p !== 'object') return null;
+    const out = Object.assign({}, p);
+    ['uid', 'itemId', 'itemName', 'seller', 'loc', 'owner', 'title', 'sid', 'priceText', 'qtyText'].forEach(function (k) {
+      if (out[k] != null) out[k] = String(out[k]); else delete out[k];
+    });
+    if (!out.uid) return null;
+    out.status = out.status === 'bought' ? 'bought' : 'missed';
+    out.seller = out.seller || '未知卖家';
+    out.unit = isFinite(Number(out.unit)) ? Number(out.unit) : 0;
+    out.per = isFinite(Number(out.per)) && Number(out.per) > 0 ? Number(out.per) : 1;
+    out.qty = isFinite(Number(out.qty)) && Number(out.qty) > 0 ? Number(out.qty) : 1;
+    ['ch', 'room', 'x', 'y', 'slots', 'atk'].forEach(function (k) {
+      const v = out[k];
+      out[k] = (v == null || v === '' || !isFinite(Number(v))) ? null : Number(v);
+    });
+    out.at = isFinite(Number(out.at)) && Number(out.at) > 0 ? Number(out.at) : Date.now();
+    out.listPrice = (out.listPrice != null && out.listPrice !== '' && isFinite(Number(out.listPrice)) && Number(out.listPrice) > 0)
+      ? fmtCoins(out.listPrice) : alertUnitPrice(out);
+    const bp = Number(p.buyPrice), bq = Number(p.buyQty);
+    if (out.status === 'bought') {
+      out.buyPrice = (isFinite(bp) && bp > 0) ? fmtCoins(bp) : (out.listPrice != null ? out.listPrice : 0);
+      out.buyQty = (isFinite(bq) && bq > 0) ? Math.round(bq) : alertQtyNum(out);
+      out.total = fmtCoins(out.buyPrice * out.buyQty);
+    } else {
+      out.buyPrice = null;
+      out.buyQty = null;
+      out.total = 0;
+    }
+    out.markedAt = isFinite(Number(out.markedAt)) && Number(out.markedAt) > 0 ? Number(out.markedAt) : out.at;
+    out.updatedAt = isFinite(Number(out.updatedAt)) && Number(out.updatedAt) > 0 ? Number(out.updatedAt) : out.markedAt;
+    return out;
+  }
+
+  function savePurchases() {
+    try {
+      if (state.purchases.length) localStorage.setItem(LS_PURCH, JSON.stringify(state.purchases));
+      else localStorage.removeItem(LS_PURCH);
+    } catch (e) { /* ignore */ }
+  }
+
+  function loadPurchases() {
+    state.purchases = [];
+    try {
+      const raw = localStorage.getItem(LS_PURCH);
+      if (!raw) return;
+      const arr = JSON.parse(raw);
+      if (!Array.isArray(arr)) return;
+      const seen = new Set();
+      for (const item of arr) {
+        const rec = normPurchase(item);
+        if (!rec || seen.has(rec.uid)) continue;
+        seen.add(rec.uid);
+        state.purchases.push(rec);
+      }
+    } catch (e) { state.purchases = []; }
+  }
+
+  function getPurchase(uid) {
+    uid = String(uid == null ? '' : uid);
+    if (!uid) return null;
+    for (const p of state.purchases) if (p.uid === uid) return p;
+    return null;
+  }
+
+  function findAlertByUid(uid) {
+    uid = String(uid == null ? '' : uid);
+    if (!uid) return null;
+    for (const a of state.alerts) if (a.uid === uid) return a;
+    for (const a of state.history) if (a.uid === uid) return a;
+    return null;
+  }
+
+  // 由一条新上架记录生成买入 / 没买到标记（保留物品、卖家、房间等快照，历史清空后统计仍可用）
+  function purchaseFromAlert(rec, status, opts) {
+    opts = opts || {};
+    const out = {
+      uid: String(rec.uid),
+      status: status === 'bought' ? 'bought' : 'missed',
+      itemId: String(rec.itemId == null ? '' : rec.itemId),
+      itemName: rec.itemName || '',
+      seller: rec.seller || '未知卖家',
+      unit: Number(rec.unit) || 0,
+      per: Number(rec.per) || 1,
+      qty: Number(rec.qty) || 1,
+      ch: rec.ch != null && rec.ch !== '' ? rec.ch : null,
+      room: rec.room != null && rec.room !== '' ? rec.room : null,
+      loc: rec.loc || '',
+      x: rec.x != null && rec.x !== '' ? rec.x : null,
+      y: rec.y != null && rec.y !== '' ? rec.y : null,
+      sid: rec.sid != null && rec.sid !== '' ? rec.sid : null,
+      owner: rec.owner || rec.seller || '',
+      title: rec.title || '',
+      slots: (rec.slots != null && rec.slots !== '' && isFinite(Number(rec.slots))) ? Number(rec.slots) : null,
+      atk: (rec.atk != null && rec.atk !== '' && isFinite(Number(rec.atk))) ? Number(rec.atk) : null,
+      at: Number(rec.at) || Date.now(),
+      listPrice: alertUnitPrice(rec),
+      markedAt: Date.now(),
+      updatedAt: Date.now(),
+    };
+    if (rec.priceText) out.priceText = String(rec.priceText);
+    if (rec.qtyText) out.qtyText = String(rec.qtyText);
+    if (out.status === 'bought') {
+      const bp = opts.buyPrice != null ? parseBuyPrice(opts.buyPrice) : null;
+      const bq = opts.buyQty != null ? parseBuyQty(opts.buyQty) : null;
+      out.buyPrice = (bp != null && bp > 0) ? fmtCoins(bp) : (out.listPrice != null ? out.listPrice : 0);
+      out.buyQty = (bq != null && bq > 0) ? bq : alertQtyNum(rec);
+      out.total = fmtCoins(out.buyPrice * out.buyQty);
+    } else {
+      out.buyPrice = null;
+      out.buyQty = null;
+      out.total = 0;
+    }
+    return out;
+  }
+
+  function upsertPurchase(p) {
+    state.purchases = [p].concat(state.purchases.filter(function (x) { return x.uid !== p.uid; }));
+    savePurchases();
+  }
+
+  // 标记「买到」：默认按挂单单价 × 数量记录，可传 opts.buyPrice / opts.buyQty 指定实际买入价与数量
+  function markBought(ref, opts) {
+    const rec = (typeof ref === 'string') ? (findAlertByUid(ref) || getPurchase(ref)) : ref;
+    if (!rec || !rec.uid) return null;
+    const old = getPurchase(rec.uid);
+    const next = purchaseFromAlert(rec, 'bought', opts);
+    if (old && old.status === 'bought' && !(opts && (opts.buyPrice != null || opts.buyQty != null))) {
+      // 重复标记且没给新价格：保留之前改过的买入价 / 数量
+      next.buyPrice = old.buyPrice;
+      next.buyQty = old.buyQty;
+      next.total = old.total;
+    }
+    if (old) next.markedAt = old.markedAt || next.markedAt;
+    const normed = normPurchase(next);
+    if (!normed) return null;
+    upsertPurchase(normed);
+    markEdit = null;
+    return getPurchase(normed.uid);
+  }
+
+  // 标记「没买到」
+  function markMissed(ref) {
+    const rec = (typeof ref === 'string') ? (findAlertByUid(ref) || getPurchase(ref)) : ref;
+    if (!rec || !rec.uid) return null;
+    const old = getPurchase(rec.uid);
+    const next = purchaseFromAlert(rec, 'missed');
+    if (old) next.markedAt = old.markedAt || next.markedAt;
+    const normed = normPurchase(next);
+    if (!normed) return null;
+    upsertPurchase(normed);
+    markEdit = null;
+    return getPurchase(normed.uid);
+  }
+
+  // 修改买入价 / 数量（只对「买到」记录有效）；非法输入返回 null
+  function updatePurchase(uid, patch, silent) {
+    const p = getPurchase(uid);
+    if (!p || p.status !== 'bought') return null;
+    patch = patch || {};
+    let bp = p.buyPrice, bq = p.buyQty;
+    if (patch.buyPrice != null) {
+      const v = parseBuyPrice(patch.buyPrice);
+      if (v == null) return null;
+      bp = v;
+    }
+    if (patch.buyQty != null) {
+      const n = parseBuyQty(patch.buyQty);
+      if (n == null) return null;
+      bq = n;
+    }
+    p.buyPrice = fmtCoins(bp);
+    p.buyQty = bq;
+    p.total = fmtCoins(bp * bq);
+    p.updatedAt = Date.now();
+    savePurchases();
+    if (!silent) refreshPurchaseUI();
+    return p;
+  }
+
+  function unmarkPurchase(uid) {
+    const before = state.purchases.length;
+    state.purchases = state.purchases.filter(function (p) { return p.uid !== String(uid); });
+    if (state.purchases.length === before) return false;
+    if (markEdit && markEdit.uid === String(uid)) markEdit = null;
+    savePurchases();
+    refreshPurchaseUI('已撤销这条标记。');
+    return true;
+  }
+
+  function clearPurchases() {
+    if (!state.purchases.length) return false;
+    state.purchases = [];
+    markEdit = null;
+    savePurchases();
+    refreshPurchaseUI('已清空所有买入 / 没买到标记记录。');
+    return true;
+  }
+
+  // 成本统计：总花费、买入笔数 / 件数 / 均价、按物品汇总、明细（最新在前）
+  function purchaseStats() {
+    const bought = state.purchases.filter(function (p) { return p.status === 'bought'; });
+    const missed = state.purchases.filter(function (p) { return p.status === 'missed'; });
+    let totalCost = 0, totalItems = 0;
+    const byItem = new Map();
+    bought.forEach(function (p) {
+      const cost = Number(p.total) || 0, items = Number(p.buyQty) || 0;
+      totalCost += cost;
+      totalItems += items;
+      const key = String(p.itemId || p.itemName || '?');
+      let o = byItem.get(key);
+      if (!o) {
+        o = { itemId: p.itemId || '', itemName: p.itemName || ('物品 ' + key), count: 0, items: 0, cost: 0, lastAt: 0 };
+        byItem.set(key, o);
+      }
+      o.count += 1;
+      o.items += items;
+      o.cost += cost;
+      o.lastAt = Math.max(o.lastAt, p.markedAt || p.at || 0);
+    });
+    const items = Array.from(byItem.values()).map(function (o) {
+      o.cost = fmtCoins(o.cost);
+      o.avgPrice = o.items > 0 ? fmtCoins(o.cost / o.items) : 0;
+      return o;
+    }).sort(function (a, b) { return b.cost - a.cost; });
+    totalCost = fmtCoins(totalCost);
+    const byTime = function (a, b) { return (b.markedAt || 0) - (a.markedAt || 0); };
+    return {
+      boughtCount: bought.length,
+      missedCount: missed.length,
+      totalCost: totalCost,
+      totalItems: totalItems,
+      avgPrice: totalItems > 0 ? fmtCoins(totalCost / totalItems) : 0,
+      avgPerBuy: bought.length > 0 ? fmtCoins(totalCost / bought.length) : 0,
+      items: items,
+      bought: bought.slice().sort(byTime),
+      missed: missed.slice().sort(byTime),
+    };
+  }
+
+  function markSummaryText(p) {
+    if (!p) return '';
+    if (p.status === 'bought') {
+      return '已买到 ' + fmtMoney(p.buyPrice) + ' × ' + p.buyQty + ' = ' + fmtMoney(p.total);
+    }
+    return '没买到';
+  }
+
+  // 面板位置卡片 / 历史行 / 大图卡片 / 统计行共用的「买到 · 没买到」按钮组
+  function makeMarkControls(rec, opts) {
+    const wrap = document.createElement('div');
+    wrap.className = 'mw-nm-marks' + (opts && opts.big ? ' big' : '') + (opts && opts.row ? ' row' : '');
+    wrap.setAttribute('data-mark-uid', rec.uid);
+    fillMarkControls(wrap, rec);
+    wrap.addEventListener('input', function () { syncMarkTotal(wrap); });
+    wrap.addEventListener('keydown', function (ev) {
+      const t = ev.target;
+      if (!t || !t.getAttribute || !t.getAttribute('data-mark-field')) return;
+      if (ev.key === 'Enter') { ev.preventDefault(); ev.stopPropagation(); saveMarkEdit(wrap); }
+      else if (ev.key === 'Escape') { ev.preventDefault(); ev.stopPropagation(); markEdit = null; refreshPurchaseUI(); }
+    });
+    return wrap;
+  }
+
+  function syncMarkTotal(wrap) {
+    const ip = wrap.querySelector('[data-mark-field="price"]');
+    const iq = wrap.querySelector('[data-mark-field="qty"]');
+    const tot = wrap.querySelector('.mw-nm-mark-total');
+    if (!ip || !iq || !tot) return;
+    const bp = parseBuyPrice(ip.value);
+    const bq = parseBuyQty(iq.value);
+    tot.textContent = (bp != null && bq != null) ? fmtMoney(bp * bq) : '—';
+  }
+
+  function fillMarkControls(wrap, rec) {
+    const uid = rec.uid;
+    wrap.innerHTML = '';
+    const p = getPurchase(uid);
+    const mk = function (tag, cls, text, act, title) {
+      const el = document.createElement(tag);
+      if (cls) el.className = cls;
+      if (act) el.setAttribute('data-act', act);
+      el.setAttribute('data-uid', uid);
+      if (tag === 'button') el.type = 'button';
+      if (title) el.title = title;
+      el.textContent = text;
+      return el;
+    };
+    const input = function (field, cls, value, mode, label) {
+      const ip = document.createElement('input');
+      ip.type = 'text';
+      ip.className = 'mw-nm-mark-in ' + cls;
+      ip.setAttribute('data-mark-field', field);
+      ip.setAttribute('inputmode', mode);
+      ip.setAttribute('autocomplete', 'off');
+      ip.setAttribute('spellcheck', 'false');
+      ip.setAttribute('aria-label', label);
+      ip.value = String(value);
+      return ip;
+    };
+    if (p && p.status === 'bought' && markEdit && markEdit.uid === uid) {
+      const ip = input('price', 'price', p.buyPrice != null ? p.buyPrice : '', 'decimal', '实际买入单价');
+      const iq = input('qty', 'qty', p.buyQty || 1, 'numeric', '实际买入数量');
+      const tot = mk('b', 'mw-nm-mark-total', fmtMoney((Number(p.buyPrice) || 0) * (Number(p.buyQty) || 0)), null);
+      [ mk('span', 'mw-nm-mark-lbl', '单价', null), ip, mk('span', 'mw-nm-mark-x', '×', null),
+        mk('span', 'mw-nm-mark-lbl', '数量', null), iq, mk('span', 'mw-nm-mark-x', '=', null), tot,
+        mk('button', 'mw-nm-markbtn buy', '保存', 'markSave', '保存实际买入价和数量（Enter）'),
+        mk('button', 'mw-nm-markbtn ghost', '取消', 'markCancel', '取消修改（Esc）'),
+      ].forEach(function (el) { wrap.appendChild(el); });
+      return;
+    }
+    if (p && p.status === 'bought') {
+      wrap.appendChild(mk('span', 'mw-nm-marktag bought', '✓ ' + markSummaryText(p), null, '已记录买入：' + markSummaryText(p)));
+      wrap.appendChild(mk('button', 'mw-nm-markbtn', '改价', 'markEdit', '修改实际买入价 / 数量'));
+      wrap.appendChild(mk('button', 'mw-nm-markbtn ghost', '撤销', 'markUndo', '撤销这条标记'));
+      return;
+    }
+    if (p && p.status === 'missed') {
+      wrap.appendChild(mk('span', 'mw-nm-marktag missed', '✗ 没买到', null, '已标记没买到'));
+      wrap.appendChild(mk('button', 'mw-nm-markbtn', '改标买到', 'markBuy', '改成已买到并记录买入价'));
+      wrap.appendChild(mk('button', 'mw-nm-markbtn ghost', '撤销', 'markUndo', '撤销这条标记'));
+      return;
+    }
+    wrap.appendChild(mk('button', 'mw-nm-markbtn buy', '买到', 'markBuy', '标记已买到（按挂单单价和数量记录，可再点「改价」）'));
+    wrap.appendChild(mk('button', 'mw-nm-markbtn miss', '没买到', 'markMiss', '标记没买到'));
+  }
+
+  function saveMarkEdit(wrap) {
+    if (!wrap) return false;
+    const uid = wrap.getAttribute('data-mark-uid');
+    const ip = wrap.querySelector('[data-mark-field="price"]');
+    const iq = wrap.querySelector('[data-mark-field="qty"]');
+    const bp = parseBuyPrice(ip ? ip.value : '');
+    const bq = parseBuyQty(iq ? iq.value : '');
+    if (bp == null) {
+      setMsg('买入单价请输入大于 0 的数字（支持 5m / 350k 写法）。');
+      return false;
+    }
+    if (bq == null) {
+      setMsg('买入数量请输入大于 0 的整数。');
+      return false;
+    }
+    markEdit = null;
+    const p = updatePurchase(uid, { buyPrice: bp, buyQty: bq }, true);
+    if (!p) return false;
+    refreshPurchaseUI('已更新买入记录：' + (p.itemName || '物品') + ' ' + fmtMoney(p.buyPrice) + ' × ' + p.buyQty + ' = ' + fmtMoney(p.total) + '。');
+    return true;
+  }
+
+  // 处理「买到 / 没买到 / 改价 / 撤销 / 保存 / 取消」按钮；不是这些动作返回 false
+  function handlePurchaseAction(act, b) {
+    const uid = b.getAttribute('data-uid') || (b.closest && b.closest('[data-mark-uid]') && b.closest('[data-mark-uid]').getAttribute('data-mark-uid'));
+    if (!uid) return false;
+    if (act === 'markSave') {
+      const w = b.closest ? b.closest('[data-mark-uid]') : null;
+      if (w) saveMarkEdit(w);
+      return true;
+    }
+    if (act === 'markBuy') {
+      const rec = findAlertByUid(uid) || getPurchase(uid);
+      if (!rec) { setMsg('找不到这条新上架记录，无法标记。'); return true; }
+      const old = getPurchase(uid);
+      if (old && old.status === 'bought') return true;
+      const p = markBought(rec);
+      if (p) refreshPurchaseUI('已记录买入：' + (p.itemName || '物品') + ' ' + fmtMoney(p.buyPrice) + ' × ' + p.buyQty + ' = ' + fmtMoney(p.total) + '。点「改价」可改成实际买入价 / 数量。');
+      return true;
+    }
+    if (act === 'markMiss') {
+      const rec = findAlertByUid(uid) || getPurchase(uid);
+      if (!rec) { setMsg('找不到这条新上架记录，无法标记。'); return true; }
+      const p = markMissed(rec);
+      if (p) refreshPurchaseUI('已标记没买到：' + (p.itemName || '物品') + ' · ' + (p.seller || '未知卖家') + '。');
+      return true;
+    }
+    if (act === 'markEdit') {
+      markEdit = { uid: String(uid) };
+      refreshPurchaseUI();
+      return true;
+    }
+    if (act === 'markCancel') {
+      markEdit = null;
+      refreshPurchaseUI();
+      return true;
+    }
+    if (act === 'markUndo') {
+      unmarkPurchase(uid);
+      return true;
+    }
+    return false;
+  }
+
+  function refreshPurchaseUI(msg) {
+    if (msg) setMsg(msg);
+    updateUI();
+    if (locPopEl) redrawLocPop();
+  }
+
+  // ======================= 买入标记与成本统计（结束） =======================
+
+  // 面板「新上架位置」里的一张卡片（缩略地图 + 卖家/物品/价格/房间 + 买到/没买到标记）
   function makeAlertCard(a) {
+    const wrap = document.createElement('div');
+    wrap.className = 'mw-nm-loccard-wrap';
+    wrap.setAttribute('data-uid', a.uid);
     const btn = document.createElement('button');
     btn.type = 'button';
     btn.className = 'mw-nm-loccard';
@@ -2961,11 +3475,14 @@
     info.appendChild(l2);
     info.appendChild(l3);
     btn.appendChild(info);
-    return btn;
+    wrap.appendChild(btn);
+    wrap.appendChild(makeMarkControls(a));
+    return wrap;
   }
 
-  // ======================= 位置弹窗（当前位置图 / 推送历史） =======================
+  // ======================= 位置弹窗（当前位置图 / 推送历史 / 成本统计） =======================
   let locPopRecs = [];     // 当前详情弹窗里的记录（「在原站打开这家店」按 data-idx 取）
+  let locPopState = null;  // 当前弹窗视图 { mode: 'detail'|'history'|'stats', recs, fromHistory }，买入标记变化后原样重绘
 
   // 位置弹窗里的一张位置大图卡片（房间地图 + 红点 + 卖家/物品/价格×数量/房间/时间 + 原站打开）
   function makeBigLocCard(a, i, many) {
@@ -3006,15 +3523,19 @@
     open.title = '切到该物品并打开原站的店铺位置弹窗';
     open.textContent = '在原站打开这家店';
     info.appendChild(open);
+    info.appendChild(makeMarkControls(a, { big: true }));
     card.appendChild(info);
     return card;
   }
 
-  // 推送历史列表里的一行（时间 + 卖家/物品/价格×数量/房间 + 位置图入口；点开看那条的房间地图 + 红点）
+  // 推送历史列表里的一行（时间 + 卖家/物品/价格×数量/房间 + 买到/没买到标记 + 位置图入口；点主体看那条的房间地图 + 红点）
   function makeHistoryRow(a) {
+    const row = document.createElement('div');
+    row.className = 'mw-nm-histrow';
+    row.setAttribute('data-uid', a.uid);
     const btn = document.createElement('button');
     btn.type = 'button';
-    btn.className = 'mw-nm-histrow';
+    btn.className = 'mw-nm-histmain';
     btn.setAttribute('data-act', 'histOpen');
     btn.setAttribute('data-uid', a.uid);
     btn.title = '点击查看这条推送的房间位置图';
@@ -3041,7 +3562,9 @@
     btn.appendChild(tm);
     btn.appendChild(main);
     btn.appendChild(go);
-    return btn;
+    row.appendChild(btn);
+    row.appendChild(makeMarkControls(a, { row: true }));
+    return row;
   }
 
   function makeLocCloseBtn() {
@@ -3055,13 +3578,115 @@
     return x;
   }
 
-  // 把弹窗内容画成指定模式：'detail'（位置大图，单条或多条）/ 'history'（推送历史列表）
+  // 按当前视图重画弹窗内容（不关闭弹窗）；买入标记 / 成本统计变化后调用
+  function redrawLocPop() {
+    if (!locPopEl || !locPopState) return;
+    drawLocPop(locPopState.mode, locPopState.recs, locPopState.fromHistory);
+  }
+
+  // 成本统计弹窗内容：汇总卡片 + 按物品汇总 + 买入记录 + 没买到记录
+  function fillStatsBody(body, st, doc) {
+    if (!state.purchases.length) {
+      const em = doc.createElement('div');
+      em.className = 'mw-nm-locempty';
+      em.textContent = '还没有标记记录。收到新上架消息后，点卡片上的「买到」或「没买到」即可记录；买到时默认按挂单单价 × 数量记账，点「改价」可改成实际买入价和数量。';
+      body.appendChild(em);
+      return;
+    }
+    const cards = doc.createElement('div');
+    cards.className = 'mw-nm-stat-cards';
+    [
+      ['总花费', fmtMoney(st.totalCost), '所有已买到记录的实际买入总花费'],
+      ['买入笔数', String(st.boughtCount), '标记为「买到」的挂单数'],
+      ['买入件数', String(st.totalItems), '实际买入数量合计（个）'],
+      ['平均单价', fmtMoney(st.avgPrice), '总花费 ÷ 买入件数'],
+      ['每笔均价', fmtMoney(st.avgPerBuy), '总花费 ÷ 买入笔数'],
+      ['没买到', String(st.missedCount), '标记为「没买到」的挂单数'],
+    ].forEach(function (it) {
+      const c = doc.createElement('div');
+      c.className = 'mw-nm-stat-card';
+      c.title = it[2];
+      const k = doc.createElement('span');
+      k.textContent = it[0];
+      const v = doc.createElement('b');
+      v.textContent = it[1];
+      c.appendChild(k);
+      c.appendChild(v);
+      cards.appendChild(c);
+    });
+    body.appendChild(cards);
+
+    const sec = function (text) {
+      const d = doc.createElement('div');
+      d.className = 'mw-nm-stat-sec';
+      d.textContent = text;
+      body.appendChild(d);
+    };
+
+    if (st.items.length) {
+      sec('按物品汇总（' + st.items.length + ' 个）');
+      const list = doc.createElement('div');
+      list.className = 'mw-nm-stat-items';
+      st.items.forEach(function (o) {
+        const row = doc.createElement('div');
+        row.className = 'mw-nm-stat-item';
+        row.setAttribute('data-item-id', o.itemId || '');
+        const nm = doc.createElement('b');
+        nm.className = 'mw-nm-stat-name';
+        nm.textContent = o.itemName || ('物品 ' + o.itemId);
+        const meta = doc.createElement('span');
+        meta.className = 'mw-nm-stat-meta';
+        meta.textContent = o.count + ' 笔 · ' + o.items + ' 件 · 均价 ' + fmtMoney(o.avgPrice);
+        const cost = doc.createElement('span');
+        cost.className = 'mw-nm-stat-cost';
+        cost.textContent = '花费 ' + fmtMoney(o.cost);
+        row.appendChild(nm);
+        row.appendChild(meta);
+        row.appendChild(cost);
+        list.appendChild(row);
+      });
+      body.appendChild(list);
+    }
+
+    const mkList = function (title, recs) {
+      sec(title + '（' + recs.length + '）');
+      const list = doc.createElement('div');
+      list.className = 'mw-nm-stat-list';
+      recs.forEach(function (p) {
+        const row = doc.createElement('div');
+        row.className = 'mw-nm-stat-row';
+        row.setAttribute('data-uid', p.uid);
+        const main = doc.createElement('div');
+        main.className = 'mw-nm-stat-rowmain';
+        const l1 = doc.createElement('b');
+        l1.textContent = p.itemName || ('物品 ' + (p.itemId || ''));
+        const l2 = doc.createElement('span');
+        l2.textContent = [p.seller || '未知卖家', alertRoomText(p), fmtWhen(p.markedAt || p.at)].filter(Boolean).join(' · ');
+        main.appendChild(l1);
+        main.appendChild(l2);
+        row.appendChild(main);
+        row.appendChild(makeMarkControls(p, { row: true }));
+        list.appendChild(row);
+      });
+      body.appendChild(list);
+    };
+    if (st.bought.length) mkList('买入记录', st.bought);
+    if (st.missed.length) mkList('没买到', st.missed);
+
+    const tip = doc.createElement('div');
+    tip.className = 'mw-nm-stat-tip';
+    tip.textContent = '买入价默认取挂单单价与数量；点「改价」可改成实际成交价 / 数量。记录只保存在本机浏览器（mw-nm-purchases-v1），清空推送历史不会删掉这些标记。';
+    body.appendChild(tip);
+  }
+
+  // 把弹窗内容画成指定模式：'detail'（位置大图，单条或多条）/ 'history'（推送历史列表）/ 'stats'（成本统计）
   function drawLocPop(mode, recs, fromHistory) {
     const ov = locPopEl;
     if (!ov) return;
     const box = ov.querySelector('.mw-nm-locbox');
     if (!box) return;
     const doc = ov.ownerDocument || document;
+    locPopState = { mode: mode, recs: mode === 'detail' ? (recs || []).slice() : [], fromHistory: !!fromHistory };
     box.innerHTML = '';
     const head = doc.createElement('div');
     head.className = 'mw-nm-lochead';
@@ -3072,6 +3697,31 @@
     head.appendChild(left);
     head.appendChild(acts);
     box.appendChild(head);
+
+    if (mode === 'stats') {
+      locPopRecs = [];
+      ov.setAttribute('aria-label', '成本统计');
+      const st = purchaseStats();
+      const tt = doc.createElement('b');
+      tt.className = 'mw-nm-loctt';
+      tt.textContent = '成本统计（已买 ' + st.boughtCount + ' 笔）';
+      left.appendChild(tt);
+      if (state.purchases.length) {
+        const clr = doc.createElement('button');
+        clr.type = 'button';
+        clr.className = 'mw-nm-lochist-btn';
+        clr.setAttribute('data-act', 'clearPurchases');
+        clr.title = '清空所有买到 / 没买到标记与买入记录（不影响推送历史）';
+        clr.textContent = '清空记录';
+        acts.appendChild(clr);
+      }
+      acts.appendChild(makeLocCloseBtn());
+      const sbody = doc.createElement('div');
+      sbody.className = 'mw-nm-locbody mw-nm-stats';
+      fillStatsBody(sbody, st, doc);
+      box.appendChild(sbody);
+      return;
+    }
 
     if (mode === 'history') {
       locPopRecs = [];
@@ -3139,13 +3789,14 @@
 
   // 创建弹窗遮罩并画内容（先关掉已打开的弹窗）
   function openLocPopBox(mode, recs, fromHistory) {
+    stopRingRepeat();
     closeLocationPop();
     const doc = document;
     const ov = doc.createElement('div');
     ov.id = 'mw-nm-locpop';
     ov.setAttribute('role', 'dialog');
     ov.setAttribute('aria-modal', 'true');
-    ov.setAttribute('aria-label', mode === 'history' ? '推送历史' : '新上架位置');
+    ov.setAttribute('aria-label', mode === 'history' ? '推送历史' : mode === 'stats' ? '成本统计' : '新上架位置');
     const box = doc.createElement('div');
     box.className = 'mw-nm-locbox';
     ov.appendChild(box);
@@ -3164,13 +3815,27 @@
         if (rec) drawLocPop('detail', [rec], true);
       }
       else if (act === 'clearHistory') { clearHistory(); drawLocPop('history', [], false); }
+      else if (act === 'clearPurchases') { clearPurchases(); }
+      else if (act === 'markBuy' || act === 'markMiss' || act === 'markEdit' || act === 'markCancel' || act === 'markUndo' || act === 'markSave') {
+        handlePurchaseAction(act, b);
+      }
     });
     doc.body.appendChild(ov);
     locPopEl = ov;
-    locPopKeyHandler = function (ev) { if (ev.key === 'Escape') closeLocationPop(); };
+    locPopKeyHandler = function (ev) {
+      if (ev.key !== 'Escape') return;
+      if (markEdit) { ev.preventDefault(); ev.stopPropagation(); markEdit = null; refreshPurchaseUI(); return; }
+      closeLocationPop();
+    };
     doc.addEventListener('keydown', locPopKeyHandler, true);
     drawLocPop(mode, recs || [], !!fromHistory);
     return true;
+  }
+
+  // 打开成本统计弹窗（面板「成本统计」按钮）
+  function openStatsPop() {
+    markEdit = null;
+    return openLocPopBox('stats', [], false);
   }
 
   // 打开位置大图弹窗（单条或合并多条）；点击浏览器通知 / 面板位置卡片都走这里
@@ -3871,6 +4536,8 @@
       '#mw-nm-panel .mw-nm-snd.off{color:rgba(255,255,255,.4)}',
       '#mw-nm-panel .mw-nm-snd.off .mw-nm-snd-wave{display:none}',
       '#mw-nm-panel .mw-nm-snd.off .mw-nm-snd-slash{display:inline}',
+      '#mw-nm-panel .mw-nm-snd.ringing{color:var(--mw-nm-acc-ink);border-color:rgba(var(--mw-nm-acc-rgb),.75);background:rgba(var(--mw-nm-acc-rgb),.2);animation:mw-nm-ring-pulse .9s ease-in-out infinite}',
+      '@keyframes mw-nm-ring-pulse{0%,100%{box-shadow:0 0 0 0 rgba(var(--mw-nm-acc-rgb),.55)}50%{box-shadow:0 0 0 5px rgba(var(--mw-nm-acc-rgb),0)}}',
       '#mw-nm-panel .mw-nm-theme-pop{position:absolute;top:44px;right:10px;z-index:20;width:236px;padding:12px 12px 10px;border-radius:10px;background:rgb(var(--mw-nm-bg-rgb));border:1px solid rgba(255,255,255,.14);box-shadow:0 0 0 .5px rgba(0,0,0,.5),0 16px 40px rgba(0,0,0,.5),inset 0 1px 0 rgba(255,255,255,.08)}',
       '#mw-nm-panel .mw-nm-theme-pop[hidden]{display:none!important}',
       '#mw-nm-panel .mw-nm-theme-tt{display:flex;align-items:baseline;justify-content:space-between;gap:8px;margin-bottom:10px;font-size:12.5px;font-weight:600;color:rgba(255,255,255,.92)}',
@@ -3886,10 +4553,8 @@
       '#mw-nm-panel .mw-nm-theme-custom input[type="color"]::-webkit-color-swatch{border:0;border-radius:4px}',
       '#mw-nm-panel .mw-nm-theme-custom button{appearance:none;-webkit-appearance:none;height:22px;border:1px solid rgba(255,255,255,.14);background:rgba(255,255,255,.1);color:rgba(255,255,255,.86);font:500 11px/1 -apple-system,BlinkMacSystemFont,sans-serif;padding:0 8px;border-radius:5px;cursor:pointer}',
       '#mw-nm-panel .mw-nm-theme-custom button:hover{background:rgba(255,255,255,.16);color:#fff}',
-      '#mw-nm-panel .mw-nm-body{flex:1 1 auto;min-height:0;overflow:auto;padding:12px 16px 16px}',
-      '#mw-nm-panel .mw-nm-col{display:flex;flex-direction:column;min-width:0}',
-      '#mw-nm-panel .mw-nm-status .mw-nm-grid{margin-bottom:8px}',
-      '#mw-nm-panel .mw-nm-status .mw-nm-grid:last-child{margin-bottom:12px}',
+      '#mw-nm-panel .mw-nm-body{flex:1 1 auto;min-height:0;overflow:auto;padding:12px 14px 12px;display:flex;flex-direction:column;gap:10px}',
+      '#mw-nm-panel:not([data-geom]) .mw-nm-body{min-height:280px}',
       '#mw-nm-panel .mw-nm-grid{display:grid;grid-template-columns:78px minmax(0,1fr);row-gap:0;column-gap:10px;margin-bottom:12px;padding:4px 10px;border-radius:10px;background:rgba(255,255,255,.05);border:1px solid rgba(255,255,255,.07);font-size:12.5px}',
       '#mw-nm-panel .mw-nm-grid > *{min-height:27px;display:flex;align-items:center;box-shadow:inset 0 -1px 0 rgba(255,255,255,.06)}',
       '#mw-nm-panel .mw-nm-grid > :nth-last-child(-n+2){box-shadow:none}',
@@ -3908,24 +4573,6 @@
       '#mw-nm-panel .mw-nm-tabs-act button:hover{background:rgba(255,255,255,.1);color:#fff}',
       '#mw-nm-panel .mw-nm-tabs-act button:active{background:rgba(255,255,255,.16)}',
       '#mw-nm-panel .mw-nm-tabs{display:flex;flex-direction:column;gap:5px;margin:0 0 6px;padding-right:2px;overflow:visible}',
-      '#mw-nm-panel[data-cols="2"] .mw-nm-body{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,300px);grid-template-areas:"colL colR" "colM colM";gap:12px 14px;align-items:start;align-content:start}',
-      '#mw-nm-panel[data-cols="2"] .mw-nm-colL{grid-area:colL}',
-      '#mw-nm-panel[data-cols="2"] .mw-nm-colM{grid-area:colM}',
-      '#mw-nm-panel[data-cols="2"] .mw-nm-colR{grid-area:colR}',
-      '#mw-nm-panel[data-cols="2"] .mw-nm-locs{margin-bottom:0}',
-      '#mw-nm-panel[data-cols="1"] .mw-nm-body{display:flex;flex-direction:column}',
-      '#mw-nm-panel[data-cols="3"][data-locs="0"] .mw-nm-body{grid-template-columns:228px minmax(0,1fr)}',
-      '#mw-nm-panel[data-cols="3"][data-locs="0"] .mw-nm-colR{display:none}',
-      '#mw-nm-panel[data-cols="2"][data-locs="0"] .mw-nm-body{grid-template-columns:minmax(0,1fr);grid-template-areas:"colL" "colM"}',
-      '#mw-nm-panel[data-cols="2"][data-locs="0"] .mw-nm-colR{display:none}',
-      '#mw-nm-panel[data-cols="3"] .mw-nm-body{display:grid;grid-template-columns:228px minmax(0,1fr) 288px;gap:0 14px;align-items:start;align-content:start}',
-      '#mw-nm-panel[data-cols="3"] .mw-nm-colL .mw-nm-grid{grid-template-columns:70px minmax(0,1fr);column-gap:8px;padding:4px 9px}',
-      '#mw-nm-panel[data-cols="3"] .mw-nm-colL .mw-nm-grid b{display:block;line-height:27px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}',
-      '#mw-nm-panel[data-cols="3"] .mw-nm-status .mw-nm-grid:last-child{margin-bottom:10px}',
-      '#mw-nm-panel[data-cols="3"] .mw-nm-btns{flex-direction:column;flex-wrap:nowrap;gap:6px}',
-      '#mw-nm-panel[data-cols="3"] .mw-nm-btns .mw-nm-btn{width:100%;flex:0 0 auto}',
-      '#mw-nm-panel[data-cols="3"] .mw-nm-locs{margin-bottom:0}',
-      '#mw-nm-panel[data-cols="3"] .mw-nm-locs-list{max-height:clamp(200px,calc(100vh - 340px),520px)}',
       '#mw-nm-panel .mw-nm-manuals{display:flex;flex-direction:column;gap:5px;margin:0 0 10px;max-height:190px;overflow:auto;padding-right:2px}',
       '#mw-nm-panel .mw-nm-manuals[hidden]{display:none!important}',
       '#mw-nm-panel .mw-nm-perrow{padding:6px 7px;border-radius:8px;border:1px solid rgba(255,255,255,.07);background:rgba(255,255,255,.05);font-size:12.5px;line-height:1.35;color:#f5f5f7}',
@@ -3957,11 +4604,7 @@
       '#mw-nm-panel .mw-nm-itemfilter input:focus{border-color:rgba(var(--mw-nm-acc-rgb),.85);background:rgba(0,0,0,.26);box-shadow:0 0 0 2.5px rgba(var(--mw-nm-acc-rgb),.28)}',
       '#mw-nm-panel .mw-nm-rm{appearance:none;-webkit-appearance:none;display:flex;align-items:center;justify-content:center;width:18px;height:18px;border:0;background:transparent;color:rgba(235,235,245,.48);font:500 14px/1 -apple-system,BlinkMacSystemFont,sans-serif;cursor:pointer;padding:0;border-radius:50%;flex:0 0 auto}',
       '#mw-nm-panel .mw-nm-rm:hover{color:#fff;background:rgba(255,255,255,.16)}',
-      '#mw-nm-panel .mw-nm-watch{margin:0 0 10px}',
-      '#mw-nm-panel .mw-nm-watch-head{display:flex;align-items:center;justify-content:space-between;gap:8px;margin:0 0 7px;padding:0 2px;color:rgba(235,235,245,.52);font-size:11.5px;font-weight:600;letter-spacing:.01em}',
-      '#mw-nm-panel .mw-nm-watch-edit{appearance:none;-webkit-appearance:none;height:22px;border:1px solid rgba(255,255,255,.13);background:rgba(255,255,255,.1);color:rgba(255,255,255,.84);font:500 11px/1 -apple-system,BlinkMacSystemFont,"SF Pro Text",sans-serif;padding:0 8px;border-radius:5px;cursor:pointer}',
-      '#mw-nm-panel .mw-nm-watch-edit:hover{background:rgba(255,255,255,.16);color:#fff}',
-      '#mw-nm-panel .mw-nm-watch-list{display:flex;flex-direction:column;gap:5px;max-height:clamp(150px,calc(100vh - 380px),380px);overflow:auto;padding-right:2px}',
+      '#mw-nm-panel .mw-nm-watch-list{display:flex;flex-direction:column;gap:5px;padding-right:2px}',
       '#mw-nm-panel .mw-nm-watch-item{display:flex;align-items:center;gap:7px;padding:6px 9px;border-radius:8px;border:1px solid rgba(255,255,255,.07);background:rgba(255,255,255,.05);font-size:12.5px;min-width:0}',
       '#mw-nm-panel .mw-nm-watch-item .mw-nm-pername{font-weight:600;flex:0 1 auto;max-width:46%}',
       '#mw-nm-panel .mw-nm-watch-cond{margin-left:auto;min-width:0;font-size:11px;color:rgba(235,235,245,.55);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;text-align:right}',
@@ -3971,8 +4614,9 @@
       '#mw-nm-panel .mw-nm-add input::placeholder{color:rgba(235,235,245,.38)}',
       '#mw-nm-panel .mw-nm-add input:focus{border-color:rgba(var(--mw-nm-acc-rgb),.8);box-shadow:0 0 0 3px rgba(var(--mw-nm-acc-rgb),.28)}',
       '#mw-nm-panel .mw-nm-add .mw-nm-btn{height:28px;padding:0 12px;font-size:12.5px;flex:0 0 auto}',
-      '#mw-nm-panel .mw-nm-msg{font-size:12px;line-height:1.5;color:rgba(235,235,245,.74);background:rgba(255,255,255,.05);border:1px solid rgba(255,255,255,.06);border-radius:8px;padding:8px 10px;margin-bottom:10px;max-height:120px;overflow:auto;word-break:break-word}',
-      '#mw-nm-panel .mw-nm-btns{display:flex;gap:8px;flex-wrap:wrap}',
+      '#mw-nm-panel .mw-nm-msg{font-size:12.5px;line-height:1.55;color:rgba(235,235,245,.82);background:rgba(255,255,255,.05);border:1px solid rgba(255,255,255,.07);border-left:3px solid rgba(var(--mw-nm-acc-rgb),.6);border-radius:8px;padding:8px 10px;max-height:132px;overflow:auto;word-break:break-word}',
+      '#mw-nm-panel .mw-nm-msg:empty{display:none}',
+      '#mw-nm-panel .mw-nm-btns{display:flex;align-items:center;gap:8px;flex-wrap:wrap;flex:0 0 auto;padding:10px 14px 12px;border-top:1px solid rgba(255,255,255,.08);background:linear-gradient(180deg,rgba(255,255,255,.025),rgba(0,0,0,.06))}',
       '#mw-nm-panel .mw-nm-btn{appearance:none;-webkit-appearance:none;display:inline-flex;align-items:center;justify-content:center;height:28px;border:1px solid rgba(255,255,255,.13);background:rgba(255,255,255,.1);box-shadow:0 1px 1px rgba(0,0,0,.18),inset 0 1px 0 rgba(255,255,255,.08);color:rgba(255,255,255,.92);font:500 13px/1 -apple-system,BlinkMacSystemFont,"SF Pro Text",sans-serif;padding:0 12px;border-radius:6px;cursor:pointer;white-space:nowrap}',
       '#mw-nm-panel .mw-nm-btn:hover{background:rgba(255,255,255,.15)}',
       '#mw-nm-panel .mw-nm-btn:active{background:rgba(255,255,255,.07)}',
@@ -3982,6 +4626,7 @@
       '#mw-nm-panel .mw-nm-btn.primary:hover{filter:brightness(1.06);background:linear-gradient(180deg,var(--mw-nm-acc-hi),var(--mw-nm-acc))}',
       '#mw-nm-panel .mw-nm-btn.stop{flex:1 1 auto;background:rgba(255,69,58,.16);color:#ff6961;border-color:rgba(255,69,58,.38);box-shadow:none}',
       '#mw-nm-panel .mw-nm-btn.stop:hover{background:rgba(255,69,58,.24)}',
+      '#mw-nm-panel .mw-nm-btns .mw-nm-btn.primary,#mw-nm-panel .mw-nm-btns .mw-nm-btn.stop{flex:0 0 auto;min-width:112px;margin-right:auto}',
       '#mw-nm-panel .mw-nm-set{position:absolute;left:0;right:0;top:40px;bottom:0;z-index:18;display:flex;flex-direction:column;background:rgb(var(--mw-nm-bg-rgb));border-radius:0 0 12px 12px}',
       '#mw-nm-panel .mw-nm-set[hidden]{display:none!important}',
       '#mw-nm-panel .mw-nm-set-head{display:flex;align-items:center;gap:8px;flex:0 0 auto;padding:12px 16px 9px}',
@@ -3994,6 +4639,7 @@
       '#mw-nm-panel[data-cols="1"] .mw-nm-set-grid{grid-template-columns:minmax(0,1fr)}',
       '#mw-nm-panel .mw-nm-set-left,#mw-nm-panel .mw-nm-set-right{display:flex;flex-direction:column;gap:12px;min-width:0}',
       '#mw-nm-panel .mw-nm-set-card{padding:10px 12px 11px;border-radius:10px;background:rgba(255,255,255,.05);border:1px solid rgba(255,255,255,.07);min-width:0}',
+      '#mw-nm-panel .mw-nm-set-card .mw-nm-grid{margin-bottom:0;padding:2px 10px;background:transparent;border:0}',
       '#mw-nm-panel .mw-nm-set-card .mw-nm-tabs-head{margin-bottom:8px;padding:0}',
       '#mw-nm-panel .mw-nm-set-tt{display:flex;align-items:center;justify-content:space-between;gap:8px;margin:0 0 8px;font-size:11.5px;font-weight:600;letter-spacing:.01em;color:rgba(235,235,245,.58)}',
       '#mw-nm-panel .mw-nm-set-row{display:flex;align-items:center;justify-content:space-between;gap:10px;min-height:32px;box-shadow:inset 0 -1px 0 rgba(255,255,255,.06)}',
@@ -4029,7 +4675,7 @@
       '#mw-nm-fab .mw-nm-fab-badge{font-style:normal;font-weight:700;font-size:11px;line-height:1;background:var(--mw-nm-acc);color:var(--mw-nm-acc-on);border-radius:999px;padding:2px 6px}',
       '#mw-nm-fab .mw-nm-fab-badge[hidden]{display:none!important}',
       '@keyframes mw-nm-ping{to{transform:scale(2.6);opacity:0}}',
-      '#mw-nm-panel .mw-nm-locs{margin:0 0 10px}',
+      '#mw-nm-panel .mw-nm-locs{margin:0}',
       '#mw-nm-panel .mw-nm-locs[hidden]{display:none!important}',
       '#mw-nm-panel .mw-nm-locs-head{display:flex;align-items:center;justify-content:space-between;gap:8px;margin:0 0 7px;padding:0 2px;color:rgba(235,235,245,.52);font-size:11.5px;font-weight:600;letter-spacing:.01em}',
       '#mw-nm-panel .mw-nm-locs-head b{font-weight:600;color:rgba(235,235,245,.52)}',
@@ -4037,7 +4683,10 @@
       '#mw-nm-panel .mw-nm-locs-head button:hover{background:rgba(255,255,255,.16);color:#fff}',
       '#mw-nm-panel .mw-nm-locs-head button[hidden]{display:none!important}',
       '#mw-nm-panel .mw-nm-locs-acts{display:flex;align-items:center;gap:5px}',
-      '#mw-nm-panel .mw-nm-locs-list{display:flex;flex-direction:column;gap:6px;max-height:200px;overflow:auto}',
+      '#mw-nm-panel .mw-nm-locs-list{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,360px),1fr));gap:8px;align-items:start}',
+      '#mw-nm-panel .mw-nm-feed-empty{display:flex;align-items:center;justify-content:center;min-height:92px;padding:16px 14px;border:1px dashed rgba(255,255,255,.14);border-radius:10px;background:rgba(255,255,255,.03);color:rgba(235,235,245,.56);font-size:12.5px;line-height:1.6;text-align:center}',
+      '#mw-nm-panel .mw-nm-feed-empty[hidden]{display:none!important}',
+      '#mw-nm-panel .mw-nm-loccard-wrap{display:flex;flex-direction:column;gap:4px;min-width:0}',
       '#mw-nm-panel .mw-nm-loccard{appearance:none;-webkit-appearance:none;display:flex;align-items:stretch;gap:8px;width:100%;padding:6px;border-radius:8px;border:1px solid rgba(255,255,255,.08);background:rgba(255,255,255,.05);color:#f5f5f7;font:inherit;text-align:left;cursor:pointer}',
       '#mw-nm-panel .mw-nm-loccard:hover{border-color:rgba(var(--mw-nm-acc-rgb),.55);background:rgba(var(--mw-nm-acc-rgb),.08)}',
       '#mw-nm-panel .mw-nm-loccard:focus-visible{outline:2px solid rgba(var(--mw-nm-acc-rgb),.7);outline-offset:1px}',
@@ -4054,6 +4703,28 @@
       '#mw-nm-panel .mw-nm-locitem,#mw-nm-panel .mw-nm-locwhere{font-size:11.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}',
       '#mw-nm-panel .mw-nm-locitem{color:var(--mw-nm-acc-ink)}',
       '#mw-nm-panel .mw-nm-locwhere{color:rgba(235,235,245,.58)}',
+      // 买入标记按钮组（面板位置卡片 / 历史行 / 大图卡片 / 成本统计行共用外观）
+      '#mw-nm-panel .mw-nm-marks,#mw-nm-locpop .mw-nm-marks{display:flex;align-items:center;flex-wrap:wrap;gap:4px;min-width:0}',
+      '#mw-nm-panel .mw-nm-marks{padding:0 2px}',
+      '#mw-nm-locpop .mw-nm-marks.big{margin-top:6px}',
+      '#mw-nm-panel .mw-nm-markbtn,#mw-nm-locpop .mw-nm-markbtn{appearance:none;-webkit-appearance:none;display:inline-flex;align-items:center;justify-content:center;height:21px;padding:0 8px;border-radius:5px;border:1px solid rgba(255,255,255,.14);background:rgba(255,255,255,.09);color:rgba(255,255,255,.88);font:600 10.5px/1 -apple-system,BlinkMacSystemFont,"SF Pro Text","PingFang SC",sans-serif;cursor:pointer;white-space:nowrap}',
+      '#mw-nm-panel .mw-nm-markbtn:hover,#mw-nm-locpop .mw-nm-markbtn:hover{background:rgba(255,255,255,.16);color:#fff}',
+      '#mw-nm-panel .mw-nm-markbtn.buy,#mw-nm-locpop .mw-nm-markbtn.buy{color:#6fe39a;border-color:rgba(48,209,88,.42);background:rgba(48,209,88,.13)}',
+      '#mw-nm-panel .mw-nm-markbtn.buy:hover,#mw-nm-locpop .mw-nm-markbtn.buy:hover{background:rgba(48,209,88,.24);color:#a6f3c1}',
+      '#mw-nm-panel .mw-nm-markbtn.miss,#mw-nm-locpop .mw-nm-markbtn.miss{color:#ff9a94;border-color:rgba(255,69,58,.34);background:rgba(255,69,58,.1)}',
+      '#mw-nm-panel .mw-nm-markbtn.miss:hover,#mw-nm-locpop .mw-nm-markbtn.miss:hover{background:rgba(255,69,58,.2);color:#ffc2bd}',
+      '#mw-nm-panel .mw-nm-markbtn.ghost,#mw-nm-locpop .mw-nm-markbtn.ghost{background:transparent;border-color:rgba(255,255,255,.12);color:rgba(235,235,245,.58)}',
+      '#mw-nm-panel .mw-nm-markbtn.ghost:hover,#mw-nm-locpop .mw-nm-markbtn.ghost:hover{background:rgba(255,255,255,.1);color:#fff}',
+      '#mw-nm-panel .mw-nm-marktag,#mw-nm-locpop .mw-nm-marktag{display:inline-flex;align-items:center;height:21px;padding:0 7px;border-radius:5px;font:600 10.5px/1 -apple-system,BlinkMacSystemFont,"SF Pro Text","PingFang SC",sans-serif;white-space:nowrap;max-width:100%;overflow:hidden;text-overflow:ellipsis}',
+      '#mw-nm-panel .mw-nm-marktag.bought,#mw-nm-locpop .mw-nm-marktag.bought{color:#6fe39a;background:rgba(48,209,88,.13);border:1px solid rgba(48,209,88,.3)}',
+      '#mw-nm-panel .mw-nm-marktag.missed,#mw-nm-locpop .mw-nm-marktag.missed{color:rgba(235,235,245,.66);background:rgba(255,255,255,.07);border:1px solid rgba(255,255,255,.1)}',
+      '#mw-nm-panel .mw-nm-mark-lbl,#mw-nm-locpop .mw-nm-mark-lbl{font-size:10.5px;color:rgba(235,235,245,.56);white-space:nowrap}',
+      '#mw-nm-panel .mw-nm-mark-x,#mw-nm-locpop .mw-nm-mark-x{font-size:10.5px;color:rgba(235,235,245,.5)}',
+      '#mw-nm-panel .mw-nm-mark-total,#mw-nm-locpop .mw-nm-mark-total{font-size:11px;font-weight:700;color:var(--mw-nm-acc-ink);white-space:nowrap;font-variant-numeric:tabular-nums}',
+      '#mw-nm-panel .mw-nm-mark-in,#mw-nm-locpop .mw-nm-mark-in{height:22px;padding:0 5px;border-radius:5px;border:1px solid rgba(255,255,255,.14);background:rgba(0,0,0,.24);color:#f5f5f7;font:600 11px/1 -apple-system,BlinkMacSystemFont,"SF Pro Text",sans-serif;text-align:right;outline:none;box-shadow:inset 0 1px 1px rgba(0,0,0,.18)}',
+      '#mw-nm-panel .mw-nm-mark-in.price,#mw-nm-locpop .mw-nm-mark-in.price{width:56px}',
+      '#mw-nm-panel .mw-nm-mark-in.qty,#mw-nm-locpop .mw-nm-mark-in.qty{width:42px}',
+      '#mw-nm-panel .mw-nm-mark-in:focus,#mw-nm-locpop .mw-nm-mark-in:focus{border-color:rgba(var(--mw-nm-acc-rgb),.85);box-shadow:0 0 0 2.5px rgba(var(--mw-nm-acc-rgb),.28)}',
       '#mw-nm-locpop{position:fixed;inset:0;z-index:100000;display:flex;align-items:center;justify-content:center;padding:16px;background:rgba(0,0,0,.48);font-family:-apple-system,BlinkMacSystemFont,"SF Pro Text","SF Pro Display","PingFang SC","Helvetica Neue",Arial,sans-serif;-webkit-font-smoothing:antialiased;color:#f5f5f7;text-align:left}',
       '#mw-nm-locpop *{box-sizing:border-box}',
       '#mw-nm-locpop .mw-nm-locbox{width:min(640px,calc(100vw - 24px));max-height:calc(100vh - 24px);overflow:auto;padding:14px 16px 16px;border-radius:12px;background:rgb(var(--mw-nm-bg-rgb));border:1px solid rgba(var(--mw-nm-acc-rgb),.42);box-shadow:0 0 0 .5px rgba(0,0,0,.55),0 28px 64px rgba(0,0,0,.6),0 6px 18px rgba(0,0,0,.35),inset 0 1px 0 rgba(255,255,255,.1)}',
@@ -4086,9 +4757,11 @@
       '#mw-nm-locpop .mw-nm-lochist-btn:hover{background:rgba(255,255,255,.16);color:#fff}',
       '#mw-nm-locpop .mw-nm-locback{padding:0 8px}',
       '#mw-nm-locpop .mw-nm-lochist{max-height:min(62vh,520px);overflow:auto;gap:6px}',
-      '#mw-nm-locpop .mw-nm-histrow{appearance:none;-webkit-appearance:none;display:flex;align-items:center;gap:10px;width:100%;padding:8px 9px;border-radius:8px;border:1px solid rgba(255,255,255,.07);background:rgba(255,255,255,.05);color:#f5f5f7;font:inherit;text-align:left;cursor:pointer}',
+      '#mw-nm-locpop .mw-nm-histrow{display:flex;align-items:center;gap:8px;width:100%;padding:7px 9px;border-radius:8px;border:1px solid rgba(255,255,255,.07);background:rgba(255,255,255,.05);color:#f5f5f7;font:inherit;text-align:left}',
       '#mw-nm-locpop .mw-nm-histrow:hover{border-color:rgba(var(--mw-nm-acc-rgb),.5);background:rgba(var(--mw-nm-acc-rgb),.09)}',
-      '#mw-nm-locpop .mw-nm-histrow:focus-visible{outline:2px solid rgba(var(--mw-nm-acc-rgb),.7);outline-offset:1px}',
+      '#mw-nm-locpop .mw-nm-histmain{appearance:none;-webkit-appearance:none;display:flex;align-items:center;gap:10px;flex:1 1 auto;min-width:0;padding:0;border:0;background:transparent;color:inherit;font:inherit;text-align:left;cursor:pointer}',
+      '#mw-nm-locpop .mw-nm-histmain:focus-visible{outline:2px solid rgba(var(--mw-nm-acc-rgb),.7);outline-offset:2px;border-radius:4px}',
+      '#mw-nm-locpop .mw-nm-histrow .mw-nm-marks{flex:0 0 auto;justify-content:flex-end;max-width:56%}',
       '#mw-nm-locpop .mw-nm-hist-time{flex:0 0 76px;font-size:11px;font-weight:500;color:rgba(235,235,245,.58);white-space:nowrap;font-variant-numeric:tabular-nums}',
       '#mw-nm-locpop .mw-nm-hist-main{display:flex;flex-direction:column;gap:1px;min-width:0;flex:1 1 auto}',
       '#mw-nm-locpop .mw-nm-hist-seller{font-size:13px;font-weight:600;color:#fff;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}',
@@ -4096,6 +4769,25 @@
       '#mw-nm-locpop .mw-nm-hist-where{font-size:11.5px;color:rgba(235,235,245,.62);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}',
       '#mw-nm-locpop .mw-nm-hist-go{flex:0 0 auto;font-size:11.5px;font-weight:600;color:var(--mw-nm-acc);white-space:nowrap}',
       '#mw-nm-locpop .mw-nm-locempty{padding:22px 12px;border:1px dashed rgba(255,255,255,.18);border-radius:10px;background:rgba(255,255,255,.04);color:rgba(235,235,245,.62);font-size:12px;line-height:1.6;text-align:center}',
+      // 成本统计弹窗
+      '#mw-nm-locpop .mw-nm-stats{max-height:min(68vh,560px);overflow:auto;gap:8px}',
+      '#mw-nm-locpop .mw-nm-stat-cards{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:6px}',
+      '#mw-nm-locpop .mw-nm-stat-card{display:flex;flex-direction:column;gap:3px;padding:7px 9px;border-radius:8px;border:1px solid rgba(255,255,255,.08);background:rgba(255,255,255,.05);min-width:0}',
+      '#mw-nm-locpop .mw-nm-stat-card span{font-size:10.5px;color:rgba(235,235,245,.56);white-space:nowrap}',
+      '#mw-nm-locpop .mw-nm-stat-card b{font-size:15px;font-weight:700;color:var(--mw-nm-acc-ink);font-variant-numeric:tabular-nums;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}',
+      '#mw-nm-locpop .mw-nm-stat-sec{margin-top:2px;padding:0 2px;font-size:11px;font-weight:600;letter-spacing:.01em;color:rgba(235,235,245,.52)}',
+      '#mw-nm-locpop .mw-nm-stat-items{display:flex;flex-direction:column;gap:4px}',
+      '#mw-nm-locpop .mw-nm-stat-item{display:flex;align-items:center;gap:8px;padding:6px 9px;border-radius:7px;border:1px solid rgba(255,255,255,.07);background:rgba(255,255,255,.04);font-size:12px;min-width:0}',
+      '#mw-nm-locpop .mw-nm-stat-name{flex:0 1 auto;max-width:40%;font-weight:600;color:#fff;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}',
+      '#mw-nm-locpop .mw-nm-stat-meta{flex:1 1 auto;min-width:0;font-size:11px;color:rgba(235,235,245,.58);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}',
+      '#mw-nm-locpop .mw-nm-stat-cost{flex:0 0 auto;font-size:12px;font-weight:700;color:var(--mw-nm-acc-ink);white-space:nowrap;font-variant-numeric:tabular-nums}',
+      '#mw-nm-locpop .mw-nm-stat-list{display:flex;flex-direction:column;gap:5px}',
+      '#mw-nm-locpop .mw-nm-stat-row{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:6px 9px;border-radius:7px;border:1px solid rgba(255,255,255,.07);background:rgba(255,255,255,.04);min-width:0}',
+      '#mw-nm-locpop .mw-nm-stat-rowmain{display:flex;flex-direction:column;gap:1px;min-width:0;flex:1 1 auto}',
+      '#mw-nm-locpop .mw-nm-stat-rowmain b{font-size:12.5px;font-weight:600;color:#fff;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}',
+      '#mw-nm-locpop .mw-nm-stat-rowmain span{font-size:11px;color:rgba(235,235,245,.58);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}',
+      '#mw-nm-locpop .mw-nm-stat-row .mw-nm-marks{flex:0 0 auto;justify-content:flex-end;max-width:64%}',
+      '#mw-nm-locpop .mw-nm-stat-tip{margin-top:2px;font-size:10.5px;line-height:1.5;color:rgba(235,235,245,.42)}',
       '#tbl .tr.mw-nm-new{background:linear-gradient(90deg,rgba(var(--mw-nm-acc-rgb),.16),rgba(var(--mw-nm-acc-rgb),0) 72%)!important;box-shadow:inset 3px 0 0 var(--mw-nm-acc)}',
       // 最近成交标题右上角「合适的买入价」（侧栏 .hp-h + 详情 #pSales .ch）：买入上限 + 捡漏价 + 走低/空间不足标记
       '.mw-nm-buy{display:flex;flex-direction:column;align-items:flex-end;justify-content:center;gap:1px;min-width:100px;padding:5px 10px 5px 11px;border-radius:10px;background:linear-gradient(135deg,rgba(255,198,92,.17),rgba(255,198,92,.07));box-shadow:inset 0 0 0 1px rgba(255,198,92,.4),0 1px 2px rgba(0,0,0,.16);line-height:1.15;white-space:nowrap;text-align:right;flex:0 0 auto;font-family:var(--ui,-apple-system,BlinkMacSystemFont,"SF Pro Text","PingFang SC","Helvetica Neue",Arial,sans-serif);cursor:help}',
@@ -4148,11 +4840,11 @@
     return Math.max(CFG.panelMinWidth, Math.min(Math.round(w), maxW));
   }
 
-  // 宽度足够时切成三栏工作台（>=920）或两栏（>=700），太窄时回到上下单栏
+  // 宽度足够时设置页用双栏（>=700），太窄时单栏；主视图通知卡片由 CSS 按宽度自动分列
   function applyPanelCols() {
     if (!panel) return;
     const w = panelEffectiveWidth();
-    panel.setAttribute('data-cols', w >= CFG.panelThreeColMin ? '3' : (w >= CFG.panelTwoColMin ? '2' : '1'));
+    panel.setAttribute('data-cols', w >= CFG.panelTwoColMin ? '2' : '1');
   }
 
   // 把记住的位置/大小应用到面板上（panelGeom 为空 = 默认右下角、宽度用 CSS 默认值、高度自适应）
@@ -4165,6 +4857,7 @@
       panel.style.bottom = '';
       panel.style.width = '';
       panel.style.height = '';
+      panel.removeAttribute('data-geom');
       applyPanelCols();
       return;
     }
@@ -4175,6 +4868,7 @@
     panel.style.bottom = 'auto';
     panel.style.width = panelGeom.width + 'px';
     panel.style.height = panelGeom.height + 'px';
+    panel.setAttribute('data-geom', '1');
     applyPanelCols();
   }
 
@@ -4541,7 +5235,16 @@
       locsBox.hidden = !alerts.length && !hist.length;
       panel.setAttribute('data-locs', locsBox.hidden ? '0' : '1');
       const lh = q('locsHead');
-      if (lh) lh.textContent = alerts.length ? ('新上架位置（' + alerts.length + '）') : '新上架位置';
+      if (lh) lh.textContent = alerts.length ? ('新上架通知（' + alerts.length + '）') : '新上架通知';
+      const emptyEl = q('feedEmpty');
+      if (emptyEl) {
+        emptyEl.hidden = alerts.length > 0;
+        if (!alerts.length) {
+          emptyEl.textContent = state.enabled
+            ? (hist.length ? '最近没有新上架通知。点上方「推送历史」可以回看之前推送过的记录。' : '监控中：还没有新上架通知，有新上架时会立刻显示在这里。')
+            : '还没有新上架通知。点击下方「开启监控」开始监控。';
+        }
+      }
       const hBtn = q('histBtn');
       if (hBtn) {
         hBtn.hidden = !hist.length;
@@ -4554,7 +5257,10 @@
         listEl.hidden = !alerts.length;
         if (alerts.length) {
           const sig = alerts.map(function (a) {
-            return [a.uid, a.seller, a.itemName, a.ch, a.room, a.x, a.y, a.unit, a.qty, a.priceText, a.qtyText].join(':');
+            const p = getPurchase(a.uid);
+            const pSig = p ? [p.status, p.buyPrice, p.buyQty, p.total].join('/') : '';
+            const editing = markEdit && markEdit.uid === a.uid ? 'e' : '';
+            return [a.uid, a.seller, a.itemName, a.ch, a.room, a.x, a.y, a.unit, a.qty, a.priceText, a.qtyText, pSig, editing].join(':');
           }).join('|');
           if (listEl.getAttribute('data-sig') !== sig) {
             listEl.setAttribute('data-sig', sig);
@@ -4568,6 +5274,13 @@
       }
     }
 
+    const sBtn = q('statsBtn');
+    if (sBtn) {
+      const boughtN = state.purchases.filter(function (p) { return p.status === 'bought'; }).length;
+      const missedN = state.purchases.length - boughtN;
+      sBtn.textContent = boughtN ? ('成本统计（' + boughtN + '）') : '成本统计';
+      sBtn.title = '已买 ' + boughtN + ' 笔' + (missedN ? '，没买到 ' + missedN + ' 笔' : '') + ' · 点开看成本统计';
+    }
     const badge = panel.querySelector('.mw-nm-sub');
     if (badge) badge.textContent = intervalBadge(state.intervalSec);
     syncSoundUI();
@@ -4793,7 +5506,8 @@
   }
 
   // 面板 HTML（标题栏可拖动移动面板，右下角可拖动调整大小）
-  // 主面板只显示状态 / 监控摘要 / 消息 / 新上架位置；检查间隔、数量下限、标签页条件、添加物品都收进「设置」页
+  // 主面板只展示通知：最新消息 + 新上架通知卡片流（物品、卖家、价格×数量、房间位置、买到/没买到标记）+ 底部操作栏；
+  // 运行状态、监控摘要、检查间隔、数量下限、标签页条件、添加物品都收进「设置」页
   function panelHTML() {
     return [
       '<div class="mw-nm-head" title="按住拖动可移动面板">',
@@ -4816,47 +5530,38 @@
       '  <div class="mw-nm-theme-custom"><label>自定义<input type="color" data-el="themeColor" value="#ffc65c" aria-label="自定义面板颜色"></label><button type="button" data-act="themeReset">恢复默认</button></div>',
       '</div>',
       '<div class="mw-nm-body">',
-      '  <div class="mw-nm-col mw-nm-colL">',
-      '    <div class="mw-nm-status">',
-      '      <div class="mw-nm-grid">',
-      '        <span>状态</span><b data-el="state">未开启</b>',
-      '        <span>当前在售</span><b data-el="count">—</b>',
-      '        <span>新上架累计</span><b data-el="found">0 条</b>',
-      '        <span>上次检查</span><b data-el="last">—</b>',
-      '        <span>下次检查</span><b data-el="next">—</b>',
-      '      </div>',
-      '      <div class="mw-nm-grid">',
-      '        <span>检查间隔</span><b data-el="intSum">30 秒</b>',
-      '        <span>数量 ≥</span><b data-el="qtySum">不限</b>',
-      '        <span>监控物品</span><b data-el="items">—</b>',
-      '      </div>',
-      '    </div>',
-      '    <div class="mw-nm-btns">',
-      '      <button type="button" class="mw-nm-btn primary" data-act="toggle">开启监控</button>',
-      '      <button type="button" class="mw-nm-btn" data-act="check" hidden>立即检查</button>',
-      '      <button type="button" class="mw-nm-btn" data-act="test">测试通知</button>',
-      '      <button type="button" class="mw-nm-btn mw-nm-setbtn" data-act="settings" title="打开设置：检查间隔、数量下限、监控的标签页与逐物品条件" aria-expanded="false"><svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true"><path d="M6.8 1.5h2.4l.35 1.75c.36.13.7.31 1.02.52l1.66-.66 1.2 2.08-1.3 1.2c.04.38.04.75 0 1.12l1.3 1.2-1.2 2.08-1.66-.66c-.32.21-.66.39-1.02.52l-.35 1.75H6.8l-.35-1.75a4.9 4.9 0 0 1-1.02-.52l-1.66.66-1.2-2.08 1.3-1.2a5.3 5.3 0 0 1 0-1.12l-1.3-1.2 1.2-2.08 1.66.66c.32-.21.66-.39 1.02-.52L6.8 1.5Z" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round"/><circle cx="8" cy="7.9" r="1.9" fill="none" stroke="currentColor" stroke-width="1.2"/></svg>设置</button>',
-      '    </div>',
+      '  <div class="mw-nm-msg" data-el="msg"></div>',
+      '  <div class="mw-nm-locs" data-el="locs" hidden>',
+      '    <div class="mw-nm-locs-head"><b data-el="locsHead">新上架通知</b><span class="mw-nm-locs-acts"><button type="button" data-el="histBtn" data-act="openHistory" title="查看所有被推送过的新上架通知（点开看房间位置图）" hidden>推送历史（0）</button><button type="button" data-el="clearLocsBtn" data-act="clearLocs" title="清空最近的通知卡片（推送历史保留）">清空</button></span></div>',
+      '    <div class="mw-nm-locs-list" data-el="locsList"></div>',
       '  </div>',
-      '  <div class="mw-nm-col mw-nm-colM">',
-      '    <div class="mw-nm-watch">',
-      '      <div class="mw-nm-watch-head"><span data-el="watchHead">监控的物品</span><button type="button" class="mw-nm-watch-edit" data-act="settings" title="打开设置修改监控的物品和条件" aria-expanded="false">修改</button></div>',
-      '      <div class="mw-nm-watch-list" data-el="watchList"></div>',
-      '    </div>',
-      '    <div class="mw-nm-msg" data-el="msg"></div>',
-      '  </div>',
-      '  <div class="mw-nm-col mw-nm-colR">',
-      '    <div class="mw-nm-locs" data-el="locs" hidden>',
-      '      <div class="mw-nm-locs-head"><b data-el="locsHead">新上架位置</b><span class="mw-nm-locs-acts"><button type="button" data-el="histBtn" data-act="openHistory" title="查看所有被推送过的新上架位置（点开看房间位置图）" hidden>推送历史（0）</button><button type="button" data-el="clearLocsBtn" data-act="clearLocs" title="清空最近的位置卡片（推送历史保留）">清空</button></span></div>',
-      '      <div class="mw-nm-locs-list" data-el="locsList"></div>',
-      '    </div>',
-      '  </div>',
+      '  <div class="mw-nm-feed-empty" data-el="feedEmpty">还没有新上架通知。点击下方「开启监控」开始监控。</div>',
+      '</div>',
+      '<div class="mw-nm-btns">',
+      '  <button type="button" class="mw-nm-btn primary" data-act="toggle">开启监控</button>',
+      '  <button type="button" class="mw-nm-btn" data-act="check" hidden>立即检查</button>',
+      '  <button type="button" class="mw-nm-btn" data-act="test">测试通知</button>',
+      '  <button type="button" class="mw-nm-btn" data-act="openStats" data-el="statsBtn" title="查看已买到记录与成本统计">成本统计</button>',
+      '  <button type="button" class="mw-nm-btn mw-nm-setbtn" data-act="settings" title="打开设置：运行状态、检查间隔、数量下限、监控的标签页与逐物品条件" aria-expanded="false"><svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true"><path d="M6.8 1.5h2.4l.35 1.75c.36.13.7.31 1.02.52l1.66-.66 1.2 2.08-1.3 1.2c.04.38.04.75 0 1.12l1.3 1.2-1.2 2.08-1.66-.66c-.32.21-.66.39-1.02.52l-.35 1.75H6.8l-.35-1.75a4.9 4.9 0 0 1-1.02-.52l-1.66.66-1.2-2.08 1.3-1.2a5.3 5.3 0 0 1 0-1.12l-1.3-1.2 1.2-2.08 1.66.66c.32-.21.66-.39 1.02-.52L6.8 1.5Z" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round"/><circle cx="8" cy="7.9" r="1.9" fill="none" stroke="currentColor" stroke-width="1.2"/></svg>设置</button>',
       '</div>',
       '<div class="mw-nm-set" data-el="setPage" hidden>',
       '  <div class="mw-nm-set-head"><b>设置</b><em>改好后点「保存」收起设置</em><button type="button" class="mw-nm-set-x" data-act="saveSettings" title="保存并收起设置（Esc）" aria-label="保存并关闭设置">×</button></div>',
       '  <div class="mw-nm-set-scroll">',
       '    <div class="mw-nm-set-grid">',
       '      <div class="mw-nm-set-left">',
+      '        <section class="mw-nm-set-card">',
+      '          <div class="mw-nm-set-tt">运行状态</div>',
+      '          <div class="mw-nm-grid">',
+      '            <span>状态</span><b data-el="state">未开启</b>',
+      '            <span>当前在售</span><b data-el="count">—</b>',
+      '            <span>新上架累计</span><b data-el="found">0 条</b>',
+      '            <span>上次检查</span><b data-el="last">—</b>',
+      '            <span>下次检查</span><b data-el="next">—</b>',
+      '            <span>检查间隔</span><b data-el="intSum">30 秒</b>',
+      '            <span>数量 ≥</span><b data-el="qtySum">不限</b>',
+      '            <span>监控物品</span><b data-el="items">—</b>',
+      '          </div>',
+      '        </section>',
       '        <section class="mw-nm-set-card">',
       '          <div class="mw-nm-set-tt">检查频率与数量</div>',
       '          <div class="mw-nm-set-row"><span>检查间隔</span><b class="mw-nm-int" data-el="intWrap"><input type="number" data-el="interval" min="5" max="3600" step="1" value="30" inputmode="numeric" aria-label="检查间隔（秒）"><i>秒</i></b></div>',
@@ -4882,6 +5587,10 @@
       '        </section>',
       '      </div>',
       '      <div class="mw-nm-set-right">',
+      '        <section class="mw-nm-set-card">',
+      '          <div class="mw-nm-set-tt"><span data-el="watchHead">监控的物品</span></div>',
+      '          <div class="mw-nm-watch-list" data-el="watchList"></div>',
+      '        </section>',
       '        <section class="mw-nm-set-card">',
       '          <div class="mw-nm-tabs-head"><span data-el="tabsHead">监控的标签页</span><span class="mw-nm-tabs-act"><button type="button" data-act="tabsAll">全选</button><button type="button" data-act="tabsNone">全不选</button></span></div>',
       '          <div class="mw-nm-tabs" data-el="tabs"></div>',
@@ -4944,6 +5653,10 @@
         if (rec) openLocationPop(rec);
       }
       else if (act === 'openHistory') { openHistoryPop(); }
+      else if (act === 'openStats') { openStatsPop(); }
+      else if (act === 'markBuy' || act === 'markMiss' || act === 'markEdit' || act === 'markCancel' || act === 'markUndo' || act === 'markSave') {
+        handlePurchaseAction(act, b);
+      }
       else if (act === 'clearLocs') { clearAlerts(); }
       else if (act === 'settings') { setSettingsOpen(true); }
       else if (act === 'saveSettings') { saveSettings(); }
@@ -5168,11 +5881,14 @@
     loadTheme();
     // 恢复通知提示音开关（默认开启）
     loadSound();
-    // 浏览器要求先有用户交互才允许播放声音：任意点按/按键后解锁 AudioContext
-    document.addEventListener('pointerdown', function () { if (state.soundOn) ensureAudio(); }, true);
-    document.addEventListener('keydown', function () { if (state.soundOn) ensureAudio(); }, true);
+    // 浏览器要求先有用户交互才允许播放声音：任意点按/按键后解锁 AudioContext，同时停止重复响铃
+    document.addEventListener('pointerdown', function () { stopRingRepeat(); if (state.soundOn) ensureAudio(); }, true);
+    document.addEventListener('keydown', function () { stopRingRepeat(); if (state.soundOn) ensureAudio(); }, true);
+    window.addEventListener('focus', function () { stopRingRepeat(); });
     // 恢复推送历史（被通知过的新上架位置）
     loadHistory();
+    // 恢复买入标记与成本记录（买到 / 没买到、实际买入价与数量）
+    loadPurchases();
     // 直接显示面板（不自动开启监控：只有上次开着监控时才会自动恢复）
     loadPanel();
     // 加载本地成交价历史（IndexedDB，失败自动退回 localStorage）并开始采集
@@ -5301,6 +6017,8 @@
     setSound: setSound,
     sound: function () { return state.soundOn; },
     playSound: playNotifySound,
+    stopRing: stopRingRepeat,
+    ringing: function () { return { active: !!ringTimer || ringLeft > 0, repeatsLeft: ringLeft }; },
     theme: function () {
       return {
         color: themeColor,
@@ -5338,6 +6056,27 @@
     history: function () { return state.history.slice(); },
     clearHistory: clearHistory,
     openHistory: openHistoryPop,
+    // 买入标记与成本统计
+    purchases: function () { return state.purchases.map(function (p) { return Object.assign({}, p); }); },
+    getPurchase: function (uid) { const p = getPurchase(uid); return p ? Object.assign({}, p) : null; },
+    markBought: function (ref, opts) {
+      const p = markBought(ref, opts);
+      if (p) refreshPurchaseUI();
+      return p ? Object.assign({}, p) : null;
+    },
+    markMissed: function (ref) {
+      const p = markMissed(ref);
+      if (p) refreshPurchaseUI();
+      return p ? Object.assign({}, p) : null;
+    },
+    updatePurchase: function (uid, patch) {
+      const p = updatePurchase(uid, patch);
+      return p ? Object.assign({}, p) : null;
+    },
+    unmarkPurchase: unmarkPurchase,
+    clearPurchases: clearPurchases,
+    purchaseStats: purchaseStats,
+    openStats: openStatsPop,
     openLocation: openLocationPop,
     closeLocation: closeLocationPop,
     openOriginalStore: openOriginalStore,
