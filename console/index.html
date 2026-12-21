@@ -353,6 +353,9 @@
   .lt-size { display: inline-flex; align-items: center; gap: 6px; font-size: 11.5px; color: var(--muted); }
   .lt-size select { height: 29px; padding: 0 7px; border-radius: 8px; border: 1px solid var(--line); background: rgba(5, 8, 12, .55); color: var(--text); font-size: 12px; }
   .lt-info { font-size: 11.5px; color: var(--muted); }
+  .item-tag { display: inline-flex; align-items: center; gap: 6px; max-width: 100%; padding: 2px 8px; border-radius: 99px; border: 1px solid var(--line-soft); background: rgba(255, 255, 255, .03); font-size: 11.5px; color: var(--text); }
+  .item-tag i { width: 7px; height: 7px; border-radius: 50%; flex: 0 0 auto; }
+  .item-tag span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .data-table { min-width: 1080px; }
   .data-table td.row-raw { white-space: normal; word-break: break-all; max-width: 360px; min-width: 240px; font-size: 10.5px; color: var(--muted); }
   .data-table td.list-item { font-family: var(--sans); color: var(--text); max-width: 170px; overflow: hidden; text-overflow: ellipsis; }
@@ -850,6 +853,7 @@
     range: 'all',
     view: 'charts',     // 'charts' | 'list'
     listAll: false,     // 列表页是否展示全部物品
+    listItemFilter: '', // 全部物品模式下按某个物品ID筛选（'' 为混排全部）
     listPage: 1,
     listPageSize: 50,
     rawOpen: false,
@@ -981,6 +985,8 @@
     state.source = source;
     state.range = 'all';
     state.showAllRows = false;
+    state.listAll = false;
+    state.listItemFilter = '';
     state.listPage = 1;
     state.rawOpen = false;
     state.search = '';
@@ -1096,11 +1102,16 @@
     if (!model) { container.innerHTML = ''; return; }
     const all = !!state.listAll;
     const id = state.activeId;
-    const it = model.items[id] || null;
+    const filterId = all && state.listItemFilter && model.items[state.listItemFilter] ? state.listItemFilter : '';
+    const mixed = all && !filterId;
+    const it = (filterId ? model.items[filterId] : null) || model.items[id] || null;
     const raw = state.raw || {};
     const rawItems = (raw && raw.items && typeof raw.items === 'object' && !Array.isArray(raw.items)) ? raw.items : {};
     const namesObj = (raw && raw.names && typeof raw.names === 'object') ? raw.names : (model.names || {});
-    const scopeItems = all ? model.order.map(function (x) { return model.items[x]; }).filter(Boolean) : (it ? [it] : []);
+    const scopeItems = mixed ? model.order.map(function (x) { return model.items[x]; }).filter(Boolean) : (it ? [it] : []);
+    const ITEM_COLORS = ['#ffc65c', '#56b6f5', '#34d399', '#fb7185', '#a78bfa', '#f59e0b', '#2dd4bf'];
+    const colorById = {};
+    model.order.forEach(function (xid, i) { colorById[xid] = ITEM_COLORS[i % ITEM_COLORS.length]; });
     const rows = [];
     for (const x of scopeItems) {
       const arr = Array.isArray(rawItems[x.id]) ? rawItems[x.id] : x.buckets.map(bucketToRow);
@@ -1125,14 +1136,15 @@
     const namesCount = Object.keys(namesObj).length;
     let rawBytes = 0;
     try { rawBytes = new Blob([JSON.stringify(raw)]).size; } catch (e) { rawBytes = 0; }
-    const scopeTitle = all ? '全部物品成交记录' : (it ? itemTitle(it) : '成交记录');
+    const scopeTitle = mixed ? '全部物品成交记录' : (it ? itemTitle(it) : '成交记录');
+    const scopeLabel = mixed ? '全部物品（按时间混排）' : scopeTitle;
 
     const summaryHtml =
       '<div class="stat-grid">' +
         '<div class="stat-card accent">' +
           '<div class="stat-k">当前范围 · 成交桶记录</div>' +
           '<div class="stat-v">' + fmtInt(totalRows) + '</div>' +
-          '<div class="stat-d">范围：<b>' + esc(all ? '全部 ' + model.order.length + ' 个物品' : scopeTitle) + '</b></div>' +
+          '<div class="stat-d">范围：<b>' + esc(mixed ? '全部 ' + model.order.length + ' 个物品' : scopeTitle) + '</b></div>' +
         '</div>' +
         '<div class="stat-card green">' +
           '<div class="stat-k">当前范围 · 成交笔数</div>' +
@@ -1166,14 +1178,24 @@
 
     const pageSizes = [25, 50, 100, 200];
     if (pageSizes.indexOf(pageSize) < 0) pageSizes.push(pageSize);
+    const filterHtml = all ? (
+      '<label class="lt-size">物品 <select id="listItemFilter">' +
+        '<option value="">全部物品（按时间混排）</option>' +
+        model.order.map(function (xid) {
+          const nm = model.items[xid].name || ('物品 ' + xid);
+          return '<option value="' + esc(xid) + '"' + (xid === filterId ? ' selected' : '') + '>' + esc(nm) + '</option>';
+        }).join('') +
+      '</select></label>'
+    ) : '';
     const toolbarHtml =
       '<div class="card list-toolbar">' +
         '<div class="lt-side">' +
           '<button type="button" class="btn sm" id="listScopeBtn">' + (all ? '只看当前物品' : '查看全部物品') + '</button>' +
+          filterHtml +
           '<label class="lt-size">每页 <select id="listPageSize">' +
             pageSizes.map(function (n) { return '<option value="' + n + '"' + (n === pageSize ? ' selected' : '') + '>' + n + '</option>'; }).join('') +
           '</select></label>' +
-          '<span class="lt-info">共 ' + fmtInt(totalRows) + ' 条 · ' + esc(all ? '全部物品' : scopeTitle) + '</span>' +
+          '<span class="lt-info">共 ' + fmtInt(totalRows) + ' 条 · ' + esc(all ? scopeLabel : scopeTitle) + '</span>' +
         '</div>' +
         '<div class="lt-side">' +
           '<button type="button" class="btn sm ghost" id="listCopyBtn">复制 JSON</button>' +
@@ -1196,7 +1218,8 @@
         const pTxt = isArr ? fmtCountChips(cleanCountMap(r[4])) : fmtCountChips(new Map());
         const uTxt = isArr ? fmtCountChips(cleanCountMap(r[5]), 'sec') : fmtCountChips(new Map());
         const rawTxt = JSON.stringify(r);
-        const itemCell = all ? '<td class="list-item" title="' + esc(rec.id + ' · ' + (model.items[rec.id].name || '')) + '">' + esc(model.items[rec.id].name || ('物品 ' + rec.id)) + '</td>' : '';
+        const nm = model.items[rec.id] ? (model.items[rec.id].name || ('物品 ' + rec.id)) : ('物品 ' + rec.id);
+        const itemCell = mixed ? '<td class="list-item" title="' + esc(rec.id + ' · ' + nm) + '"><span class="item-tag"><i style="background:' + colorById[rec.id] + '"></i><span>' + esc(nm) + '</span></span></td>' : '';
         return '<tr>' +
           itemCell +
           '<td>' + esc(fmtDateTime(ts) || '—') + '</td>' +
@@ -1224,7 +1247,7 @@
           '<div class="card-head"><div><h3>成交桶记录</h3><p>按时间倒序（最近在前）· 每条对应 mw-prices.json 的 items 数组一行：<code>[ts, res, n, un, p, u]</code>；时间为浏览器本地时区</p></div><span class="badge muted">' + pageSize + ' / 页</span></div>' +
           '<div class="table-wrap"><table class="data-table">' +
             '<thead><tr>' +
-              (all ? '<th>物品</th>' : '') +
+              (mixed ? '<th>物品</th>' : '') +
               '<th>时间</th><th>分桶粒度 res</th><th>笔数 n</th><th>秒售 un</th><th>价格分布 p</th><th>秒售价分布 u</th><th>原始行 JSON</th>' +
             '</tr></thead>' +
             '<tbody>' + bodyRows + '</tbody>' +
@@ -1243,7 +1266,7 @@
     container.innerHTML =
       '<div class="item-head">' +
         '<div class="item-title-wrap">' +
-          '<div class="item-eyebrow"><span>JSON 数据列表</span><span class="tag">' + (all ? '全部物品' : '当前物品') + '</span>' +
+          '<div class="item-eyebrow"><span>JSON 数据列表</span><span class="tag">' + (mixed ? '全部物品 · 混排' : '当前物品') + '</span>' +
             '<span class="tag">v=' + esc(raw.v == null ? '—' : raw.v) + ' · ' + esc(raw.app || '—') + '</span>' +
           '</div>' +
           '<h1 class="item-title">' + esc(scopeTitle) + '</h1>' +
@@ -1260,6 +1283,13 @@
     const scopeBtn = $('#listScopeBtn', container);
     if (scopeBtn) scopeBtn.addEventListener('click', function () {
       state.listAll = !state.listAll;
+      state.listItemFilter = '';
+      state.listPage = 1;
+      renderListView();
+    });
+    const filterSel = $('#listItemFilter', container);
+    if (filterSel) filterSel.addEventListener('change', function () {
+      state.listItemFilter = filterSel.value || '';
       state.listPage = 1;
       renderListView();
     });
@@ -1304,6 +1334,7 @@
       const b = ev.target && ev.target.closest ? ev.target.closest('[data-name-id]') : null;
       if (!b) return;
       state.listAll = false;
+      state.listItemFilter = '';
       selectItem(b.getAttribute('data-name-id'));
     });
   }
@@ -2403,6 +2434,7 @@
     state.activeId = id;
     state.showAllRows = false;
     state.listAll = false;
+    state.listItemFilter = '';
     state.listPage = 1;
     renderSidebar();
     renderContent();
