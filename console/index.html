@@ -256,6 +256,12 @@
   .step code { font-family: var(--mono); font-size: 11px; color: var(--amber); background: rgba(255, 198, 92, .08); padding: 1px 5px; border-radius: 5px; white-space: nowrap; }
   .storage-note { max-width: 1080px; margin: 14px auto 0; padding: 0 4px; font-size: 11.5px; color: var(--muted); display: flex; gap: 8px; align-items: flex-start; line-height: 1.65; }
   .storage-note svg { flex: 0 0 auto; width: 14px; height: 14px; margin-top: 2px; opacity: .7; }
+  .wait-note { position: relative; z-index: 1; display: flex; align-items: center; justify-content: space-between; gap: 14px; flex-wrap: wrap; margin-top: 18px; padding: 14px 16px; border-radius: 13px; border: 1px solid rgba(86, 182, 245, .34); background: rgba(86, 182, 245, .08); font-size: 12.5px; line-height: 1.65; color: var(--text-2); }
+  .wait-note b { color: var(--text); }
+  .wait-note code { font-family: var(--mono); font-size: 11px; color: var(--amber); }
+  .wait-note a { color: var(--amber); }
+  .wait-note .btn { height: 32px; padding: 0 12px; border-radius: 9px; font-size: 12px; flex: 0 0 auto; }
+  .wait-note.err { border-color: rgba(255, 120, 120, .4); background: rgba(255, 120, 120, .08); }
 
   /* ---------- modal ---------- */
   .modal { position: fixed; inset: 0; z-index: 60; display: grid; place-items: center; padding: 18px; }
@@ -396,6 +402,10 @@
         </button>
         <button type="button" class="btn ghost" id="heroDemo">载入示例数据看看</button>
       </div>
+      <div class="wait-note" id="waitNote" hidden>
+        <div id="waitNoteText"></div>
+        <button type="button" class="btn ghost" id="btnWaitRefresh">重新检查</button>
+      </div>
       <div class="hero-steps">
         <div class="step">
           <span class="n">1</span>
@@ -410,7 +420,7 @@
         <div class="step">
           <span class="n">3</span>
           <b>在这里看图</b>
-          <p>填同一个 Token 和 Gist ID 即可加载；或点脚本设置里的「导出」下载 <code>mw-prices-*.json</code> 拖进来。</p>
+          <p>填 Token + Gist ID，或粘贴秘密 Gist 完整链接免 Token 只读；也可以导入脚本「导出」的 JSON。</p>
         </div>
       </div>
     </div>
@@ -464,17 +474,17 @@
           <input type="password" id="gistToken" placeholder="github_pat_… 或 ghp_…" autocomplete="off" spellcheck="false">
           <button type="button" class="btn ghost" id="toggleToken" title="显示 / 隐藏 Token">显示</button>
         </div>
-        <p class="hint">Token 只保存在当前浏览器本地（可在下方取消记住），只会发给 <code>api.github.com</code>。在 GitHub Settings → Developer settings 创建 fine-grained token，仅勾选 <b>Gists</b> 读 / 写即可。</p>
+        <p class="hint">Token 只保存在当前浏览器本地（可在下方取消记住），只会发给 <code>api.github.com</code>。在 GitHub Settings → Developer settings 创建 fine-grained token，仅勾选 <b>Gists</b> 读 / 写即可。秘密 Gist 也可以不填 Token：下面粘贴带用户名的完整 Gist 链接即可免 Token 只读。</p>
       </div>
       <div class="field">
         <label for="gistId">Gist ID 或链接</label>
         <input type="text" id="gistId" placeholder="粘贴 Gist 链接或 ID（在脚本设置里可复制）" autocomplete="off" spellcheck="false">
-        <p class="hint">对应 Gist 里的文件 <code>mw-prices.json</code>。留空会从 URL 参数 <code>?gist=</code> 读取。</p>
+        <p class="hint">支持 <code>https://gist.github.com/&lt;用户&gt;/&lt;ID&gt;</code> 完整链接或 ID；对应文件 <code>mw-prices.json</code>。留空会从 URL 参数 <code>?gist=</code> 读取。</p>
       </div>
       <label class="check"><input type="checkbox" id="rememberCfg" checked>记住连接信息（保存在本机浏览器的 localStorage）</label>
       <div class="modal-status" id="gistStatus"></div>
       <div class="modal-foot">
-        <span class="left">控制台是纯静态页面，直接向 GitHub API 读取私有 Gist。</span>
+        <span class="left">控制台是纯静态页面：带 Token 走 GitHub API；不填 Token 时直接读取秘密 Gist 的原始文件。</span>
         <span class="right"><button type="button" class="btn primary" id="btnLoadGist">连接并加载</button></span>
       </div>
     </div>
@@ -793,25 +803,32 @@
     showAllRows: false,
     modalTab: 'gist',
     busy: false,
+    waiting: null,      // 已连接但暂无数据时的 {gistId, token, user}
   };
 
   function loadCfg() {
     try {
       const raw = localStorage.getItem(CFG_KEY);
-      if (!raw) return { token: '', gistId: '', remember: true };
+      if (!raw) return { token: '', gistId: '', user: '', remember: true };
       const c = JSON.parse(raw);
       return {
         token: typeof c.token === 'string' ? c.token : '',
         gistId: typeof c.gistId === 'string' ? c.gistId : '',
+        user: typeof c.user === 'string' ? c.user : '',
         remember: c.remember !== false,
       };
-    } catch (e) { return { token: '', gistId: '', remember: true }; }
+    } catch (e) { return { token: '', gistId: '', user: '', remember: true }; }
   }
   function saveCfg(cfg) {
     try {
       if (!cfg.remember) { localStorage.removeItem(CFG_KEY); return; }
-      localStorage.setItem(CFG_KEY, JSON.stringify({ token: cfg.token || '', gistId: cfg.gistId || '', remember: true }));
+      localStorage.setItem(CFG_KEY, JSON.stringify({ token: cfg.token || '', gistId: cfg.gistId || '', user: cfg.user || '', remember: true }));
     } catch (e) { /* ignore */ }
+  }
+  function saveCfgIfRemember(info) {
+    const cur = loadCfg();
+    if (cur.remember === false) return;
+    saveCfg({ token: info.token || '', gistId: info.gistId || '', user: info.user || '', remember: true });
   }
 
   // ======================= 提示 =======================
@@ -840,6 +857,53 @@
     $('#dashboard').hidden = true;
     setPill('未连接数据', false);
   }
+  function hideWaitNote() {
+    const note = $('#waitNote');
+    if (note) note.hidden = true;
+    state.waiting = null;
+  }
+  function showWaiting(info, errMsg) {
+    state.source = null;
+    state.waiting = info;
+    showEmpty();
+    setPill(errMsg ? 'Gist 读取失败' : '已连接 Gist · 等待成交数据', false);
+    const note = $('#waitNote');
+    const txt = $('#waitNoteText');
+    const btn = $('#btnWaitRefresh');
+    if (note && txt) {
+      note.hidden = false;
+      note.className = 'wait-note' + (errMsg ? ' err' : '');
+      if (errMsg) {
+        txt.innerHTML = '<b>连接 Gist 失败：</b>' + esc(errMsg) + '。可以点「重试」，或在右上角「数据源」里补填 Token。';
+      } else {
+        txt.innerHTML = '<b>已连接 Gist <code>' + esc(String(info.gistId || '').slice(0, 8)) + '…</code>，但里面还没有成交数据。</b>' +
+          '打开 <a href="https://mesos.watch/" target="_blank" rel="noopener">mesos.watch</a> 物品页逛一逛，脚本归档成交后会自动同步到这里（每 15 分钟）；同步完成后再点「重新检查」。';
+      }
+      if (btn) {
+        btn.hidden = false;
+        btn.disabled = false;
+        btn.textContent = errMsg ? '重试' : '重新检查';
+      }
+    }
+  }
+  async function retryWaiting() {
+    const w = state.waiting;
+    if (!w) return;
+    const btn = $('#btnWaitRefresh');
+    if (btn) { btn.disabled = true; btn.textContent = '检查中…'; }
+    try {
+      const res = await connectGist(w.gistId, w.token, w.user);
+      if (res.empty) {
+        if (btn) { btn.disabled = false; btn.textContent = '重新检查'; }
+        toast('Gist 里还没有成交数据，稍后再试');
+        return;
+      }
+      saveCfgIfRemember(w);
+      toast('已加载 ' + res.count + ' 个物品');
+    } catch (e) {
+      showWaiting(w, e && e.message ? e.message : String(e));
+    }
+  }
 
   function showDashboard() {
     $('#emptyState').hidden = true;
@@ -855,6 +919,7 @@
 
   function applyData(parsed, source) {
     const model = buildModel(parsed);
+    hideWaitNote();
     state.model = model;
     state.source = source;
     state.range = 'all';
@@ -1479,6 +1544,15 @@
     if (/^[0-9a-zA-Z_-]+$/.test(s)) return s;
     return '';
   }
+  function parseGistUser(input) {
+    const m = /gist\.github\.com\/([^\/\s?#]+)\//i.exec(String(input || ''));
+    return m ? m[1] : '';
+  }
+  function gistIsEmpty(raw) {
+    if (!raw || typeof raw !== 'object') return false;
+    const it = raw.items;
+    return !!it && typeof it === 'object' && !Array.isArray(it) && Object.keys(it).length === 0;
+  }
 
   async function fetchGist(gistId, token) {
     const headers = { 'Accept': 'application/vnd.github+json' };
@@ -1509,6 +1583,56 @@
     return JSON.parse(text);
   }
 
+  // 免 Token 只读：秘密 Gist 的原始文件地址可直接跨域读取（gist.githubusercontent.com，Access-Control-Allow-Origin: *）
+  async function fetchGistRaw(gistId, user) {
+    const url = 'https://gist.githubusercontent.com/' + encodeURIComponent(user) + '/' + encodeURIComponent(gistId) + '/raw/mw-prices.json?t=' + Date.now();
+    let res;
+    try { res = await fetch(url, { cache: 'no-store' }); }
+    catch (e) { throw new Error('读取 Gist 原始文件失败（网络错误）'); }
+    if (res.status === 404) throw new Error('找不到该 Gist 的 mw-prices.json（检查 Gist 链接或用户名）');
+    if (!res.ok) throw new Error('读取 Gist 原始文件失败（HTTP ' + res.status + '）');
+    const text = await res.text();
+    try { return JSON.parse(text); }
+    catch (e) { throw new Error('Gist 里的 mw-prices.json 不是有效 JSON'); }
+  }
+
+  async function fetchGistData(gistId, token, user) {
+    if (token) {
+      try { return await fetchGist(gistId, token); }
+      catch (e) {
+        if (user && /401|403/.test(String(e && e.message))) {
+          try { return await fetchGistRaw(gistId, user); } catch (e2) { /* 保留 API 的错误信息 */ }
+        }
+        throw e;
+      }
+    }
+    if (user) return fetchGistRaw(gistId, user);
+    throw new Error('未填写 Token：请填仅含 Gist 权限的 GitHub Token，或粘贴带用户名的完整 Gist 链接（秘密 Gist 可免 Token 只读）');
+  }
+
+  async function connectGist(gistId, token, user) {
+    const raw = await fetchGistData(gistId, token, user);
+    if (gistIsEmpty(raw)) return { empty: true };
+    const parsed = parseInput(raw);
+    applyData(parsed, { type: 'gist', gistId: gistId, token: token || '', user: user || '', label: 'GitHub Gist' });
+    return { empty: false, count: state.model.order.length };
+  }
+
+  async function autoConnectGist(gistId, token, user) {
+    setPill('正在连接 Gist…', false);
+    try {
+      const res = await connectGist(gistId, token, user);
+      saveCfgIfRemember({ gistId: gistId, token: token, user: user });
+      if (res.empty) {
+        showWaiting({ gistId: gistId, token: token, user: user });
+        return;
+      }
+      toast('已从 Gist 加载 ' + res.count + ' 个物品');
+    } catch (e) {
+      showWaiting({ gistId: gistId, token: token, user: user }, e && e.message ? e.message : String(e));
+    }
+  }
+
   async function loadGistFromForm() {
     if (state.busy) return;
     const tokenEl = $('#gistToken');
@@ -1519,24 +1643,35 @@
     const token = tokenEl ? tokenEl.value.trim() : '';
     const gistInput = idEl ? idEl.value.trim() : '';
     const gistId = parseGistId(gistInput);
+    const qs = new URLSearchParams(location.search);
+    const saved = loadCfg();
+    const user = parseGistUser(gistInput) || qs.get('user') || saved.user || '';
     function setErr(msg) {
       if (statusEl) { statusEl.textContent = msg; statusEl.className = 'modal-status err'; }
       if (btn) { btn.disabled = false; btn.textContent = '连接并加载'; }
       state.busy = false;
     }
     if (!gistId) return setErr('请填写 Gist ID 或链接（https://gist.github.com/<用户>/<ID>）。');
-    if (!token) return setErr('请填写 GitHub Token（私有 Gist 需要 Token 才能读取）。');
+    if (!token && !user) return setErr('请填写 GitHub Token；或粘贴带用户名的完整 Gist 链接（秘密 Gist 可免 Token 只读）。');
     state.busy = true;
     if (btn) { btn.disabled = true; btn.innerHTML = '<span class="spin"></span>正在读取…'; }
-    if (statusEl) { statusEl.textContent = '正在请求 api.github.com…'; statusEl.className = 'modal-status'; }
+    if (statusEl) { statusEl.textContent = token ? '正在请求 api.github.com…' : '正在免 Token 读取 Gist 原始文件…'; statusEl.className = 'modal-status'; }
     try {
-      const raw = await fetchGist(gistId, token);
-      const parsed = parseInput(raw);
-      saveCfg({ token: token, gistId: gistId, remember: rememberEl ? rememberEl.checked : true });
-      applyData(parsed, { type: 'gist', gistId: gistId, token: token, label: 'GitHub Gist' });
-      if (statusEl) { statusEl.textContent = '已加载 ' + state.model.order.length + ' 个物品'; statusEl.className = 'modal-status ok'; }
+      const raw = await fetchGistData(gistId, token, user);
+      const remember = rememberEl ? rememberEl.checked : true;
+      saveCfg({ token: token, gistId: gistId, user: user, remember: remember });
       state.busy = false;
       if (btn) { btn.disabled = false; btn.textContent = '连接并加载'; }
+      if (gistIsEmpty(raw)) {
+        if (statusEl) { statusEl.textContent = '连接成功，但 Gist 里还没有成交数据'; statusEl.className = 'modal-status ok'; }
+        closeModal();
+        showWaiting({ gistId: gistId, token: token, user: user });
+        toast('已连接 Gist，等待成交数据');
+        return;
+      }
+      const parsed = parseInput(raw);
+      applyData(parsed, { type: 'gist', gistId: gistId, token: token, user: user, label: 'GitHub Gist' });
+      if (statusEl) { statusEl.textContent = '已加载 ' + state.model.order.length + ' 个物品'; statusEl.className = 'modal-status ok'; }
       closeModal();
       toast('已从 Gist 加载 ' + state.model.order.length + ' 个物品');
     } catch (e) {
@@ -1669,7 +1804,8 @@
       const btn = $('#btnRefresh');
       if (btn) { btn.disabled = true; btn.innerHTML = '<span class="spin"></span><span>刷新中…</span>'; }
       try {
-        const raw = await fetchGist(src.gistId, src.token);
+        const raw = await fetchGistData(src.gistId, src.token, src.user);
+        if (gistIsEmpty(raw)) { toast('Gist 里还没有成交数据'); return; }
         const keepId = state.activeId;
         applyData(parseInput(raw), src);
         if (keepId && state.model.items[keepId]) selectItem(keepId);
@@ -1730,7 +1866,7 @@
     if (tokenEl && !tokenEl.value) tokenEl.value = cfg.token || '';
     if (idEl && !idEl.value) {
       const qs = new URLSearchParams(location.search);
-      idEl.value = cfg.gistId || qs.get('gist') || '';
+      idEl.value = cfg.gistId || parseGistId(qs.get('gist') || '') || '';
     }
     if (remEl) remEl.checked = cfg.remember;
     const focusEl = tab === 'gist' ? $('#gistToken') : $('#dropzone');
@@ -1761,8 +1897,10 @@
     const idEl = $('#gistId');
     const remEl = $('#rememberCfg');
     if (tokenEl) tokenEl.value = cfg.token || '';
-    if (idEl) idEl.value = cfg.gistId || qGist || '';
+    if (idEl) idEl.value = cfg.gistId || parseGistId(qGist) || '';
     if (remEl) remEl.checked = cfg.remember;
+    const btnWait = $('#btnWaitRefresh');
+    if (btnWait) btnWait.addEventListener('click', retryWaiting);
 
     $('#btnSource').addEventListener('click', () => openModal());
     $('#heroGist').addEventListener('click', () => openModal('gist'));
@@ -1851,8 +1989,22 @@
     bind();
     // 如果本机记住了 Gist，且 URL 带 ?gist= 或已有记录，不自动请求（需要用户点击确认，避免无感访问 API）
     showEmpty();
-    if (new URLSearchParams(location.search).get('demo') === '1') {
+    const qs = new URLSearchParams(location.search);
+    if (qs.get('demo') === '1') {
       try { loadDemo(); } catch (e) { /* ignore */ }
+      return;
+    }
+    // 带 ?gist= 打开时自动连接：秘密 Gist 用完整链接 / user 参数可免 Token 只读；
+    // 之前记住的 Token 只用于同一个 Gist ID（不会把 Token 发给别的 Gist）。
+    const qGist = qs.get('gist') || '';
+    if (qGist) {
+      const gistId = parseGistId(qGist);
+      if (gistId) {
+        const cfg = loadCfg();
+        const user = qs.get('user') || parseGistUser(qGist) || cfg.user || '';
+        const token = cfg.gistId === gistId ? (cfg.token || '') : '';
+        autoConnectGist(gistId, token, user);
+      }
     }
   }
 
