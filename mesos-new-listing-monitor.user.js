@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         mesos.watch 新上架监控（30秒刷新 + 多物品 + 浏览器通知）
 // @namespace    https://mesos.watch/
-// @version      3.7.0
+// @version      3.7.1
 // @updateURL    https://raw.githubusercontent.com/refanbanzhang/mesos-userscript/main/mesos-new-listing-monitor.user.js
 // @downloadURL  https://raw.githubusercontent.com/refanbanzhang/mesos-userscript/main/mesos-new-listing-monitor.user.js
 // @description  打开页面后直接在右下角显示监控面板（默认不开启，点「开启监控」开始）；面板可拖动标题栏移动、拖动右下角调整大小并自动记住位置和大小。定时刷新在售列表保持“出现”最新在前；自己勾选要监控哪些物品标签页，也可手动添加物品 ID；每个物品独立设置价格上限（留空 = 不限）、数量下限、装备可升级次数下限和攻击力下限（只通知单价低于该物品上限、数量不少于下限、剩余可升级次数与攻击力均不少于要求的新上架）；发现新上架时发送浏览器通知（通知正文带物品名、可升级次数与攻击力），点击通知或面板里的「新上架位置」可看原站房间小地图和红点定位，并有「推送历史」查看所有被推送过的新上架位置图；检查间隔可自定义。
@@ -25,7 +25,7 @@
   window.__mwNewMonitorLoaded = true;
   // 运行标记：在控制台输入 document.documentElement.dataset.mwNm 可确认脚本是否真的执行了
   try { document.documentElement.setAttribute('data-mw-nm', '1'); } catch (e) { /* ignore */ }
-  const VERSION = '3.7.0';
+  const VERSION = '3.7.1';
 
   // ======================= 配置 =======================
   const CFG = {
@@ -1789,32 +1789,94 @@
     return m ? m[1] : s;
   }
 
-  async function phGistFetch(method, path, body) {
-    const cfg = getGistCfg();
-    if (!cfg.token) throw new Error('未填写 GitHub Token');
+  // ---- GitHub 请求通道（站点 CSP 的 connect-src 不含 api.github.com，页面上下文直接 fetch 会被拦截）----
+  // 装了「成交价 Gist 同步助手」油猴脚本时，通过 DOM 邮箱把受限请求交给它的 GM_xmlhttpRequest；
+  // 没装助手时回退 fetch（测试夹具 / 站点将来放开 CSP 时直接可用）。
+  const PH_GM_MARK = 'data-mw-gm-helper';
+  let phGmSeq = 0;
+
+  function phGistHelperReady() {
+    try { return !!(document.documentElement && document.documentElement.hasAttribute(PH_GM_MARK)); } catch (e) { return false; }
+  }
+
+  function phGmRpc(method, url, headers, bodyText, timeoutMs) {
+    return new Promise(function (resolve, reject) {
+      let done = false;
+      const id = Date.now().toString(36) + '-' + (++phGmSeq).toString(36) + '-' + Math.random().toString(36).slice(2, 8);
+      let reqEl = null, timer = 0, poll = 0;
+      function finish(fn, val) {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        clearInterval(poll);
+        try { if (reqEl && reqEl.parentNode) reqEl.parentNode.removeChild(reqEl); } catch (e) { /* ignore */ }
+        try {
+          const r = document.querySelector('script[data-mw-gm-res="' + id + '"]');
+          if (r && r.parentNode) r.parentNode.removeChild(r);
+        } catch (e) { /* ignore */ }
+        fn(val);
+      }
+      try {
+        reqEl = document.createElement('script');
+        reqEl.type = 'application/json';
+        reqEl.setAttribute('data-mw-gm-req', id);
+        reqEl.textContent = JSON.stringify({ method: method, url: url, headers: headers || {}, body: bodyText == null ? null : String(bodyText) });
+        (document.documentElement || document.head).appendChild(reqEl);
+      } catch (e) {
+        return finish(reject, new Error('enqueue: ' + ((e && e.message) || String(e))));
+      }
+      timer = setTimeout(function () { finish(reject, new Error('timeout')); }, timeoutMs || 45000);
+      poll = setInterval(function () {
+        let resEl = null;
+        try { resEl = document.querySelector('script[data-mw-gm-res="' + id + '"]'); } catch (e) { /* ignore */ }
+        if (!resEl) return;
+        let msg = null;
+        try { msg = JSON.parse(resEl.textContent || 'null'); } catch (e) { msg = null; }
+        if (!msg) return finish(reject, new Error('bad-response'));
+        if (!msg.status) return finish(reject, new Error(msg.error || 'network-error'));
+        finish(resolve, { status: Number(msg.status) || 0, text: String(msg.text == null ? '' : msg.text) });
+      }, 40);
+    });
+  }
+
+  async function phHttpGist(method, url, headers, bodyText) {
+    if (phGistHelperReady()) {
+      try {
+        return await phGmRpc(method, url, headers, bodyText);
+      } catch (e) {
+        throw new Error('网络错误：' + ((e && e.message) || String(e)));
+      }
+    }
     let res;
     try {
-      res = await fetch('https://api.github.com' + path, {
-        method: method,
-        headers: {
-          'Accept': 'application/vnd.github+json',
-          'Authorization': 'Bearer ' + cfg.token,
-          'Content-Type': 'application/json',
-        },
-        body: body ? JSON.stringify(body) : undefined,
-      });
+      const init = { method: method, headers: headers || {}, cache: 'no-store' };
+      if (bodyText != null) init.body = bodyText;
+      res = await fetch(url, init);
     } catch (e) {
       throw new Error('网络错误：' + ((e && e.message) || String(e)));
     }
     let text = '';
     try { text = await res.text(); } catch (e) { text = ''; }
-    if (!res.ok) {
+    return { status: res.status, text: text };
+  }
+
+  async function phGistFetch(method, path, body) {
+    const cfg = getGistCfg();
+    if (!cfg.token) throw new Error('未填写 GitHub Token');
+    const resp = await phHttpGist(method, 'https://api.github.com' + path, {
+      'Accept': 'application/vnd.github+json',
+      'Authorization': 'Bearer ' + cfg.token,
+      'Content-Type': 'application/json',
+    }, body ? JSON.stringify(body) : null);
+    const status = resp.status;
+    const text = resp.text;
+    if (status < 200 || status >= 300) {
       let msg = '';
       try { const j = JSON.parse(text); msg = (j && j.message) || ''; } catch (e) { msg = ''; }
-      if (res.status === 401) msg += '（Token 无效或已过期）';
-      else if (res.status === 403) msg += '（权限不足：Token 需要 gist 读写权限；或触发限流）';
-      else if (res.status === 404) msg += '（Gist 不存在，或 Token 没有访问它的权限）';
-      throw new Error('GitHub API ' + res.status + (msg ? '：' + msg : ''));
+      if (status === 401) msg += '（Token 无效或已过期）';
+      else if (status === 403) msg += '（权限不足：Token 需要 gist 读写权限；或触发限流）';
+      else if (status === 404) msg += '（Gist 不存在，或 Token 没有访问它的权限）';
+      throw new Error('GitHub API ' + status + (msg ? '：' + msg : ''));
     }
     try { return text ? JSON.parse(text) : {}; } catch (e) { return {}; }
   }
@@ -1848,9 +1910,9 @@
     if (f.truncated || !content) {
       // 文件过大时 API 返回 truncated：走 raw_url 取全文
       const rawUrl = f.raw_url || ('https://gist.githubusercontent.com/' + cfg.gistId + '/raw/' + PH_GIST_FILE);
-      const raw = await fetch(rawUrl, { headers: { 'Authorization': 'Bearer ' + cfg.token } });
-      if (!raw.ok) throw new Error('下载 Gist 原文失败：HTTP ' + raw.status);
-      content = await raw.text();
+      const raw = await phHttpGist('GET', rawUrl, { 'Authorization': 'Bearer ' + cfg.token }, null);
+      if (raw.status < 200 || raw.status >= 300) throw new Error('下载 Gist 原文失败：HTTP ' + raw.status);
+      content = raw.text;
     }
     let data = null;
     try { data = JSON.parse(content); } catch (e) { throw new Error('Gist 内容不是有效的 JSON'); }
@@ -1895,7 +1957,10 @@
       if (!silent) { try { setMsg(kind === 'create' ? '已新建私有 Gist 并上传本地成交历史。' : '成交价历史已同步到 Gist。'); } catch (e) { /* ignore */ } }
       return res;
     } catch (e) {
-      const msg = (e && e.message) || String(e);
+      let msg = (e && e.message) || String(e);
+      if (/Failed to fetch|NetworkError|Load failed/i.test(msg) && !phGistHelperReady()) {
+        msg += '（站点 CSP 拦截了页面直连 GitHub：请安装「mesos.watch 成交价 Gist 同步助手」油猴脚本）';
+      }
       saveGistCfg({ lastResult: 'err', lastError: msg });
       if (!silent) { try { setMsg('Gist 同步失败：' + msg); } catch (e2) { /* ignore */ } }
       return { ok: false, error: msg };
@@ -5195,6 +5260,7 @@
     priceExport: phExport,
     clearPriceHistory: phClearHistory,
     gistConfig: getGistCfg,
+    gistHelperReady: phGistHelperReady,
     setGistConfig: function (patch) { const c = saveGistCfg(patch || {}); phFillGistInputs(); phRenderGistUI(); return c; },
     gistCreate: phGistCreate,
     gistPull: phGistPull,
