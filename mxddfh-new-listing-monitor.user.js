@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         大富豪 新上架监控
 // @namespace    https://github.com/refanbanzhang/mesos-userscript
-// @version      0.4.1
+// @version      0.5.0
 // @description  在 mxddfh.com 物品页监控在售挂单：多物品单标签页抓取、多标签页共享清单与同步卡片，发现新上架响铃 + 浏览器通知，支持价格上限过滤
 // @match        https://mxddfh.com/*
 // @match        https://www.mxddfh.com/*
@@ -17,7 +17,7 @@
   'use strict';
   if (window.top !== window.self) return;
 
-  const VERSION = '0.4.1';
+  const VERSION = '0.5.0';
   const LS_THEME = 'mw-nm-theme-v1';   // 与 mesos 新上架监控相同的面板配色键
   const LS_SETTINGS = 'mdh-nm-settings-v1';
   const LS_HISTORY = 'mdh-nm-history-v1';
@@ -84,6 +84,74 @@
 
   // ---------------------------------------------------------------- 解析
 
+  // 直接提取站点返回的店铺位置 SVG（不重画）：缩略图用 maps-thumb（懒加载属性是 data-href），
+  // 大图用 <template> 里站点自带的 maps-full 高清 SVG（含红圈呼吸动画）。只把 data-href 补成绝对 href 并去掉多余空白。
+  const XLINK_NS = 'http://www.w3.org/1999/xlink';
+  function cleanSiteSvg(svgNode, baseOrigin) {
+    if (!svgNode) return { svg: '', img: '' };
+    const clone = svgNode.cloneNode(true);
+    clone.querySelectorAll('script').forEach((s) => s.remove());
+    for (const el of [clone, ...clone.querySelectorAll('*')]) {
+      for (const a of [...el.attributes]) {
+        if (/^on/i.test(a.name) || a.name.startsWith('x-') || a.name.startsWith('@')) el.removeAttribute(a.name);
+      }
+    }
+    let img = '';
+    clone.querySelectorAll('image').forEach((im) => {
+      const rawHref = im.getAttribute('href') || im.getAttribute('xlink:href') || im.getAttribute('data-href') || '';
+      let resolved = '';
+      if (rawHref) {
+        try {
+          const u = new URL(rawHref, baseOrigin || location.origin);
+          if (u.protocol === 'http:' || u.protocol === 'https:' || u.protocol === 'data:') resolved = u.href;
+        } catch (e) { /* ignore */ }
+      }
+      if (resolved) im.setAttribute('href', resolved);
+      im.removeAttribute('data-href');
+      im.removeAttribute('xlink:href');
+      if (!img && resolved) img = resolved;
+    });
+    clone.setAttribute('xmlns', 'http://www.w3.org/2000/svg');
+    clone.setAttribute('width', '100%');
+    clone.setAttribute('height', '100%');
+    clone.removeAttribute('class');
+    return { svg: clone.outerHTML.replace(/>\s+</g, '><'), img };
+  }
+
+  function parseRowMap(row, baseOrigin) {
+    if (!row || !row.querySelectorAll) return null;
+    let thumbSvg = null;
+    const mapBtn = row.querySelector('button[aria-label*="在哪"]');
+    if (mapBtn) thumbSvg = mapBtn.querySelector('svg');
+    if (!thumbSvg) {
+      for (const s of row.querySelectorAll('svg')) {
+        if (s.querySelector('image') || (s.querySelector('rect') && s.querySelector('text'))) { thumbSvg = s; break; }
+      }
+    }
+    if (!thumbSvg) return null;
+
+    // 同一行里的 <template x-if="made"> 内是站点返回的高清大图 SVG（注意 template 里还可能嵌套 x-teleport 的 template）
+    const deepSvgs = (root, out) => {
+      if (!root || !root.querySelectorAll) return out;
+      for (const s of root.querySelectorAll('svg')) out.push(s);
+      for (const t of root.querySelectorAll('template')) if (t.content) deepSvgs(t.content, out);
+      return out;
+    };
+    let fullSvg = null;
+    for (const s of deepSvgs(row, [])) {
+      if (s === thumbSvg) continue;
+      const im = s.querySelector('image');
+      const imHref = im ? (im.getAttribute('href') || im.getAttribute('data-href') || '') : '';
+      if (/maps-full/.test(imHref) || s.querySelector('rect')) { fullSvg = s; if (/maps-full/.test(imHref)) break; }
+    }
+
+    const base = baseOrigin || location.origin;
+    const t = cleanSiteSvg(thumbSvg, base);
+    const f = fullSvg ? cleanSiteSvg(fullSvg, base) : t;
+    if (!t.svg) return null;
+    return { svg: t.svg, fullSvg: f.svg || t.svg, img: t.img, fullImg: f.img || t.img };
+  }
+
   // 解析一条挂单行（div[data-seller]）
   function parseRowEl(row) {
     if (!row || !row.querySelector) return null;
@@ -143,6 +211,7 @@
       listedAgo, listedText: listedAgo ? `上架 ${listedAgo}` : '',
       status, statusText, agoAt,
       sellerUrl: sellerLink ? sellerLink.href : '',
+      map: parseRowMap(row, location.origin),
     };
   }
 
@@ -561,7 +630,7 @@
         key: n.key, price: n.price, seller: n.seller, store: n.store,
         location: n.location, listedAgo: n.listedAgo, status: n.status,
         statusText: n.statusText, sellerUrl: n.sellerUrl || '', foundAt: now,
-        itemId: n.itemId, itemName: n.itemName,
+        itemId: n.itemId, itemName: n.itemName, map: n.map || null,
       };
       state.cards.unshift(entry);
       state.history.unshift(entry);
@@ -596,13 +665,13 @@
     for (const g of groups.values()) {
       if (g.list.length <= 3) {
         for (const n of g.list) {
-          sendNotification(`🔔 ${g.name} 新上架 ${fmtMoney(n.price)}`, label(n), n.key, () => locateListing(n));
+          sendNotification(`🔔 ${g.name} 新上架 ${fmtMoney(n.price)}`, label(n), n.key, () => { locateListing(n); if (n.map) openMapPop(n); });
         }
       } else {
         const body = g.list.slice(0, 3).map(label).join('\n') + `\n…共 ${g.list.length} 条`;
         sendNotification(`🔔 ${g.name} 新上架 ×${g.list.length}`, body, `mdh-batch-${now}-${g.list[0].itemId || ''}`, () => {
           const first = g.list[0];
-          if (first) locateListing(first);
+          if (first) { locateListing(first); if (first.map) openMapPop(first); }
         });
       }
     }
@@ -857,7 +926,14 @@
               )
             )
           )
-        )
+        ),
+        n.map ? h('span', { class: 'sm:order-4 sm:col-start-3 sm:justify-self-end col-span-2 sm:col-span-1' },
+          h('span', {
+            class: 'mdh-map-inject', title: '点击放大店铺位置图',
+            style: 'display:block;width:192px;max-width:100%;border-radius:8px;overflow:hidden;border:1px solid rgba(255,255,255,.18);background:#0b1220;cursor:zoom-in',
+            onclick: (e) => { e.preventDefault(); e.stopPropagation(); openMapPop(n); },
+          }, mapSvgEl(n.map.svg))
+        ) : null
       )
     );
     container.insertBefore(el, container.firstChild);
@@ -1106,6 +1182,22 @@
 #mdh-nm-panel .mdh-tag.mdh-unk{color:rgba(235,235,245,.6);background:rgba(255,255,255,.07);border:1px solid rgba(255,255,255,.12)}
 #mdh-nm-panel .mdh-price-inline{font-weight:700;color:var(--mw-nm-acc-ink)}
 #mdh-nm-panel .mdh-l4{font-size:10.5px;color:rgba(235,235,245,.45);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+#mdh-nm-panel .mdh-map-thumb{appearance:none;-webkit-appearance:none;flex:0 0 128px;width:128px;padding:0;border:1px solid rgba(255,255,255,.16);border-radius:7px;overflow:hidden;background:#0b1220;cursor:zoom-in;align-self:center;position:relative;line-height:0}
+#mdh-nm-panel .mdh-map-thumb:hover{border-color:var(--mw-nm-acc);box-shadow:0 0 0 1px rgba(var(--mw-nm-acc-rgb),.35)}
+.mdh-map-svg{display:block;width:100%;height:auto}
+#mdh-map-pop-mask{position:fixed;inset:0;z-index:100000;background:rgba(0,0,0,.62);display:flex;align-items:center;justify-content:center;padding:16px;box-sizing:border-box;font:13px/1.5 -apple-system,BlinkMacSystemFont,"PingFang SC",sans-serif}
+#mdh-map-pop-mask[hidden]{display:none!important}
+.mdh-map-pop{width:min(860px,94vw);max-height:92vh;overflow:auto;border-radius:14px;background:rgb(var(--mw-nm-bg-rgb,20,26,38));color:#f5f5f7;border:1px solid rgba(var(--mw-nm-acc-rgb,255,198,92),.45);box-shadow:0 24px 64px rgba(0,0,0,.6);padding:14px 16px 14px}
+.mdh-map-pop-head{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:10px}
+.mdh-map-pop-title{font-size:14px;font-weight:700;color:#fff;min-width:0}
+.mdh-map-pop-close{appearance:none;-webkit-appearance:none;display:inline-flex;align-items:center;justify-content:center;width:28px;height:26px;border-radius:6px;border:1px solid rgba(255,255,255,.14);background:rgba(255,255,255,.09);color:rgba(255,255,255,.88);cursor:pointer;padding:0;flex:0 0 auto}
+.mdh-map-pop-close:hover{background:rgba(255,255,255,.18);color:#fff}
+.mdh-map-pop-stage{width:100%;background:#0b1220;border-radius:10px;overflow:hidden;border:1px solid rgba(255,255,255,.1)}
+.mdh-map-pop-info{margin-top:10px;display:flex;flex-wrap:wrap;gap:4px 16px;color:rgba(235,235,245,.78);font-size:12.5px}
+.mdh-map-pop-info b{color:#fff;font-weight:600}
+.mdh-map-pop-foot{margin-top:12px;display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.mdh-map-pop-btn{appearance:none;-webkit-appearance:none;display:inline-flex;align-items:center;justify-content:center;height:30px;padding:0 12px;border-radius:7px;border:1px solid rgba(var(--mw-nm-acc-rgb,255,198,92),.45);background:rgba(var(--mw-nm-acc-rgb,255,198,92),.16);color:var(--mw-nm-acc-ink,#ffe9c1);font:600 12px/1 -apple-system,BlinkMacSystemFont,"PingFang SC",sans-serif;cursor:pointer;text-decoration:none}
+.mdh-map-pop-btn:hover{background:rgba(var(--mw-nm-acc-rgb,255,198,92),.28);color:#fff;text-decoration:none}
 #mdh-nm-panel .mdh-hist-list{display:flex;flex-direction:column;gap:8px}
 #mdh-nm-fab{position:fixed;right:16px;bottom:16px;z-index:99999;display:flex;align-items:center;gap:7px;height:34px;padding:0 12px;border-radius:999px;border:1px solid rgba(var(--mw-nm-acc-rgb),.42);background:rgb(var(--mw-nm-bg-rgb));color:#f5f5f7;font:600 12px/1 -apple-system,BlinkMacSystemFont,"PingFang SC",sans-serif;cursor:pointer;box-shadow:0 10px 28px rgba(0,0,0,.45),inset 0 1px 0 rgba(255,255,255,.1)}
 #mdh-nm-fab[hidden]{display:none!important}
@@ -1862,6 +1954,67 @@
     return '';
   }
 
+  // ---------------- 店铺位置图（直接用站点返回的 SVG） ----------------
+  function mapSvgEl(svgStr) {
+    if (!svgStr) return null;
+    let root = null;
+    const parsed = new DOMParser().parseFromString(svgStr, 'image/svg+xml');
+    if (parsed && parsed.documentElement && parsed.documentElement.tagName.toLowerCase() === 'svg' && !parsed.querySelector('parsererror')) {
+      root = document.importNode(parsed.documentElement, true);
+    } else {
+      const wrap = document.createElement('div');
+      wrap.innerHTML = svgStr;
+      root = wrap.querySelector('svg');
+    }
+    if (!root) return null;
+    root.classList.add('mdh-map-svg');
+    root.removeAttribute('height');
+    root.style.width = '100%';
+    root.style.height = 'auto';
+    return root;
+  }
+
+  let mapPopMask = null;
+  let mapPopKeyHandler = null;
+
+  function closeMapPop() {
+    if (mapPopMask) { mapPopMask.remove(); mapPopMask = null; }
+    if (mapPopKeyHandler) { document.removeEventListener('keydown', mapPopKeyHandler, true); mapPopKeyHandler = null; }
+  }
+
+  function openMapPop(n) {
+    if (!n || !n.map) return;
+    closeMapPop();
+    const stage = h('div', { class: 'mdh-map-pop-stage' }, mapSvgEl(n.map.fullSvg || n.map.svg));
+    const box = h('div', { class: 'mdh-map-pop', role: 'dialog', 'aria-modal': 'true', id: 'mdh-map-pop' },
+      h('div', { class: 'mdh-map-pop-head' },
+        h('div', { class: 'mdh-map-pop-title', text: `店铺位置图 · ${n.location || '位置未知'}（红框为这家店）` }),
+        h('button', { type: 'button', class: 'mdh-map-pop-close', title: '关闭（Esc）', 'aria-label': '关闭位置图', onclick: (e) => { e.stopPropagation(); closeMapPop(); } })
+      ),
+      stage,
+      h('div', { class: 'mdh-map-pop-info' },
+        h('span', {}, '物品 ', h('b', { text: (n.itemName || ('#' + n.itemId)) + ' · ' + fmtMoney(n.price) })),
+        h('span', {}, '玩家 ', h('b', { text: n.seller || '未知' })),
+        n.store ? h('span', {}, '店名 ', h('b', { text: n.store })) : null,
+        n.statusText ? h('span', { text: n.statusText }) : null,
+        n.listedAgo ? h('span', { text: '上架 ' + n.listedAgo }) : null
+      ),
+      h('div', { class: 'mdh-map-pop-foot' },
+        h('button', { type: 'button', class: 'mdh-map-pop-btn', 'data-act': 'locate', text: '在页面中定位这条挂单', onclick: (e) => { e.stopPropagation(); closeMapPop(); locateListing(n); } }),
+        h('a', { class: 'mdh-map-pop-btn', href: `${location.origin}/item/${encodeURIComponent(n.itemId || state.itemId)}?sale_sort=new#on-sale`, target: '_blank', rel: 'noopener', text: '打开物品页 ↗' })
+      )
+    );
+    const closeBtn = box.querySelector('.mdh-map-pop-close');
+    if (closeBtn) closeBtn.innerHTML = icoSvg('x', 13);
+    mapPopMask = h('div', { id: 'mdh-map-pop-mask' }, box);
+    mapPopMask.addEventListener('click', (e) => { if (e.target === mapPopMask) closeMapPop(); });
+    mapPopKeyHandler = (e) => {
+      if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); closeMapPop(); }
+    };
+    document.addEventListener('keydown', mapPopKeyHandler, true);
+    document.body.appendChild(mapPopMask);
+  }
+
   function cardEl(n, isHist) {
     const tagCls = n.status === 'confirmed' ? 'mdh-ok' : n.status === 'stale' ? 'mdh-warn' : 'mdh-unk';
     const tagText = n.status === 'confirmed' ? '确认还在' : n.status === 'stale' ? '可能已被买走' : '状态未知';
@@ -1890,12 +2043,17 @@
         h('span', { class: 'mw-nm-locitem mdh-card-item', text: itemLine, title: itemLine }),
         h('span', { class: 'mw-nm-locwhere', text: whereLine, title: whereLine }),
         h('span', { class: 'mdh-l4', text: subLine })
-      )
+      ),
+      n.map ? h('button', {
+        type: 'button', class: 'mdh-map-thumb', title: '点击放大店铺位置图（红框为这家店）', 'aria-label': '放大店铺位置图',
+        onclick: (e) => { e.preventDefault(); e.stopPropagation(); openMapPop(n); },
+      }, mapSvgEl(n.map.svg)) : null
     );
 
     const wrap = h('div', { class: 'mw-nm-loccard-wrap mdh-card', dataset: { key: n.key || '', item: n.itemId || '' } },
       cardBody,
       h('div', { class: 'mw-nm-marks' },
+        n.map ? h('button', { type: 'button', class: 'mw-nm-markbtn', dataset: { cardAct: 'map' }, title: '查看店铺位置大图', text: '位置图' }) : null,
         h('button', { type: 'button', class: 'mw-nm-markbtn', dataset: { cardAct: 'loc' }, title: '在页面中定位这条挂单', text: '定位' }),
         n.sellerUrl ? h('a', { class: 'mw-nm-markbtn ghost', href: n.sellerUrl, target: '_blank', rel: 'noopener', title: '在新标签页打开卖家主页', text: '卖家页 ↗' }) : null,
         h('span', { class: 'mw-nm-mark-lbl', text: n.statusText || n.itemName || '' })
@@ -1903,6 +2061,7 @@
     );
     wrap.addEventListener('click', (e) => {
       if (e.target.closest('a')) { e.stopPropagation(); return; }
+      if (e.target.closest('[data-card-act="map"]')) { e.preventDefault(); e.stopPropagation(); openMapPop(n); return; }
       e.preventDefault();
       stopAlarm();
       locateListing(n);
@@ -2111,6 +2270,9 @@
       closeSettings,
       openHistory,
       closeHistory,
+      openMapPop,
+      closeMapPop,
+      parseRowMap,
       saveSettings: () => saveSettingsForm(),
       updateSettings(patch) {
         const p = patch || {};
