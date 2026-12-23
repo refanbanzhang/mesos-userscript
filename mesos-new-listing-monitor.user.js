@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         mesos.watch 新上架监控（30秒刷新 + 多物品 + 浏览器通知）
 // @namespace    https://mesos.watch/
-// @version      3.27.0
+// @version      3.28.0
 // @updateURL    https://raw.githubusercontent.com/refanbanzhang/mesos-userscript/main/mesos-new-listing-monitor.user.js
 // @downloadURL  https://raw.githubusercontent.com/refanbanzhang/mesos-userscript/main/mesos-new-listing-monitor.user.js
 // @description  打开页面后直接在右下角显示监控面板（默认不开启，点「开启监控」开始）；面板可拖动标题栏移动、拖动右下角调整大小并自动记住位置和大小。定时刷新在售列表保持“出现”最新在前；自己勾选要监控哪些物品标签页，也可手动添加物品 ID；每个物品独立设置价格上限（留空 = 不限）、数量下限、装备可升级次数下限和攻击力下限（只通知单价低于该物品上限、数量不少于下限、剩余可升级次数与攻击力均不少于要求的新上架）；发现新上架时发送浏览器通知（通知正文带物品名、可升级次数与攻击力），点击通知或面板里的「新上架位置」可看原站房间小地图和红点定位，并有「推送历史」查看所有被推送过的新上架位置图；检查间隔可自定义。
@@ -25,7 +25,7 @@
   window.__mwNewMonitorLoaded = true;
   // 运行标记：在控制台输入 document.documentElement.dataset.mwNm 可确认脚本是否真的执行了
   try { document.documentElement.setAttribute('data-mw-nm', '1'); } catch (e) { /* ignore */ }
-  const VERSION = '3.27.0';
+  const VERSION = '3.28.0';
 
   // ======================= 配置 =======================
   const CFG = {
@@ -822,8 +822,8 @@
     if (tbl.style.getPropertyValue('--cols').trim() !== next) tbl.style.setProperty('--cols', next);
   }
 
-  // ======================= 挂单列表：性价比列（独立列 + 排序） =======================
-  // 在原站「对比常价」(.c-deal) 列后插入独立的「性价比」列（未推荐行显示 —，悬停看估算），并给重点行加行首色条：
+  // ======================= 挂单列表：性价比列（独立纯数值列 + 排序） =======================
+  // 在原站「对比常价」(.c-deal) 列后插入独立的「性价比」列：统一只显示估算净收益率百分比（亮绿 ≥25%、淡绿 ≥0%、红 <0%，无常见价显示 —），悬停看净赚金币与算式：
   //   1) 优先直接读页面内存 LIVE.sales[itemId] 的真实逐笔成交（含时间 t、单价 p、卖出耗时 tts、属性 st），
   //      按站点 MW.listing.rollId(st) 精确分组并匹配到当前行（零额外网络请求）；匹配不到再退回 DOM 属性分组；
   //   2) 出货参考价锚定真实成交：近 N 天时间衰减加权中位数 与 快速成交子集（tts≤24h）p25 取较低者（再扣安全垫与费用），
@@ -853,9 +853,9 @@
     thinMaxRoi: 0.20        // 「薄利」提示净 ROI 上限
   };
   const LS_VALUE_CFG = 'mw-nm-valuecfg-v2';
-  const VALUE_COL_W = '96px';
+  const VALUE_COL_W = '76px';
   const VALUE_HEAD_LABEL = '性价比';
-  const VALUE_HEAD_TITLE = 'S/A/B/薄利 为推荐徽章；普通百分比行为估算净ROI（悬停看原因），— 为无常见价；点击排序：性价比最高 ↓ → 净ROI从低到高 ↑ → 原顺序 ↕';
+  const VALUE_HEAD_TITLE = '只显示估算净收益率：(预计到手 − 挂单价) ÷ 挂单价（已扣折价与费用）。越绿赚得越多（≥25% 亮绿），淡绿小赚，红色为预计亏损，— 为无常见价；悬停看净赚金币数与算式。点击排序：从高到低 ↓ → 从低到高 ↑ → 原顺序 ↕';
   let valueCfgCache = null;
   let valueTableTimer = null;
   let valueSort = null; // null = 站点原顺序；'desc' = 性价比最高在前（↓）；'asc' = 净ROI从低到高（↑）
@@ -1065,29 +1065,35 @@
     return r.code + ' · ' + Math.round(r.netRoi * 100) + '%';
   }
 
-  function formatValueTitle(r, cfg) {
-    if (!r || !r.code) return '';
+  // 纯数值模式的统一悬停说明：只讲「这行买卖能赚多少、怎么算的、有什么风险」，不提推荐等级/门槛
+  function formatValueRoiTitle(r, cfg, extraWarns) {
+    if (!r || !r.valid || r.netRoi == null || !isFinite(r.netRoi)) {
+      return '原站未给出常见价（该词条在当前窗口成交不足或暂无成交），缺少估值依据，无法计算净收益率';
+    }
     const moneyFull = function (v) { return v != null ? Math.round(v).toLocaleString('en-US') : '—'; };
-    const pct1 = function (v) { return (v * 100).toFixed(1) + '%'; };
-    const lines = [r.label + '（' + r.code + '）'];
+    const roiTxt = (r.netRoi >= 0 ? '+' : '') + (r.netRoi * 100).toFixed(1) + '%';
+    const profitWord = r.netProfit >= 0 ? '预计净赚 ' : '预计净亏 ';
+    const lines = [
+      '估算净收益率 ' + roiTxt + '（' + profitWord + moneyFull(Math.abs(r.netProfit)) + ' 金币）',
+      '挂单价 ' + moneyFull(r.price) + ' → 预计到手 ' + moneyFull(r.netExit) + '（净收益率 = (预计到手 − 挂单价) ÷ 挂单价）'
+    ];
     if (r.exitSource === 'deals') {
-      lines.push('挂单 ' + moneyFull(r.price) + '；同 roll 近30天常见价 ' + moneyFull(r.commonPrice) + '（' + Math.round(r.sales) + '笔成交）');
-      lines.push('真实成交锚定（近 ' + Math.round(cfg.recentWindowDays) + ' 天窗口，半衰期 ' + Math.round(cfg.halfLifeHours) + 'h）：时间加权中位 ' + moneyFull(r.recentMed) + '，快速成交偏低价位(p25) ' + moneyFull(r.exitP25) + ' → 取较低出货基准 ' + moneyFull(r.refPrice));
-      lines.push('扣安全垫 ' + Math.round(cfg.dealSafetyPct * 100) + '% + 费用 ' + Math.round(cfg.feePct * 100) + '%：到手约 ' + moneyFull(r.netExit) + '，净赚约 ' + moneyFull(r.netProfit) + '，净ROI ' + pct1(r.netRoi));
+      lines.push('出货基准 ' + moneyFull(r.refPrice) + '：取近 ' + Math.round(cfg.recentWindowDays) + ' 天真实成交的时间加权中位价 ' + moneyFull(r.recentMed) + ' 与 24h 内速卖成交偏低价 ' + moneyFull(r.exitP25) + ' 两者较低值，再扣 ' + Math.round(cfg.dealSafetyPct * 100) + '% 安全垫 + ' + Math.round(cfg.feePct * 100) + '% 交易费用（页面常见价 ' + moneyFull(r.commonPrice) + '，' + Math.round(r.sales) + ' 笔成交）');
+      if (r.trendRatio != null && r.trendRatio < 0.92) {
+        lines.push('⚠ 行情走弱提醒：近期成交价中位比页面常见价低 ' + Math.round((1 - r.trendRatio) * 100) + '%，已按近期真实低价估算，避免被滞后的常见价误导');
+      }
+      if (r.thinLiquidity) {
+        lines.push('⚠ 样本偏少：近 ' + Math.round(cfg.recentWindowDays) + ' 天同词条成交仅 ' + r.recentCount + ' 笔，已参考更早的 ' + r.usedCount + ' 笔成交，价格可能不够稳');
+      }
     } else {
-      lines.push('挂单 ' + moneyFull(r.price) + '，常见价 ' + moneyFull(r.commonPrice) + '（' + Math.round(r.sales) + '笔成交，未读到逐笔成交，按常见价保守估算）');
-      lines.push('估算转售（急售折价 ' + Math.round(cfg.quickDiscountPct * 100) + '% + 费用 ' + Math.round(cfg.feePct * 100) + '%）：到手约 ' + moneyFull(r.netExit) + '，净赚约 ' + moneyFull(r.netProfit) + '，净ROI ' + pct1(r.netRoi));
+      lines.push('出货估算：页面常见价 ' + moneyFull(r.commonPrice) + ' 先打 ' + Math.round((1 - cfg.quickDiscountPct) * 100) + ' 折（急售折价 ' + Math.round(cfg.quickDiscountPct * 100) + '%），再扣 ' + Math.round(cfg.feePct * 100) + '% 交易费用（' + Math.round(r.sales) + ' 笔成交；未读到逐笔成交，按常见价保守估算）');
     }
-    lines.push('模型：对数折价 x=' + r.x.toFixed(3) + '（基准/挂单价），组内 MAD离散 ' + r.madS.toFixed(3) + '，z=' + r.z.toFixed(2) + '，成交权重 ' + r.weight.toFixed(2) + '，综合分 ' + r.score.toFixed(2) + '，当前页同组 ' + r.groupSize + ' 条');
-    if (r.exitSource === 'deals' && r.trendRatio != null && r.trendRatio < 0.92) {
-      lines.push('⚠ 行情走弱预警：近期时间加权中位较近30天常见价低 ' + Math.round((1 - r.trendRatio) * 100) + '%，已按近期真实成交低价重估，未按旧常见价虚增利润。');
+    if (r.sales < cfg.minSales) {
+      lines.push('⚠ 样本偏少：常见价对应成交只有 ' + Math.round(r.sales) + ' 笔（少于 ' + cfg.minSales + ' 笔），估值参考性有限');
     }
-    if (r.exitSource === 'deals' && r.thinLiquidity) {
-      lines.push('⚠ 流动性提示：近 ' + Math.round(cfg.recentWindowDays) + ' 天仅 ' + r.recentCount + ' 笔同 roll 成交，估值窗口已放宽到全部可见 ' + r.usedCount + ' 笔成交样本。');
+    if (Array.isArray(extraWarns) && extraWarns.length) {
+      for (const w of extraWarns) lines.push(w);
     }
-    if (r.tier === 'A') lines.push('特点：综合异常分不一定是第一，但单笔绝对净收益最厚。');
-    if (r.tier === 'THIN') lines.push('提示：相对同组便宜，但扣掉急售折价和费用后净收益率不足 ' + Math.round(cfg.thinMaxRoi * 100) + '%，不建议盲目秒。');
-    if (r.sellerWarn) lines.push('⚠ 同一卖家有多件 S 级挂单，买前请核对完整词条/隐藏属性。');
     return lines.join('\n');
   }
 
@@ -1208,24 +1214,17 @@
       st.id = 'mw-nm-value-style';
       (document.head || document.documentElement).appendChild(st);
     }
-    if (st.getAttribute('data-v') === '3') return;
-    st.setAttribute('data-v', '3');
+    if (st.getAttribute('data-v') === '4') return;
+    st.setAttribute('data-v', '4');
     st.textContent = [
       '.mw-nm-value-cell{text-align:right;white-space:nowrap;overflow:visible}',
       'button.mw-nm-value-th{white-space:nowrap;cursor:pointer}',
       '.mw-nm-value{display:inline-block;line-height:1.2;box-sizing:border-box;vertical-align:middle}',
-      '.mw-nm-vtag{display:inline-block;padding:2px 5px;border-radius:4px;font:700 10px/1.4 -apple-system,BlinkMacSystemFont,"PingFang SC",sans-serif;white-space:nowrap;font-variant-numeric:tabular-nums;letter-spacing:.01em}',
-      '.mw-nm-vtag.mw-nm-vt-S{background:#d92d20;color:#fff;box-shadow:0 1px 3px rgba(217,45,32,.3)}',
-      '.mw-nm-vtag.mw-nm-vt-A{background:#b54708;color:#fff}',
-      '.mw-nm-vtag.mw-nm-vt-B{background:#067647;color:#fff}',
-      '.mw-nm-vtag.mw-nm-vt-THIN{background:rgba(245,158,11,.14);color:#d97706;border:1px solid rgba(245,158,11,.45)}',
-      '.mw-nm-value-none{color:var(--ink3,#7f8da3);font-size:12px}',
-      '.mw-nm-vroi{font:600 11px/1.3 -apple-system,BlinkMacSystemFont,"PingFang SC",sans-serif;font-variant-numeric:tabular-nums;padding:1px 2px;border-radius:4px;cursor:default}',
-      '.mw-nm-vroi-pos{color:#10b981;background:rgba(16,185,129,.09)}',
-      '.mw-nm-vroi-neg{color:#f04438;opacity:.8}',
-      '#tbl .tr.mw-nm-val-S{box-shadow:inset 3px 0 0 #f04438}',
-      '#tbl .tr.mw-nm-val-A{box-shadow:inset 3px 0 0 #f79009}',
-      '#tbl .tr.mw-nm-val-B{box-shadow:inset 3px 0 0 #12b76a}'
+      '.mw-nm-vroi{font:700 13px/1.3 -apple-system,BlinkMacSystemFont,"PingFang SC",sans-serif;font-variant-numeric:tabular-nums;padding:1px 2px;border-radius:4px;cursor:default}',
+      '.mw-nm-vroi-hi{color:#10b981}',
+      '.mw-nm-vroi-pos{color:#10b981;opacity:.7;font-weight:600}',
+      '.mw-nm-vroi-neg{color:#f04438;font-weight:600}',
+      '.mw-nm-value-none{color:var(--ink3,#7f8da3);font-size:12px}'
     ].join('\n');
   }
 
@@ -1237,29 +1236,6 @@
     });
     const head = tbl.querySelector('.tr.th');
     if (head) syncExtraTableCols(tbl, head);
-  }
-
-  function valueUntaggedReason(r, cfg) {
-    if (!r || !r.valid) {
-      return '原站未给出常见价（该词条在当前窗口成交不足 3 笔或暂无成交），缺少估值锚点，无法计算性价比';
-    }
-    const moneyFull = function (v) { return v != null ? Math.round(v).toLocaleString('en-US') : '—'; };
-    const pct1 = function (v) { return v != null ? (v >= 0 ? '+' : '') + (v * 100).toFixed(1) + '%' : '—'; };
-    let why = '';
-    if (r.sales < cfg.minSales) why = '成交 ' + r.sales + ' 笔 < ' + cfg.minSales + ' 笔下限';
-    else if (!(r.netProfit > 0)) why = '扣掉出货基准安全垫与交易费用后净收益为负，当前挂单价不便宜';
-    else why = '可算出净收益，但未达 S/A/B/薄利推荐门槛（综合分或净ROI/净利额未过线）';
-    const lines = [
-      why,
-      '估算净ROI ' + pct1(r.netRoi) + '，净赚约 ' + moneyFull(r.netProfit) + '（挂单 ' + moneyFull(r.price) + '，预计到手 ' + moneyFull(r.netExit) + '）'
-    ];
-    if (r.exitSource === 'deals') {
-      lines.push('真实成交锚定：出货基准 ' + moneyFull(r.refPrice) + '（近14天窗口样本 ' + r.recentCount + ' 笔；页面常见价 ' + moneyFull(r.commonPrice) + '，' + Math.round(r.sales) + '笔成交），当前页同 roll 可见 ' + r.groupSize + ' 条');
-      if (r.trendRatio != null && r.trendRatio < 0.92) lines.push('⚠ 近期成交价较常见价走弱 ' + Math.round((1 - r.trendRatio) * 100) + '%，谨防接跌价盘');
-    } else {
-      lines.push('估值来源：页面常见价 ' + moneyFull(r.commonPrice) + '（' + Math.round(r.sales) + '笔成交，扣 ' + Math.round(cfg.quickDiscountPct * 100) + '% 急售折价 + ' + Math.round(cfg.feePct * 100) + '% 费用；未命中页面逐笔成交）');
-    }
-    return lines.join('\n');
   }
 
   function syncValueHeader(th) {
@@ -1275,27 +1251,20 @@
     th.appendChild(em);
   }
 
-  // 排序：'desc' = 性价比最高在前（S→A→B→薄利，同级按综合分；未打标行按净ROI排在其后，无估算行最后）；
+  // 排序：'desc' = 净ROI从高到低（缺数据行最后）；
   //       'asc'  = 净ROI从低到高（缺数据行最后）；null = 还原站点原顺序（valueBaseOrder）。
   function applyValueSort(tbl, rows, scored) {
     let desired;
-    const rankTier = { S: 0, A: 1, B: 2, THIN: 3 };
     if (valueSort === 'desc') {
       valueSortApplied = true;
       desired = rows.slice().sort(function (ra, rb) {
         const a = scored[rows.indexOf(ra)], b = scored[rows.indexOf(rb)];
-        const ta = a && a.tier ? rankTier[a.tier] : 9;
-        const tb = b && b.tier ? rankTier[b.tier] : 9;
-        if (ta !== tb) return ta - tb;
-        if (a && b && a.tier && b.tier) {
-          return (b.score - a.score) || (b.netProfit - a.netProfit);
-        }
-        const na = a && a.netRoi != null ? a.netRoi : null;
-        const nb = b && b.netRoi != null ? b.netRoi : null;
+        const na = a && a.netRoi != null && isFinite(a.netRoi) ? a.netRoi : null;
+        const nb = b && b.netRoi != null && isFinite(b.netRoi) ? b.netRoi : null;
         if (na == null && nb == null) return 0;
         if (na == null) return 1;
         if (nb == null) return -1;
-        return nb - na;
+        return (nb - na) || ((b.netProfit || 0) - (a.netProfit || 0));
       });
     } else if (valueSort === 'asc') {
       valueSortApplied = true;
@@ -1405,6 +1374,11 @@
       };
     });
     const scored = scoreValueDeals(inputs, cfg);
+    // 同卖家多条高净收益（≥25%）挂单的复核提醒：只写进悬停，不改格子里的纯数值
+    const hotSellerCnt = {};
+    for (const r of scored) {
+      if (r.seller && r.valid && r.netRoi != null && r.netRoi >= 0.25) hotSellerCnt[r.seller] = (hotSellerCnt[r.seller] || 0) + 1;
+    }
     for (let i = 0; i < rows.length; i++) {
       const tr = inputs[i]._tr;
       let cell = tr.querySelector('.mw-nm-value-cell');
@@ -1418,31 +1392,26 @@
         inputs[i]._dealCell.insertAdjacentElement('afterend', cell);
       }
       const r = scored[i];
-      tr.classList.toggle('mw-nm-val-S', r.tier === 'S');
-      tr.classList.toggle('mw-nm-val-A', r.tier === 'A');
-      tr.classList.toggle('mw-nm-val-B', r.tier === 'B');
-      const title = r.code ? formatValueTitle(r, cfg) : valueUntaggedReason(r, cfg);
-      const sig = (r.code || 'none') + '|' + (r.tier || '') + '|' + (r.netProfit != null ? Math.round(r.netProfit) : '') + '|' + (r.netRoi != null ? Math.round(r.netRoi * 10000) : '') + '|' + (r.sellerWarn ? 1 : 0) + '|' + r.badge + '|' + title;
+      tr.classList.remove('mw-nm-val-S', 'mw-nm-val-A', 'mw-nm-val-B');
+      const extraWarns = [];
+      if (r.seller && hotSellerCnt[r.seller] > 1) {
+        extraWarns.push('⚠ 同一卖家在当前页有 ' + hotSellerCnt[r.seller] + ' 条净收益率 ≥25% 的挂单，买前请核对完整词条/隐藏属性');
+      }
+      const title = formatValueRoiTitle(r, cfg, extraWarns);
+      const showRoi = r.valid && r.netRoi != null && isFinite(r.netRoi);
+      const roiCls = !showRoi ? '' : (r.netRoi >= 0.25 ? 'mw-nm-vroi-hi' : (r.netRoi >= 0 ? 'mw-nm-vroi-pos' : 'mw-nm-vroi-neg'));
+      const text = showRoi ? ((r.netRoi >= 0 ? '+' : '') + Math.round(r.netRoi * 100) + '%') : '—';
+      const sig = 'num|' + text + '|' + roiCls + '|' + title;
       if (cell.getAttribute('data-mw-val') === sig && cell.firstElementChild) continue;
       cell.setAttribute('data-mw-val', sig);
       cell.title = title;
       cell.textContent = '';
       const badge = document.createElement('span');
-      const showRoi = !r.code && r.valid && r.netRoi != null && isFinite(r.netRoi);
-      badge.className = r.code ? 'mw-nm-value' : (showRoi ? ('mw-nm-value mw-nm-vroi ' + (r.netProfit > 0 ? 'mw-nm-vroi-pos' : 'mw-nm-vroi-neg')) : 'mw-nm-value mw-nm-value-none');
+      badge.className = 'mw-nm-value ' + (showRoi ? ('mw-nm-vroi ' + roiCls) : 'mw-nm-value-none');
       badge.setAttribute('data-mw-value', '1');
       badge.title = title;
-      if (r.code) {
-        const tag = document.createElement('b');
-        tag.className = 'mw-nm-vtag mw-nm-vt-' + r.tier;
-        tag.textContent = r.badge + (r.sellerWarn ? '⚠' : '');
-        badge.appendChild(tag);
-        badge.setAttribute('aria-label', r.label + '，净收益率 ' + (r.netRoi * 100).toFixed(1) + '%');
-      } else if (showRoi) {
-        badge.textContent = (r.netRoi >= 0 ? '+' : '') + Math.round(r.netRoi * 100) + '%';
-      } else {
-        badge.textContent = '—';
-      }
+      badge.textContent = text;
+      if (showRoi) badge.setAttribute('aria-label', '估算净收益率 ' + (r.netRoi * 100).toFixed(1) + '%');
       cell.appendChild(badge);
     }
 
@@ -1472,14 +1441,13 @@
     if (!tbl) return [];
     return Array.prototype.map.call(tbl.querySelectorAll('.tr[data-i]'), function (tr) {
       const cell = tr.querySelector('.mw-nm-value-cell');
-      const badge = cell ? cell.querySelector('.mw-nm-value') : null;
-      const tag = badge ? badge.querySelector('.mw-nm-vtag') : null;
+      const val = cell ? cell.querySelector('.mw-nm-value') : null;
       return {
         seller: txt(tr.querySelector('.c-seller .who b, .c-seller b')),
-        badge: tag ? norm(tag.textContent) : '',
-        text: badge ? norm(badge.textContent) : '',
-        tierClass: tr.classList.contains('mw-nm-val-S') ? 'S' : (tr.classList.contains('mw-nm-val-A') ? 'A' : (tr.classList.contains('mw-nm-val-B') ? 'B' : '')),
-        title: badge ? (badge.title || '') : (cell ? cell.title || '' : '')
+        badge: '',
+        text: val ? norm(val.textContent) : '',
+        tierClass: '',
+        title: val ? (val.title || '') : (cell ? cell.title || '' : '')
       };
     });
   }
@@ -7963,7 +7931,7 @@
     configData: cfgCollect,
     configSyncMeta: getCfgSyncMeta,
     configSyncNow: cfgSyncNow,
-    // 挂单列表「性价比」独立列（S / A / B / 薄利，可点击排序）
+    // 挂单列表「性价比」独立列（纯净收益率数值 + 颜色分档，可点击排序）
     scoreValueDeals: scoreValueDeals,
     valueRows: readValueRows,
     enhanceValueMarks: enhanceValueMarks,
