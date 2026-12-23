@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         mesos.watch 新上架监控（30秒刷新 + 多物品 + 浏览器通知）
 // @namespace    https://mesos.watch/
-// @version      3.18.0
+// @version      3.19.0
 // @updateURL    https://raw.githubusercontent.com/refanbanzhang/mesos-userscript/main/mesos-new-listing-monitor.user.js
 // @downloadURL  https://raw.githubusercontent.com/refanbanzhang/mesos-userscript/main/mesos-new-listing-monitor.user.js
 // @description  打开页面后直接在右下角显示监控面板（默认不开启，点「开启监控」开始）；面板可拖动标题栏移动、拖动右下角调整大小并自动记住位置和大小。定时刷新在售列表保持“出现”最新在前；自己勾选要监控哪些物品标签页，也可手动添加物品 ID；每个物品独立设置价格上限（留空 = 不限）、数量下限、装备可升级次数下限和攻击力下限（只通知单价低于该物品上限、数量不少于下限、剩余可升级次数与攻击力均不少于要求的新上架）；发现新上架时发送浏览器通知（通知正文带物品名、可升级次数与攻击力），点击通知或面板里的「新上架位置」可看原站房间小地图和红点定位，并有「推送历史」查看所有被推送过的新上架位置图；检查间隔可自定义。
@@ -25,7 +25,7 @@
   window.__mwNewMonitorLoaded = true;
   // 运行标记：在控制台输入 document.documentElement.dataset.mwNm 可确认脚本是否真的执行了
   try { document.documentElement.setAttribute('data-mw-nm', '1'); } catch (e) { /* ignore */ }
-  const VERSION = '3.18.0';
+  const VERSION = '3.19.0';
 
   // ======================= 配置 =======================
   const CFG = {
@@ -694,7 +694,7 @@
       }
       // 装备攻击力（原站 stats 里的 ATT / M.ATT；DOM 回退用，优先读行内 data 属性再解析属性文本）
       let atk = null;
-      const atkEl = tr.querySelector('.c-atk, [data-atk], [data-watk], [data-matk]');
+      const atkEl = tr.querySelector('.c-watk, .c-atk, [data-atk], [data-watk], [data-matk]');
       if (atkEl) {
         const ds = atkEl.dataset || {};
         const rawAtk = (ds.atk != null && ds.atk !== '') ? ds.atk
@@ -712,7 +712,7 @@
       let key = [seller, loc, price].filter(Boolean).join('|');
       if (!key) {
         const clone = tr.cloneNode(true);
-        clone.querySelectorAll('.c-seen').forEach((n) => n.remove());
+        clone.querySelectorAll('.c-seen, .mw-nm-peratk').forEach((n) => n.remove());
         key = 'raw|' + norm(clone.textContent);
       }
       rows.push({
@@ -736,6 +736,198 @@
     const chipTxt = left ? norm(left.textContent) : (chips ? norm(chips.textContent) : '');
     const shape = chips ? (chips.getAttribute('data-shape') || '') : '';
     return [getItemId(), scope, shape, chipTxt].join('||');
+  }
+
+  // ======================= 挂单列表：每点攻击价格（价格 ÷ 攻击力） =======================
+  // 在原站挂单表格 #tbl（.tbl.v2.lst，装备挂单）里、价格列后面插入一列「每攻」：
+  //   每点攻击价格 = 挂单价格 ÷ 攻击力（例：280k ÷ 75 ≈ 3.73k/攻）；
+  //   颜色按当前页所有可见行的对数值从低到高映射：最便宜绿色 → 黄色 → 最贵红色；
+  //   攻击力或价格缺失的行显示「—」。
+  // 站点每次重绘表格（innerHTML 整块替换）或窗口缩放改写 --cols 后会自动补回；
+  // 非装备物品（表格里没有 .c-watk 攻击力列）或走势图/卖家视图不处理。
+  const PA_COL_W = '58px';
+  const PA_HEAD_LABEL = '每攻';
+  const PA_HEAD_TITLE = '每点攻击价格 = 价格 ÷ 攻击力（越便宜越绿，越贵越红）';
+  let paTableTimer = null;
+  let paTblObs = null;
+  let paObsTbl = null;
+
+  // 把 --cols 的轨道列表按顶层空白切开（minmax(140px,1fr) 这类带括号的算一个轨道）
+  function tokenizeCols(raw) {
+    const s = String(raw == null ? '' : raw).trim();
+    const out = [];
+    if (!s) return out;
+    let cur = '';
+    let depth = 0;
+    for (let i = 0; i < s.length; i++) {
+      const ch = s.charAt(i);
+      if (ch === '(') depth++;
+      else if (ch === ')') depth = Math.max(0, depth - 1);
+      if (/\s/.test(ch) && depth === 0) {
+        if (cur) { out.push(cur); cur = ''; }
+      } else {
+        cur += ch;
+      }
+    }
+    if (cur) out.push(cur);
+    return out;
+  }
+
+  // 每点攻击价格文字：< 1000 取整；1000–9999 用两位小数 k（去掉末尾 0）；≥ 10000 用一位小数/整数 k
+  function fmtPerAtk(v) {
+    if (v == null || !isFinite(v) || v <= 0) return '—';
+    if (v >= 100000) return Math.round(v / 1000) + 'k';
+    if (v >= 10000) return (v / 1000).toFixed(1).replace(/\.0$/, '') + 'k';
+    if (v >= 1000) return (v / 1000).toFixed(2).replace(/0+$/, '').replace(/\.$/, '') + 'k';
+    return String(Math.round(v));
+  }
+
+  // rank：0（最便宜）→ 绿色，1（最贵）→ 红色，中间经过黄色
+  function perAtkColors(rank) {
+    const r = Math.max(0, Math.min(1, rank));
+    const hue = Math.round(145 * (1 - r));
+    return { hue: hue, fg: 'hsl(' + hue + ', 82%, 64%)', bg: 'hsla(' + hue + ', 80%, 50%, .16)' };
+  }
+
+  // 从原站行里读价格（.c-price 单元格）与攻击力（.c-watk / .c-atk 等）；读不到返回 null
+  function readRowPriceAtk(tr) {
+    const priceEl = tr.querySelector('.c-price .pr b') || tr.querySelector('.c-price .pr') || tr.querySelector('.c-price');
+    const price = priceEl ? parsePriceText(txt(priceEl)) : null;
+    let atk = null;
+    const atkEl = tr.querySelector('.c-watk, .c-atk, [data-atk], [data-watk], [data-matk]');
+    if (atkEl) {
+      const ds = atkEl.dataset || {};
+      const raw = (ds.atk != null && ds.atk !== '') ? ds.atk
+        : (ds.watk != null && ds.watk !== '') ? ds.watk
+          : (ds.matk != null && ds.matk !== '') ? ds.matk : txt(atkEl);
+      if (raw !== '' && isFinite(Number(raw))) atk = Number(raw);
+    }
+    return { price: price, atk: (atk != null && atk > 0) ? atk : null };
+  }
+
+  // 当前表格里每行的每点攻击价格与已渲染文字/颜色（测试与调试用）
+  function readPerAtkRows() {
+    const tbl = document.getElementById('tbl');
+    if (!tbl) return [];
+    const trs = tbl.querySelectorAll('.tr[data-i]');
+    const out = [];
+    for (const tr of trs) {
+      const pa = readRowPriceAtk(tr);
+      const per = (pa.price != null && pa.atk != null && pa.atk > 0) ? pa.price / pa.atk : null;
+      const cell = tr.querySelector('.mw-nm-peratk');
+      const b = cell ? cell.querySelector('.mw-nm-pa') : null;
+      out.push({
+        price: pa.price, atk: pa.atk, per: per,
+        text: b ? norm(b.textContent) : '',
+        color: b ? (b.style.color || '') : '',
+        bg: b ? (b.style.background || '') : '',
+        title: cell ? (cell.title || '') : '',
+      });
+    }
+    return out;
+  }
+
+  // 给表格补一列：站点写 --cols 时只含原列数，这里在「价格」列后插入我们的轨道；
+  // 当前 --cols 已包含我们的轨道（轨道数 = 表头子元素数）时不动。
+  function ensurePerAtkCols(tbl, head, ourTh) {
+    const toks = tokenizeCols(tbl.style.getPropertyValue('--cols'));
+    if (!toks.length) return;
+    const want = head.children.length;
+    if (toks.length !== want - 1) return;
+    const idx = Array.prototype.indexOf.call(head.children, ourTh);
+    if (idx < 0) return;
+    toks.splice(Math.min(idx, toks.length), 0, PA_COL_W);
+    tbl.style.setProperty('--cols', toks.join(' '));
+  }
+
+  function enhancePerAtkTable() {
+    paTableTimer = null;
+    const tbl = document.getElementById('tbl');
+    if (!tbl) return;
+    ensurePerAtkTableObs(tbl);
+    const isList = tbl.classList.contains('lst');
+    const head = isList ? tbl.querySelector('.tr.th') : null;
+    const priceTh = head ? head.querySelector('[data-sort="price"]') : null;
+    const rows = isList ? Array.prototype.slice.call(tbl.querySelectorAll('.tr[data-i]')) : [];
+    const hasAtk = rows.some(function (tr) { return !!tr.querySelector('.c-watk, .c-atk, [data-atk]'); });
+    if (!isList || !head || !priceTh || !rows.length || !hasAtk) return;
+
+    // 先算出所有行的每点攻击价格，再按对数值归一化（同一批可见行里越便宜越绿、越贵越红）
+    const vals = rows.map(function (tr) {
+      const pa = readRowPriceAtk(tr);
+      const per = (pa.price != null && pa.atk != null && pa.atk > 0) ? pa.price / pa.atk : null;
+      return { price: pa.price, atk: pa.atk, per: per };
+    });
+    const logs = vals.map(function (v) { return v.per; })
+      .filter(function (v) { return v != null && v > 0; })
+      .map(Math.log);
+    const lnMin = logs.length ? Math.min.apply(null, logs) : 0;
+    const lnMax = logs.length ? Math.max.apply(null, logs) : 0;
+
+    // 表头：价格列按钮后面插入「每攻」列标题
+    let th = head.querySelector('.mw-nm-peratk-th');
+    if (!th) {
+      th = document.createElement('span');
+      th.className = 'r mw-nm-peratk-th';
+      th.setAttribute('data-mw-nm-peratk', '1');
+      th.title = PA_HEAD_TITLE;
+      th.textContent = PA_HEAD_LABEL;
+      priceTh.insertAdjacentElement('afterend', th);
+    }
+
+    // 每行：价格单元格后面插入「每攻」单元格并着色
+    for (let i = 0; i < rows.length; i++) {
+      const tr = rows[i];
+      const priceCell = tr.querySelector('.c-price');
+      if (!priceCell) continue;
+      let cell = tr.querySelector('.mw-nm-peratk');
+      if (!cell) {
+        cell = document.createElement('span');
+        cell.className = 'r mw-nm-peratk';
+        cell.setAttribute('data-mw-nm-peratk', '1');
+        priceCell.insertAdjacentElement('afterend', cell);
+      }
+      const v = vals[i];
+      const per = v.per;
+      const sig = per == null ? 'na' : (v.price + '|' + v.atk + '|' + per);
+      if (cell.getAttribute('data-pa') !== sig) {
+        cell.setAttribute('data-pa', sig);
+        cell.textContent = '';
+        const b = document.createElement('b');
+        b.className = 'mw-nm-pa';
+        b.style.cssText = 'display:inline-block;padding:1px 5px;border-radius:5px;font-size:11px;font-weight:700;line-height:1.4;font-variant-numeric:tabular-nums;letter-spacing:-.01em;';
+        if (per == null) {
+          b.textContent = '—';
+          b.style.color = 'var(--ink3, #7f8da3)';
+          cell.title = '缺少价格或攻击力，无法计算每点攻击价格';
+        } else {
+          const rank = (lnMax > lnMin) ? (Math.log(per) - lnMin) / (lnMax - lnMin) : 0.5;
+          const col = perAtkColors(rank);
+          b.textContent = fmtPerAtk(per) + '/攻';
+          b.style.color = col.fg;
+          b.style.background = col.bg;
+          cell.title = '每点攻击 ≈ ' + Math.round(per).toLocaleString('en-US') + ' mesos（' + v.price.toLocaleString('en-US') + ' ÷ ' + v.atk + '）；越便宜越绿，越贵越红';
+        }
+        cell.appendChild(b);
+      }
+    }
+
+    ensurePerAtkCols(tbl, head, th);
+  }
+
+  function schedulePerAtkTable() {
+    if (paTableTimer) return;
+    paTableTimer = setTimeout(function () { try { enhancePerAtkTable(); } catch (e) { /* ignore */ } }, 30);
+  }
+
+  // 观察表格节点：重绘（子节点变化）或站点缩放时改写 style（--cols）都会触发补列
+  function ensurePerAtkTableObs(tbl) {
+    if (!tbl || paObsTbl === tbl) return;
+    paObsTbl = tbl;
+    if (!paTblObs) {
+      paTblObs = new MutationObserver(function () { schedulePerAtkTable(); });
+    }
+    try { paTblObs.observe(tbl, { childList: true, subtree: true, attributes: true, attributeFilter: ['style'] }); } catch (e) { /* ignore */ }
   }
 
   // ======================= 最近成交：合适的买入价 =======================
@@ -6379,6 +6571,7 @@
     mountUI();
     setMinimized(false);
     startObserver();
+    schedulePerAtkTable();
     try { console.info('[mesos 新上架监控] v' + VERSION + ' 面板已加载（#mw-nm-panel）'); } catch (e) { /* ignore */ }
 
     let on = false;
@@ -6401,6 +6594,7 @@
     if (observer || !window.MutationObserver || !document.body) return;
     observer = new MutationObserver(function () {
       scheduleBuyPriceUI();
+      schedulePerAtkTable();
       if (!state.enabled || state.busy) return;
       clearTimeout(observerTimer);
       observerTimer = setTimeout(function () {
@@ -6565,6 +6759,8 @@
       }
       if (state.enabled && !state.busy) updateNextLabel();
       try { updateBuyPriceUI(); } catch (e) { /* ignore */ }
+      // 表格节点被整块换掉时（少见）重新挂上观察器并补列
+      try { const t = document.getElementById('tbl'); if (t && paObsTbl !== t) schedulePerAtkTable(); } catch (e) { /* ignore */ }
     }, 1000);
   }
 
@@ -6744,5 +6940,9 @@
     configData: cfgCollect,
     configSyncMeta: getCfgSyncMeta,
     configSyncNow: cfgSyncNow,
+    // 挂单列表「每攻」列（每点攻击价格）
+    enhancePerAtk: enhancePerAtkTable,
+    perAtkRows: readPerAtkRows,
+    fmtPerAtk: fmtPerAtk,
   };
 })();
