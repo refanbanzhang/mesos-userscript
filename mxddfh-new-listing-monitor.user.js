@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         大富豪 新上架监控
 // @namespace    https://github.com/refanbanzhang/mesos-userscript
-// @version      0.1.0
+// @version      0.2.0
 // @description  在 mxddfh.com 物品页监控在售挂单：定时拉取物品页 HTML，发现新上架就响铃 + 弹浏览器通知 + 面板提示，支持价格上限过滤
 // @match        https://mxddfh.com/item/*
 // @match        https://www.mxddfh.com/item/*
@@ -15,7 +15,7 @@
 (function () {
   'use strict';
 
-  const VERSION = '0.1.0';
+  const VERSION = '0.2.0';
   const LS_SETTINGS = 'mdh-nm-settings-v1';
   const LS_HISTORY = 'mdh-nm-history-v1';
   const MAX_HISTORY = 100;
@@ -32,6 +32,7 @@
     enabled: false,        // 监控开关（刷新后恢复）
     minimized: false,
     geom: null,            // { right, bottom }
+    items: [],             // 额外监控的物品：[{ id, name, pmax }]（当前页物品始终监控，不在此列）
   };
 
   // ---------------------------------------------------------------- 工具
@@ -187,10 +188,8 @@
   const state = {
     itemId: '',
     itemName: '',
-    listings: [],
-    total: 0,
-    meta: {},
-    prevKeys: null,      // 上一轮抓取到的 key 集合（用于 diff）
+    monitors: [],        // [{ id, name, pmax, fixed, prevKeys, listings, total, meta, lastCheckAt, lastError }]
+    draftItems: null,    // 设置页里正在编辑的额外物品列表
     settings: Object.assign({}, DEFAULT_SETTINGS),
     pmaxNum: null,
     history: [],
@@ -216,6 +215,7 @@
     s.minimized = !!s.minimized;
     s.geom = s.geom && Number.isFinite(s.geom.right) && Number.isFinite(s.geom.bottom)
       ? { right: s.geom.right, bottom: s.geom.bottom } : null;
+    s.items = Array.isArray(saved.items) ? normalizeItems(saved.items) : [];
     state.settings = s;
     state.pmaxNum = s.pmax ? parseMoney(s.pmax) : null;
     if (!Number.isFinite(state.pmaxNum)) state.pmaxNum = null;
@@ -234,6 +234,73 @@
 
   function saveHistory() {
     try { localStorage.setItem(LS_HISTORY, JSON.stringify(state.history.slice(0, MAX_HISTORY))); } catch (e) { /* ignore */ }
+  }
+
+  // 物品 ID：接受纯数字、/item/69、完整链接
+  function normalizeItemId(raw) {
+    const t = String(raw == null ? '' : raw).trim();
+    if (/^\d+$/.test(t)) return t;
+    const m = t.match(/\/item\/(\d+)/);
+    return m ? m[1] : '';
+  }
+
+  function normalizeItems(arr) {
+    const out = [];
+    const seen = new Set();
+    for (const x of Array.isArray(arr) ? arr : []) {
+      const id = normalizeItemId(x && x.id);
+      if (!id || seen.has(id)) continue;
+      seen.add(id);
+      out.push({
+        id,
+        name: clean((x && x.name) || ''),
+        pmax: x && x.pmax != null ? String(x.pmax) : '',
+      });
+    }
+    return out;
+  }
+
+  // 当前页物品 + 设置里的额外物品 → state.monitors（保留已有物品的基线与最近结果）
+  function syncMonitors() {
+    const defs = [{ id: state.itemId, name: state.itemName || '', pmax: '', fixed: true }]
+      .concat(state.settings.items.filter((x) => x.id !== state.itemId).map((x) => ({ id: x.id, name: x.name || '', pmax: x.pmax || '', fixed: false })));
+    const next = defs.map((d) => {
+      const old = state.monitors.find((m) => m.id === d.id);
+      return {
+        id: d.id,
+        name: (old && old.name) || d.name || '',
+        pmax: d.fixed ? '' : (d.pmax || ''),
+        fixed: !!d.fixed,
+        prevKeys: old ? old.prevKeys : null,
+        listings: old ? old.listings : [],
+        total: old ? old.total : 0,
+        meta: old ? old.meta : {},
+        lastCheckAt: old ? old.lastCheckAt : 0,
+        lastError: old ? old.lastError : '',
+      };
+    });
+    state.monitors = next;
+    const cur = next[0];
+    if (cur && cur.name) state.itemName = cur.name;
+    for (const x of state.settings.items) {
+      const m = next.find((n) => n.id === x.id);
+      if (m && m.name && x.name !== m.name) x.name = m.name;
+    }
+  }
+
+  function curMonitor() {
+    return state.monitors[0] || { listings: [], total: 0, meta: {} };
+  }
+
+  function effectivePmax(m) {
+    const raw = m && m.pmax ? m.pmax : state.settings.pmax;
+    if (!raw) return null;
+    const n = parseMoney(raw);
+    return Number.isFinite(n) ? n : null;
+  }
+
+  function sleep(ms) {
+    return new Promise((resolve) => setTimeout(resolve, ms));
   }
 
   // ---------------------------------------------------------------- 提示音
@@ -367,66 +434,62 @@
     return m;
   }
 
-  function passesFilter(n) {
-    if (state.pmaxNum != null && n.price > state.pmaxNum) return 'price';
-    if (state.settings.onlyConfirmed && n.status === 'stale') return 'stale';
-    return '';
-  }
-
-  function pushNewListings(newOnes) {
-    const passed = [];
-    let blockedPrice = 0;
-    let blockedStale = 0;
-    for (const n of newOnes) {
-      const why = passesFilter(n);
-      if (why === 'price') { blockedPrice += 1; continue; }
-      if (why === 'stale') { blockedStale += 1; continue; }
-      passed.push(n);
-    }
-
+  function pushNewListings(found, blockedPrice, blockedStale, blockedPriceVals) {
     const now = Date.now();
-    for (const n of passed) {
+    for (const n of found) {
       const entry = {
         id: `${now}-${Math.random().toString(36).slice(2, 8)}`,
         key: n.key, price: n.price, seller: n.seller, store: n.store,
         location: n.location, listedAgo: n.listedAgo, status: n.status,
         statusText: n.statusText, sellerUrl: n.sellerUrl || '', foundAt: now,
-        itemId: state.itemId, itemName: state.itemName,
+        itemId: n.itemId, itemName: n.itemName,
       };
       state.cards.unshift(entry);
       state.history.unshift(entry);
     }
-    if (passed.length) {
+    if (found.length) {
       state.cards = state.cards.slice(0, MAX_CARDS);
       state.history = state.history.slice(0, MAX_HISTORY);
       saveHistory();
     }
 
     const bits = [];
-    if (passed.length) bits.push(`发现 ${passed.length} 条新上架`);
-    if (blockedPrice) bits.push(`${blockedPrice} 条高于价格上限 ${fmtMoney(state.pmaxNum)} 未通知`);
+    if (found.length) bits.push(`发现 ${found.length} 条新上架`);
+    if (blockedPrice) {
+      const priceHint = blockedPriceVals && blockedPriceVals.size === 1 ? ` ${fmtMoney([...blockedPriceVals][0])}` : '';
+      bits.push(`${blockedPrice} 条高于价格上限${priceHint} 未通知`);
+    }
     if (blockedStale) bits.push(`${blockedStale} 条「可能已被买走」未通知`);
     if (bits.length) state.msg = bits.join('，');
 
-    if (!passed.length) return;
+    if (!found.length) return;
 
     startAlarm();
-    const name = state.itemName || `物品 ${state.itemId}`;
     const label = (n) => `${fmtMoney(n.price)} · ${n.seller}${n.store ? ' · ' + n.store : ''} · ${n.location || '位置未知'}${n.listedAgo ? ' · 上架 ' + n.listedAgo : ''}${n.status === 'stale' ? '（可能已被买走）' : ''}`;
 
-    if (passed.length <= 3) {
-      for (const n of passed) {
-        sendNotification(`🔔 ${name} 新上架 ${fmtMoney(n.price)}`, label(n), n.key, () => locateListing(n));
+    // 按物品分组发桌面通知
+    const groups = new Map();
+    for (const n of found) {
+      const k = String(n.itemId || '');
+      if (!groups.has(k)) groups.set(k, { name: n.itemName || `物品 ${k}`, list: [] });
+      groups.get(k).list.push(n);
+    }
+    for (const g of groups.values()) {
+      if (g.list.length <= 3) {
+        for (const n of g.list) {
+          sendNotification(`🔔 ${g.name} 新上架 ${fmtMoney(n.price)}`, label(n), n.key, () => locateListing(n));
+        }
+      } else {
+        const body = g.list.slice(0, 3).map(label).join('\n') + `\n…共 ${g.list.length} 条`;
+        sendNotification(`🔔 ${g.name} 新上架 ×${g.list.length}`, body, `mdh-batch-${now}-${g.list[0].itemId || ''}`, () => {
+          const first = g.list[0];
+          if (first) locateListing(first);
+        });
       }
-    } else {
-      const body = passed.slice(0, 3).map(label).join('\n') + `\n…共 ${passed.length} 条`;
-      sendNotification(`🔔 ${name} 新上架 ×${passed.length}`, body, `mdh-batch-${now}`, () => {
-        const first = passed[0];
-        if (first) locateListing(first);
-      });
     }
   }
 
+  // 一轮检查：逐个物品拉取物品页 HTML，和各自上一轮的 key 集合对比
   async function check(opts) {
     opts = opts || {};
     if (state.checking) return;
@@ -434,35 +497,82 @@
     state.lastError = '';
     render();
 
+    const baselineAll = !!opts.baseline;
+    const monitors = state.monitors.slice();
+    const found = [];
+    const blockedPriceVals = new Set();
+    const baselineBits = [];
+    let blockedPrice = 0;
+    let blockedStale = 0;
+    let anyErr = '';
+    let namesChanged = false;
+
     try {
-      const doc = await fetchItemHtml(state.itemId);
-      const rows = parseListingsFromDoc(doc);
-      const meta = parseMeta(doc, rows);
-      state.listings = rows;
-      state.total = meta.total;
-      state.meta = meta;
-      if (meta.name) state.itemName = meta.name;
+      for (let i = 0; i < monitors.length; i++) {
+        const m = monitors[i];
+        if (i > 0) await sleep(250);
+        try {
+          const doc = await fetchItemHtml(m.id);
+          const rows = parseListingsFromDoc(doc);
+          const meta = parseMeta(doc, rows);
+          m.listings = rows;
+          m.total = meta.total;
+          m.meta = meta;
+          if (meta.name && meta.name !== m.name) {
+            m.name = meta.name;
+            if (m.fixed) state.itemName = meta.name;
+            else {
+              const it = state.settings.items.find((x) => x.id === m.id);
+              if (it && it.name !== meta.name) { it.name = meta.name; namesChanged = true; }
+            }
+          }
+          const keys = new Set(rows.map((r) => r.key));
+          const isBase = baselineAll || m.prevKeys === null;
+          const newOnes = isBase ? [] : rows.filter((r) => !m.prevKeys.has(r.key));
+          m.prevKeys = keys;
+          m.lastCheckAt = Date.now();
+          m.lastError = '';
 
-      const keys = new Set(rows.map((r) => r.key));
-      const baseline = !!opts.baseline || state.prevKeys === null;
-      let newOnes = [];
-      if (!baseline) newOnes = rows.filter((r) => !state.prevKeys.has(r.key));
-      state.prevKeys = keys;
+          if (isBase) {
+            baselineBits.push(monitors.length > 1 ? `${m.name || '物品 ' + m.id} ${rows.length} 条` : `当前在售 ${rows.length} 条`);
+          } else if (newOnes.length) {
+            const pmax = effectivePmax(m);
+            for (const n of newOnes) {
+              if (pmax != null && n.price > pmax) { blockedPrice += 1; blockedPriceVals.add(pmax); continue; }
+              if (state.settings.onlyConfirmed && n.status === 'stale') { blockedStale += 1; continue; }
+              found.push(Object.assign({}, n, { itemId: m.id, itemName: m.name || `物品 ${m.id}` }));
+            }
+          }
+        } catch (err) {
+          m.lastCheckAt = Date.now();
+          m.lastError = humanErr(err);
+          if (!anyErr) anyErr = monitors.length > 1 ? `${m.name || '物品 ' + m.id}：${m.lastError}` : m.lastError;
+        }
+      }
 
-      state.lastCheckAt = Date.now();
-      if (baseline) {
-        state.msg = `基线已建立：当前在售 ${rows.length} 条`;
-      } else if (newOnes.length) {
+      state.lastError = anyErr;
+      state.lastCheckAt = Math.max(0, ...monitors.map((m) => m.lastCheckAt || 0));
+
+      if (found.length || blockedPrice || blockedStale) {
         state.msg = '';
-        pushNewListings(newOnes);
-      } else {
+        pushNewListings(found, blockedPrice, blockedStale, blockedPriceVals);
+        if (baselineBits.length) state.msg = `${state.msg}；基线已建立：${baselineBits.join('，')}`;
+      } else if (baselineBits.length) {
+        state.msg = `基线已建立：${baselineBits.join('，')}`;
+      } else if (!anyErr) {
         state.msg = state.settings.enabled ? '本轮没有新上架' : '';
       }
-    } catch (err) {
-      state.lastError = humanErr(err);
-      state.lastCheckAt = Date.now();
-      state.msg = '';
     } finally {
+      // 检查期间如果设置里增删了物品，把本轮结果按 id 写回当前 monitors
+      for (const m of monitors) {
+        const live = state.monitors.find((x) => x.id === m.id);
+        if (live && live !== m) {
+          live.listings = m.listings; live.total = m.total; live.meta = m.meta;
+          live.prevKeys = m.prevKeys; live.lastCheckAt = m.lastCheckAt; live.lastError = m.lastError;
+          if (m.name) live.name = m.name;
+        }
+      }
+      if (namesChanged) persistSettings();
       state.checking = false;
       scheduleNext();
       render();
@@ -534,7 +644,7 @@
     persistSettings();
     getAudio();
     requestNotifyPermission();
-    state.msg = '已开启监控，正在读取在售列表…';
+    state.msg = `已开启监控，正在读取 ${state.monitors.length} 个物品的在售列表…`;
     state.nextCheckAt = Date.now() + state.settings.interval * 1000;
     startTicker();
     render();
@@ -620,6 +730,15 @@
   }
 
   function locateListing(n) {
+    if (n.itemId && n.itemId !== state.itemId) {
+      const url = `${location.origin}/item/${n.itemId}?sale_sort=new#on-sale`;
+      const w = window.open(url, '_blank');
+      if (w) { try { w.opener = null; } catch (e) { /* ignore */ } }
+      else location.href = url;
+      state.msg = `已在新标签页打开 ${n.itemName || '物品 #' + n.itemId}（当前页是另一个物品）`;
+      render();
+      return;
+    }
     let row = findRowEl(n);
     let injected = false;
     if (!row) {
@@ -733,6 +852,24 @@
 #mdh-nm-panel .mdh-check { display: flex; align-items: center; gap: 6px; font-size: 12px; color: #cbd6ea; margin-bottom: 8px; cursor: pointer; }
 #mdh-nm-panel .mdh-set-foot { display: flex; gap: 6px; margin-top: 4px; }
 #mdh-nm-panel .mdh-set-msg { font-size: 12px; color: #f87171; min-height: 16px; margin-top: 4px; }
+#mdh-nm-panel .mdh-items { display: flex; flex-direction: column; gap: 6px; }
+#mdh-nm-panel .mdh-item {
+  display: flex; align-items: center; gap: 6px; background: #0f1a33;
+  border: 1px solid rgba(38,56,90,.9); border-radius: 10px; padding: 5px 7px;
+}
+#mdh-nm-panel .mdh-item-main { min-width: 0; flex: 1; display: flex; flex-direction: column; line-height: 1.25; }
+#mdh-nm-panel .mdh-item-name { font-size: 12px; color: #e8eefa; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+#mdh-nm-panel .mdh-item-sub { font-size: 11px; color: #8090b2; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+#mdh-nm-panel .mdh-item-pmax { width: 88px; flex: 0 0 auto; padding: 4px 6px; font-size: 12px; }
+#mdh-nm-panel .mdh-item-x {
+  flex: 0 0 auto; width: 22px; height: 22px; padding: 0; display: inline-flex; align-items: center; justify-content: center;
+  border-radius: 999px; border: 1px solid rgba(38,56,90,.95); background: transparent; color: #8090b2; font: 13px/1 inherit; cursor: pointer;
+}
+#mdh-nm-panel .mdh-item-x:hover { color: #f87171; border-color: rgba(248,113,113,.6); }
+#mdh-nm-panel .mdh-add { display: flex; gap: 6px; }
+#mdh-nm-panel .mdh-add .mdh-field { flex: 1; min-width: 0; }
+#mdh-nm-panel .mdh-add .mdh-btn { flex: 0 0 auto; padding: 6px 12px; }
+#mdh-nm-panel .mdh-card-item { font-size: 11px; color: #ffc44a; margin-top: 4px; word-break: break-all; }
 @keyframes mdh-flash {
   0%, 100% { box-shadow: inset 0 0 0 2px transparent; }
   20%, 60% { box-shadow: inset 0 0 0 2px #ffc44a; background: rgba(255,196,74,.08); border-radius: 8px; }
@@ -802,6 +939,16 @@
 
     const setPage = h('div', { class: 'mdh-body', 'data-el': 'setPage', hidden: true },
       h('div', { class: 'mdh-row' },
+        h('label', { class: 'mdh-label', text: '监控的物品' }),
+        h('div', { class: 'mdh-items', 'data-el': 'itemList' }),
+        h('div', { class: 'mdh-add' },
+          h('input', { class: 'mdh-field', 'data-el': 'addItemInput', type: 'text', placeholder: '物品 ID 或链接，如 69 或 /item/69' }),
+          h('button', { class: 'mdh-btn', 'data-el': 'btnAddItem', type: 'button', text: '添加' })
+        ),
+        h('span', { class: 'mdh-hint', text: '当前页的物品始终监控；其他物品填 ID 添加即可，不用另开标签页。每多一个物品每轮多拉一次页面，会占用站点今日刷新次数（1,500 次/天）。' }),
+        h('div', { class: 'mdh-set-msg', 'data-el': 'itemMsg' })
+      ),
+      h('div', { class: 'mdh-row' },
         h('label', { class: 'mdh-label', text: '检查间隔（秒）' }),
         h('input', { class: 'mdh-field', 'data-el': 'setInterval', type: 'number', min: '10', max: '3600', step: '1' }),
         h('span', { class: 'mdh-hint', text: '10–3600 秒。站点每天刷新次数有限（1,500 次），间隔别设太短。' })
@@ -868,6 +1015,20 @@
 
     els.setSave.addEventListener('click', () => saveSettingsForm());
     els.setClose.addEventListener('click', () => closeSettings());
+
+    els.btnAddItem.addEventListener('click', () => addDraftItem());
+    els.addItemInput.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') { e.preventDefault(); addDraftItem(); }
+    });
+    els.itemList.addEventListener('click', (e) => {
+      const b = e.target.closest('[data-item-remove]');
+      if (!b) return;
+      collectDraftPmax();
+      const id = b.dataset.itemRemove;
+      state.draftItems = (state.draftItems || []).filter((x) => x.id !== id);
+      els.itemMsg.textContent = '';
+      renderItemRows();
+    });
 
     els.btnHist.addEventListener('click', () => {
       if (!els.histPage.hidden) closeHistory();
@@ -959,12 +1120,69 @@
     render();
   }
 
+  function renderItemRows() {
+    if (!els || !els.itemList) return;
+    const list = els.itemList;
+    list.textContent = '';
+    list.appendChild(h('div', { class: 'mdh-item', dataset: { item: state.itemId } },
+      h('div', { class: 'mdh-item-main' },
+        h('span', { class: 'mdh-item-name', text: state.itemName || ('物品 #' + state.itemId) }),
+        h('span', { class: 'mdh-item-sub', text: `#${state.itemId} · 当前页（跟随全局价格上限）` })
+      )
+    ));
+    for (const it of state.draftItems || []) {
+      list.appendChild(h('div', { class: 'mdh-item', dataset: { item: it.id } },
+        h('div', { class: 'mdh-item-main' },
+          h('span', { class: 'mdh-item-name', text: it.name || ('物品 #' + it.id) }),
+          h('span', { class: 'mdh-item-sub', text: '#' + it.id })
+        ),
+        h('input', { class: 'mdh-field mdh-item-pmax', type: 'text', placeholder: '价≤ 跟随全局', value: it.pmax || '', dataset: { itemPmax: it.id } }),
+        h('button', { class: 'mdh-item-x', type: 'button', title: '移除', dataset: { itemRemove: it.id } }, '×')
+      ));
+    }
+  }
+
+  function collectDraftPmax() {
+    if (!els || !els.itemList || !state.draftItems) return;
+    els.itemList.querySelectorAll('[data-item-pmax]').forEach((inp) => {
+      const it = state.draftItems.find((x) => x.id === inp.dataset.itemPmax);
+      if (it) it.pmax = String(inp.value || '').trim();
+    });
+  }
+
+  function addDraftItem() {
+    collectDraftPmax();
+    els.itemMsg.textContent = '';
+    const raw = String(els.addItemInput.value || '').trim();
+    const id = normalizeItemId(raw);
+    if (!id) { els.itemMsg.textContent = '填物品 ID（如 69）或物品页链接'; return; }
+    if (id === state.itemId) { els.itemMsg.textContent = '这个就是当前页的物品，已经在监控里了'; return; }
+    if ((state.draftItems || []).some((x) => x.id === id)) { els.itemMsg.textContent = `物品 #${id} 已在列表里`; return; }
+    const it = { id, name: '', pmax: '' };
+    state.draftItems.push(it);
+    els.addItemInput.value = '';
+    renderItemRows();
+    // 拉一次物品页拿名字（不建立基线）
+    fetchItemHtml(id).then((doc) => {
+      const rows = parseListingsFromDoc(doc);
+      const meta = parseMeta(doc, rows);
+      if (meta.name && state.draftItems && state.draftItems.indexOf(it) >= 0) {
+        it.name = meta.name;
+        renderItemRows();
+      }
+    }).catch(() => {});
+  }
+
   function openSettings() {
     els.setInterval.value = String(state.settings.interval);
     els.setPmax.value = state.settings.pmax || '';
     els.setOnlyConfirmed.checked = !!state.settings.onlyConfirmed;
     els.setNotify.checked = !!state.settings.notify;
     els.setMsg.textContent = '';
+    els.itemMsg.textContent = '';
+    els.addItemInput.value = '';
+    state.draftItems = state.settings.items.map((x) => Object.assign({}, x));
+    renderItemRows();
     els.setPage.hidden = false;
     els.mainPage.hidden = true;
     els.histPage.hidden = true;
@@ -975,6 +1193,7 @@
     els.setPage.hidden = true;
     els.mainPage.hidden = false;
     els.btnSettings.title = '设置';
+    state.draftItems = null;
     render();
   }
 
@@ -1006,12 +1225,25 @@
         return;
       }
     }
+    collectDraftPmax();
+    const draft = state.draftItems || [];
+    for (const it of draft) {
+      if (it.pmax) {
+        const n = parseMoney(it.pmax);
+        if (!Number.isFinite(n) || n < 1) {
+          els.setMsg.textContent = `物品 #${it.id} 的价格上限看不懂（填 16000 / 16k / 1.6万 这种；留空 = 跟随全局）`;
+          return;
+        }
+      }
+    }
     state.settings.interval = iv;
     state.settings.pmax = raw;
     state.pmaxNum = num;
     state.settings.onlyConfirmed = !!els.setOnlyConfirmed.checked;
     state.settings.notify = !!els.setNotify.checked;
+    state.settings.items = draft.map((x) => ({ id: x.id, name: x.name || '', pmax: x.pmax || '' }));
     persistSettings();
+    syncMonitors();
     if (state.settings.enabled) state.nextCheckAt = Date.now() + iv * 1000;
     closeSettings();
     state.msg = '设置已保存';
@@ -1021,22 +1253,25 @@
   // ---------------------------------------------------------------- 渲染
 
   function statusText() {
+    const multi = state.monitors.length > 1 ? `${state.monitors.length} 个物品 · ` : '';
     if (!state.settings.enabled) {
-      return state.lastCheckAt ? `未开启 · 上次检查 ${fmtTime(state.lastCheckAt)}` : '未开启 · 点底部「开启监控」';
+      return state.lastCheckAt ? `未开启 · ${multi}上次检查 ${fmtTime(state.lastCheckAt)}` : '未开启 · 点底部「开启监控」';
     }
-    if (state.checking) return '监控中 · 正在检查…';
-    if (state.lastError) return `监控中 · 检查失败：${state.lastError}`;
-    if (!state.lastCheckAt) return '监控中 · 准备第一次检查…';
+    if (state.checking) return `监控中 · ${multi}正在检查…`;
+    if (state.lastError) return `监控中 · ${multi}检查失败：${state.lastError}`;
+    if (!state.lastCheckAt) return `监控中 · ${multi}准备第一次检查…`;
     const remain = state.nextCheckAt ? Math.max(0, Math.ceil((state.nextCheckAt - Date.now()) / 1000)) : 0;
-    return `监控中 · 上次 ${fmtTime(state.lastCheckAt)} · ${remain} 秒后检查`;
+    return `监控中 · ${multi}上次 ${fmtTime(state.lastCheckAt)} · ${remain} 秒后检查`;
   }
 
   function metaText() {
+    const cur = curMonitor();
+    const meta = cur.meta || {};
     const parts = [];
-    if (state.total) parts.push(`在售 ${state.total} 条`);
-    if (state.meta.low) parts.push(`最低在售 ${state.meta.low}`);
-    if (state.meta.normal) parts.push(`行情 ${state.meta.normal}`);
-    if (state.meta.sold) parts.push(`24h 成交 ${state.meta.sold}`);
+    if (cur.total) parts.push(`在售 ${cur.total} 条`);
+    if (meta.low) parts.push(`最低在售 ${meta.low}`);
+    if (meta.normal) parts.push(`行情 ${meta.normal}`);
+    if (meta.sold) parts.push(`24h 成交 ${meta.sold}`);
     return parts.join(' · ');
   }
 
@@ -1044,7 +1279,7 @@
     const tagCls = n.status === 'confirmed' ? 'mdh-ok' : n.status === 'stale' ? 'mdh-warn' : 'mdh-unk';
     const tagText = n.status === 'confirmed' ? '确认还在' : n.status === 'stale' ? '可能已被买走' : '状态未知';
     const when = isHist
-      ? `推送 ${fmtDateTime(n.foundAt)}${n.itemName ? ' · ' + n.itemName : ''}`
+      ? `推送 ${fmtDateTime(n.foundAt)}`
       : `发现 ${fmtTime(n.foundAt)}`;
     const el = h('div', { class: 'mdh-card', dataset: { key: n.key || '' } },
       h('div', { class: 'mdh-card-top' },
@@ -1052,6 +1287,7 @@
         h('span', { class: `mdh-tag ${tagCls}`, text: tagText }),
         n.listedAgo ? h('span', { class: 'mdh-ago', text: `上架 ${n.listedAgo}` }) : null
       ),
+      (n.itemName && (state.monitors.length > 1 || isHist)) ? h('div', { class: 'mdh-card-item', text: n.itemName }) : null,
       h('div', { class: 'mdh-card-mid' },
         h('span', { class: 'mdh-seller', text: n.seller || '未知卖家' }),
         n.store ? h('span', { class: 'mdh-store', text: n.store }) : null
@@ -1074,7 +1310,7 @@
     const s = state.settings;
     els.panel.classList.toggle('is-min', !!s.minimized);
     els.dot.className = `mdh-dot${s.enabled ? (state.lastError ? ' is-warn' : ' is-on') : ''}`;
-    els.itemName.textContent = state.itemName || `物品 ${state.itemId}`;
+    els.itemName.textContent = (state.itemName || `物品 ${state.itemId}`) + (state.monitors.length > 1 ? ` · 共 ${state.monitors.length} 个物品` : '');
     els.itemName.title = state.itemName || '';
     els.btnMute.textContent = s.sound ? '🔊' : '🔇';
     els.btnMute.title = s.sound ? '提示音：开（点击静音）' : '提示音：关（点击开启）';
@@ -1108,11 +1344,18 @@
     state.history = loadHistory();
 
     // 先用页面当前 DOM 作为展示与名称来源
-    state.listings = parseListingsFromDoc(document);
-    const meta = parseMeta(document, state.listings);
-    state.total = meta.total;
-    state.meta = meta;
-    state.itemName = meta.name || clean(document.title || '').replace(/\s*[·\-|]\s*大富豪\s*$/, '');
+    const domRows = parseListingsFromDoc(document);
+    const domMeta = parseMeta(document, domRows);
+    state.itemName = domMeta.name || clean(document.title || '').replace(/\s*[·\-|]\s*大富豪\s*$/, '');
+
+    syncMonitors();
+    const cur = state.monitors[0];
+    if (cur) {
+      if (!cur.name) cur.name = state.itemName;
+      cur.listings = domRows;
+      cur.total = domMeta.total;
+      cur.meta = domMeta;
+    }
 
     injectStyle();
     buildPanel();
@@ -1128,6 +1371,7 @@
     window.__mdhNM = {
       version: VERSION,
       get state() {
+        const cur = curMonitor();
         return {
           itemId: state.itemId,
           itemName: state.itemName,
@@ -1136,16 +1380,22 @@
           lastCheckAt: state.lastCheckAt,
           lastError: state.lastError,
           nextCheckAt: state.nextCheckAt,
-          total: state.total,
-          meta: Object.assign({}, state.meta),
-          listings: state.listings.map((x) => Object.assign({}, x)),
+          total: cur.total || 0,
+          meta: Object.assign({}, cur.meta || {}),
+          listings: (cur.listings || []).map((x) => Object.assign({}, x)),
           cards: state.cards.slice(),
           history: state.history.slice(),
-          prevKeys: state.prevKeys ? [...state.prevKeys] : null,
+          prevKeys: cur.prevKeys ? [...cur.prevKeys] : null,
           pmaxNum: state.pmaxNum,
           msg: state.msg,
           settings: JSON.parse(JSON.stringify(state.settings)),
           alarmActive: alarm.active,
+          monitors: state.monitors.map((m) => ({
+            id: m.id, name: m.name, pmax: m.pmax, fixed: !!m.fixed,
+            total: m.total || 0, count: (m.listings || []).length,
+            prevKeys: m.prevKeys ? [...m.prevKeys] : null,
+            lastCheckAt: m.lastCheckAt || 0, lastError: m.lastError || '',
+          })),
         };
       },
       check: (opts) => check(opts || {}),
@@ -1165,7 +1415,9 @@
           const n = p.pmax ? parseMoney(p.pmax) : null;
           state.pmaxNum = Number.isFinite(n) ? n : null;
         }
+        if (p.items != null) p.items = normalizeItems(p.items);
         Object.assign(state.settings, p);
+        if (p.items != null || p.pmax != null) syncMonitors();
         persistSettings();
         if (state.settings.enabled) state.nextCheckAt = Date.now() + state.settings.interval * 1000;
         render();
@@ -1186,9 +1438,12 @@
         try { localStorage.removeItem(LS_SETTINGS); localStorage.removeItem(LS_HISTORY); } catch (e) { /* ignore */ }
         state.cards = [];
         state.history = [];
-        state.prevKeys = null;
         state.msg = '';
+        state.lastError = '';
+        state.lastCheckAt = 0;
+        state.monitors = [];
         loadSettings();
+        syncMonitors();
         render();
       },
     };
