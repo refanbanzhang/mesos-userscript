@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         mesos.watch 新上架监控（30秒刷新 + 多物品 + 浏览器通知）
 // @namespace    https://mesos.watch/
-// @version      3.17.0
+// @version      3.18.0
 // @updateURL    https://raw.githubusercontent.com/refanbanzhang/mesos-userscript/main/mesos-new-listing-monitor.user.js
 // @downloadURL  https://raw.githubusercontent.com/refanbanzhang/mesos-userscript/main/mesos-new-listing-monitor.user.js
 // @description  打开页面后直接在右下角显示监控面板（默认不开启，点「开启监控」开始）；面板可拖动标题栏移动、拖动右下角调整大小并自动记住位置和大小。定时刷新在售列表保持“出现”最新在前；自己勾选要监控哪些物品标签页，也可手动添加物品 ID；每个物品独立设置价格上限（留空 = 不限）、数量下限、装备可升级次数下限和攻击力下限（只通知单价低于该物品上限、数量不少于下限、剩余可升级次数与攻击力均不少于要求的新上架）；发现新上架时发送浏览器通知（通知正文带物品名、可升级次数与攻击力），点击通知或面板里的「新上架位置」可看原站房间小地图和红点定位，并有「推送历史」查看所有被推送过的新上架位置图；检查间隔可自定义。
@@ -25,7 +25,7 @@
   window.__mwNewMonitorLoaded = true;
   // 运行标记：在控制台输入 document.documentElement.dataset.mwNm 可确认脚本是否真的执行了
   try { document.documentElement.setAttribute('data-mw-nm', '1'); } catch (e) { /* ignore */ }
-  const VERSION = '3.17.0';
+  const VERSION = '3.18.0';
 
   // ======================= 配置 =======================
   const CFG = {
@@ -4455,7 +4455,8 @@
       icon: iconUrl(),
       tag: 'mw-nm-test-' + Date.now(),
     });
-    setMsg(ok ? '已发送测试通知。如果没看到，请检查系统通知权限和勿扰/专注模式。' : '测试通知发送失败。');
+    // 发送成功时不再在面板消息条里提示（避免多余文案）；只有失败才提示
+    if (!ok) setMsg('测试通知发送失败。');
   }
 
   function highlightRows(added) {
