@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         mesos.watch 新上架监控（30秒刷新 + 多物品 + 浏览器通知）
 // @namespace    https://mesos.watch/
-// @version      3.28.0
+// @version      3.32.0
 // @updateURL    https://raw.githubusercontent.com/refanbanzhang/mesos-userscript/main/mesos-new-listing-monitor.user.js
 // @downloadURL  https://raw.githubusercontent.com/refanbanzhang/mesos-userscript/main/mesos-new-listing-monitor.user.js
 // @description  打开页面后直接在右下角显示监控面板（默认不开启，点「开启监控」开始）；面板可拖动标题栏移动、拖动右下角调整大小并自动记住位置和大小。定时刷新在售列表保持“出现”最新在前；自己勾选要监控哪些物品标签页，也可手动添加物品 ID；每个物品独立设置价格上限（留空 = 不限）、数量下限、装备可升级次数下限和攻击力下限（只通知单价低于该物品上限、数量不少于下限、剩余可升级次数与攻击力均不少于要求的新上架）；发现新上架时发送浏览器通知（通知正文带物品名、可升级次数与攻击力），点击通知或面板里的「新上架位置」可看原站房间小地图和红点定位，并有「推送历史」查看所有被推送过的新上架位置图；检查间隔可自定义。
@@ -25,7 +25,7 @@
   window.__mwNewMonitorLoaded = true;
   // 运行标记：在控制台输入 document.documentElement.dataset.mwNm 可确认脚本是否真的执行了
   try { document.documentElement.setAttribute('data-mw-nm', '1'); } catch (e) { /* ignore */ }
-  const VERSION = '3.28.0';
+  const VERSION = '3.32.0';
 
   // ======================= 配置 =======================
   const CFG = {
@@ -128,7 +128,7 @@
   let increasedContrast = false;   // 系统「增强对比度」：命中时加深发丝描边和次级文字
   let mqReduceTrans = null;        // matchMedia('(prefers-reduced-transparency: reduce)')，不支持时为 null
   let mqMoreContrast = null;       // matchMedia('(prefers-contrast: more)')，不支持时为 null
-  let msgText = ''; // 默认不显示消息条（.mw-nm-msg:empty 隐藏），有检查结果 / 操作提示时才出现
+  let msgText = ''; // 面板消息条已移除（.mw-nm-msg 节点保留 hidden 仅作状态/测试读取）
   let feedEmptyDeadline = 0; // 空状态引导自动隐藏的截止时间戳（0 = 还没开始计时）
   let feedEmptyTimer = 0;
   let observer = null;
@@ -719,7 +719,7 @@
       let key = [seller, loc, price].filter(Boolean).join('|');
       if (!key) {
         const clone = tr.cloneNode(true);
-        clone.querySelectorAll('.c-seen, .mw-nm-value, .mw-nm-value-cell, .mw-nm-value-th').forEach((n) => n.remove());
+        clone.querySelectorAll('.c-seen').forEach((n) => n.remove());
         key = 'raw|' + norm(clone.textContent);
       }
       rows.push({
@@ -745,714 +745,225 @@
     return [getItemId(), scope, shape, chipTxt].join('||');
   }
 
-  // ======================= 挂单列表：自定义列公共工具 =======================
-  // 「性价比」列与监控/性价比算法共用的价格、攻击力读取与 --cols 网格轨道工具。
-  // 把 --cols 的轨道列表按顶层空白切开（minmax(140px,1fr) 这类带括号的算一个轨道）
-  function tokenizeCols(raw) {
-    const s = String(raw == null ? '' : raw).trim();
-    const out = [];
-    if (!s) return out;
-    let cur = '';
-    let depth = 0;
-    for (let i = 0; i < s.length; i++) {
-      const ch = s.charAt(i);
-      if (ch === '(') depth++;
-      else if (ch === ')') depth = Math.max(0, depth - 1);
-      if (/\s/.test(ch) && depth === 0) {
-        if (cur) { out.push(cur); cur = ''; }
-      } else {
-        cur += ch;
-      }
+  // ======================= 挂单列表上方：热门攻击力横条（按成交笔数统计买得最多的攻击力） =======================
+  // 数据源：页面内存 LIVE.sales[itemId].rows（{t Unix秒, p 单价, q 数量, st 属性快照}，零额外请求；
+  // 内存没有时由已有的 collectSaleHistory → phGentleLoadSales 走站点 loadSales 低频加载）。
+  // 攻击力口径与全脚本一致：atkFromStats(st) = max(watk, matk)；按纯攻击力数值合并（不区分升级次数/副词条）。
+  const HOTATK_WINDOWS = [
+    { days: 1, label: '24小时', sec: 86400 },
+    { days: 7, label: '7天', sec: 7 * 86400 },
+    { days: 30, label: '30天', sec: 30 * 86400 }
+  ];
+  const LS_HOTATK_DAYS = 'mw-nm-hotatk-days';
+  let hotAtkDaysCache = null;
+  let hotAtkTimer = null;
+  let hotAtkCalcKey = '';
+  let hotAtkCalcVal = null;
+
+  function getHotAtkDays() {
+    if (hotAtkDaysCache == null) {
+      let v = 7;
+      try { v = Number(localStorage.getItem(LS_HOTATK_DAYS)) || 7; } catch (e) { /* ignore */ }
+      hotAtkDaysCache = [1, 7, 30].indexOf(v) >= 0 ? v : 7;
     }
-    if (cur) out.push(cur);
-    return out;
+    return hotAtkDaysCache;
   }
 
-  // 紧凑金额格式（如 406k）：用于性价比 A 级徽章展示净收益额
-  function fmtCompactMoney(v) {
-    if (v == null || !isFinite(v) || v <= 0) return '—';
-    if (v >= 100000) return Math.round(v / 1000) + 'k';
-    if (v >= 10000) return (v / 1000).toFixed(1).replace(/\.0$/, '') + 'k';
-    if (v >= 1000) return (v / 1000).toFixed(2).replace(/0+$/, '').replace(/\.$/, '') + 'k';
-    return String(Math.round(v));
+  function hotAtkMedian(sortedArr) {
+    if (!sortedArr || !sortedArr.length) return 0;
+    const m = sortedArr.length >> 1;
+    return (sortedArr.length & 1) ? sortedArr[m] : (sortedArr[m - 1] + sortedArr[m]) / 2;
   }
 
-  // 从原站行里读价格（.c-price 单元格）与攻击力（.c-watk / .c-atk 等）；读不到返回 null
-  function readRowPriceAtk(tr) {
-    const priceEl = tr.querySelector('.c-price .pr b') || tr.querySelector('.c-price .pr') || tr.querySelector('.c-price');
-    const price = priceEl ? parsePriceText(txt(priceEl)) : null;
-    let atk = null;
-    const atkEl = tr.querySelector('.c-watk, .c-atk, [data-atk], [data-watk], [data-matk]');
-    if (atkEl) {
-      const ds = atkEl.dataset || {};
-      const raw = (ds.atk != null && ds.atk !== '') ? ds.atk
-        : (ds.watk != null && ds.watk !== '') ? ds.watk
-          : (ds.matk != null && ds.matk !== '') ? ds.matk : txt(atkEl);
-      if (raw !== '' && isFinite(Number(raw))) atk = Number(raw);
-    }
-    return { price: price, atk: (atk != null && atk > 0) ? atk : null };
-  }
-
-  // 同步「性价比」列的 --cols 网格轨道：表头含 .mw-nm-value-th 时保证对应位置有 VALUE_COL_W 轨道，
-  // 清除该列（或站点重写 --cols / 缩放重设列宽）后恢复站点原轨道。
-  function syncExtraTableCols(tbl, head) {
-    if (!tbl || !head) return;
-    const toks = tokenizeCols(tbl.style.getPropertyValue('--cols'));
-    if (!toks.length) return;
-    const kids = Array.prototype.slice.call(head.children);
-    const vIdx = kids.findIndex(function (el) { return el.classList && el.classList.contains('mw-nm-value-th'); });
-    const extraCount = vIdx >= 0 ? 1 : 0;
-    let baseToks = null;
-    if (toks.length === kids.length) {
-      baseToks = toks.filter(function (_, i) { return i !== vIdx; });
-    } else if (toks.length === kids.length - extraCount) {
-      baseToks = toks.slice();
-    } else {
-      const prev = (tbl.getAttribute('data-mw-base-cols') || '').split(/\s+/).filter(Boolean);
-      if (prev.length === kids.length - extraCount) baseToks = prev;
-    }
-    if (!baseToks || baseToks.length !== kids.length - extraCount) return;
-    tbl.setAttribute('data-mw-base-cols', baseToks.join(' '));
-    const desired = [];
-    let bi = 0;
-    for (let i = 0; i < kids.length; i++) {
-      desired.push(i === vIdx ? VALUE_COL_W : baseToks[bi++]);
-    }
-    const next = desired.join(' ');
-    if (tbl.style.getPropertyValue('--cols').trim() !== next) tbl.style.setProperty('--cols', next);
-  }
-
-  // ======================= 挂单列表：性价比列（独立纯数值列 + 排序） =======================
-  // 在原站「对比常价」(.c-deal) 列后插入独立的「性价比」列：统一只显示估算净收益率百分比（亮绿 ≥25%、淡绿 ≥0%、红 <0%，无常见价显示 —），悬停看净赚金币与算式：
-  //   1) 优先直接读页面内存 LIVE.sales[itemId] 的真实逐笔成交（含时间 t、单价 p、卖出耗时 tts、属性 st），
-  //      按站点 MW.listing.rollId(st) 精确分组并匹配到当前行（零额外网络请求）；匹配不到再退回 DOM 属性分组；
-  //   2) 出货参考价锚定真实成交：近 N 天时间衰减加权中位数 与 快速成交子集（tts≤24h）p25 取较低者（再扣安全垫与费用），
-  //      避免 30 天旧中位数滞后导致「阴跌行情里看着便宜」；LIVE.sales 缺失时回退「常见价 × (1−急售折价) × (1−费用)」；
-  //   3) 对数折价 x = ln(出货参考基准 / 挂单价)，用组内中位数与 MAD 做稳健异常检测，再乘成交量收缩 w = n/(n+K)；
-  //   4) 按真实成交锚定的净收益、净收益率分为 S / A / B / 薄利；近期成交价较常见价下跌 >8% 时给出走弱预警。
-  const VALUE_DEFAULTS = {
-    minSales: 3,            // 常见价成交笔数下限（与原站出常见价门槛 COPY_MIN_SALES=3 对齐）
-    minGroupSize: 1,        // 当前页同组可见挂单下限（1 条也可评：直接与出货基准比，不再要求同组≥3条）
-    priorK: 20,             // 成交量收缩常数 K
-    quickDiscountPct: 0.10, // 无逐笔成交数据时的回退急售折价
-    feePct: 0.05,           // 出售/交易成本（可调，若站点实际税率为 0 可设为 0）
-    recentWindowDays: 14,   // 真实成交估值回看窗口（天）；窗口内不足 3 笔时放宽到全部可见成交并提示流动性弱
-    halfLifeHours: 48,      // 成交时间衰减半衰期（小时）：越近的真实成交权重越高
-    fastTtsHours: 24,       // 「快速成交」判定：上架后 ≤24 小时卖出（用于估偏保守可出货价）
-    dealSafetyPct: 0.03,    // 有真实成交基准时的额外安全垫（出货基准已取加权中位与 p25 较低者，不再叠 10% 大折价）
-    sMinScore: 1.2,         // S 级最低综合分
-    sMinRoi: 0.30,          // S 级最低净 ROI
-    aMinScore: 0.8,         // A 级最低综合分
-    aMinRoi: 0.25,          // A 级最低净 ROI
-    aMinProfit: 250000,     // A 级最低估算净收益额（金币）
-    bMinScore: 0.3,         // B 级最低综合分
-    bMinRoi: 0.25,          // B 级最低净 ROI
-    bMinProfit: 50000,      // B 级最低估算净收益额（金币）
-    thinMinScore: 1.2,      // 「薄利」提示最低综合分
-    thinMinRoi: 0.08,       // 「薄利」提示净 ROI 下限
-    thinMaxRoi: 0.20        // 「薄利」提示净 ROI 上限
-  };
-  const LS_VALUE_CFG = 'mw-nm-valuecfg-v2';
-  const VALUE_COL_W = '76px';
-  const VALUE_HEAD_LABEL = '性价比';
-  const VALUE_HEAD_TITLE = '只显示估算净收益率：(预计到手 − 挂单价) ÷ 挂单价（已扣折价与费用）。越绿赚得越多（≥25% 亮绿），淡绿小赚，红色为预计亏损，— 为无常见价；悬停看净赚金币数与算式。点击排序：从高到低 ↓ → 从低到高 ↑ → 原顺序 ↕';
-  let valueCfgCache = null;
-  let valueTableTimer = null;
-  let valueSort = null; // null = 站点原顺序；'desc' = 性价比最高在前（↓）；'asc' = 净ROI从低到高（↑）
-  let valueBaseOrder = []; // 站点最近一次重绘时的行顺序（取消性价比排序后还原）
-  let valueSortApplied = false; // 本模块当前是否正持有行顺序（未持有时不干预 DOM 顺序）
-
-  function valueNumIn(v, min, max, fallback) {
-    const n = Number(v);
-    if (!isFinite(n)) return fallback;
-    return Math.max(min, Math.min(max, n));
-  }
-
-  function valueMedian(arr) {
-    if (!arr || !arr.length) return 0;
-    const b = arr.slice().sort(function (a, b) { return a - b; });
-    const m = b.length >> 1;
-    return (b.length & 1) ? b[m] : (b[m - 1] + b[m]) / 2;
-  }
-
-  function getValueConfig() {
-    if (!valueCfgCache) {
-      let saved = {};
-      try { saved = JSON.parse(localStorage.getItem(LS_VALUE_CFG) || '{}') || {}; } catch (e) { saved = {}; }
-      valueCfgCache = normalizeValueConfig(Object.assign({}, VALUE_DEFAULTS, saved));
-    }
-    return Object.assign({}, valueCfgCache);
-  }
-
-  function normalizeValueConfig(raw) {
-    const d = VALUE_DEFAULTS;
-    return {
-      minSales: Math.round(valueNumIn(raw.minSales, 1, 100000, d.minSales)),
-      minGroupSize: Math.round(valueNumIn(raw.minGroupSize, 1, 1000, d.minGroupSize)),
-      priorK: valueNumIn(raw.priorK, 1, 1000, d.priorK),
-      quickDiscountPct: valueNumIn(raw.quickDiscountPct, 0, 0.8, d.quickDiscountPct),
-      feePct: valueNumIn(raw.feePct, 0, 0.5, d.feePct),
-      recentWindowDays: valueNumIn(raw.recentWindowDays, 1, 30, d.recentWindowDays),
-      halfLifeHours: valueNumIn(raw.halfLifeHours, 2, 24 * 30, d.halfLifeHours),
-      fastTtsHours: valueNumIn(raw.fastTtsHours, 1, 24 * 7, d.fastTtsHours),
-      dealSafetyPct: valueNumIn(raw.dealSafetyPct, 0, 0.5, d.dealSafetyPct),
-      sMinScore: valueNumIn(raw.sMinScore, 0, 20, d.sMinScore),
-      sMinRoi: valueNumIn(raw.sMinRoi, 0, 10, d.sMinRoi),
-      aMinScore: valueNumIn(raw.aMinScore, 0, 20, d.aMinScore),
-      aMinRoi: valueNumIn(raw.aMinRoi, 0, 10, d.aMinRoi),
-      aMinProfit: valueNumIn(raw.aMinProfit, 0, 1e12, d.aMinProfit),
-      bMinScore: valueNumIn(raw.bMinScore, 0, 20, d.bMinScore),
-      bMinRoi: valueNumIn(raw.bMinRoi, 0, 10, d.bMinRoi),
-      bMinProfit: valueNumIn(raw.bMinProfit, 0, 1e12, d.bMinProfit),
-      thinMinScore: valueNumIn(raw.thinMinScore, 0, 20, d.thinMinScore),
-      thinMinRoi: valueNumIn(raw.thinMinRoi, 0, 10, d.thinMinRoi),
-      thinMaxRoi: valueNumIn(raw.thinMaxRoi, 0, 10, d.thinMaxRoi)
-    };
-  }
-
-  function setValueConfig(patch) {
-    const next = normalizeValueConfig(Object.assign({}, getValueConfig(), patch || {}));
-    valueCfgCache = next;
-    try { localStorage.setItem(LS_VALUE_CFG, JSON.stringify(next)); } catch (e) { /* ignore */ }
-    try { enhanceValueMarks(); } catch (e) { /* ignore */ }
-    return getValueConfig();
-  }
-
-  // 由该 roll 的真实逐笔成交 [{ t(Unix秒), p(单价), tts(卖出耗时秒) }] 估算当前可出货基准：
-  // 时间衰减加权中位数（半衰期 halfLifeHours）与快速成交子集（tts≤fastTtsHours）p25 取较低者。
-  function computeValueDealExit(deals, cfg, fallbackCommon, nowSec) {
-    if (!Array.isArray(deals) || !deals.length) return null;
+  // 纯函数：按成交笔数统计近 days 天各攻击力购买热度，返回按笔数降序（同笔数攻击力升序）的 groups 与 top
+  function calcHotAtkByDays(rows, days, nowSec) {
+    const win = HOTATK_WINDOWS.filter(function (w) { return w.days === Number(days); })[0] || HOTATK_WINDOWS[1];
     const now = nowSec || Math.floor(Date.now() / 1000);
-    const valid = [];
-    for (const d of deals) {
-      if (!d || !(Number(d.p) > 0) || !isFinite(Number(d.t))) continue;
-      const t = Number(d.t);
-      valid.push({ p: Number(d.p), t: t, ageH: Math.max(0, (now - t) / 3600), tts: d.tts != null && isFinite(Number(d.tts)) ? Number(d.tts) : null });
+    const list = Array.isArray(rows) ? rows : [];
+    const by = new Map();
+    let totalRows = 0, matchedCount = 0, totalQty = 0;
+    for (const r of list) {
+      if (!r || !(Number(r.p) > 0) || !isFinite(Number(r.t))) continue;
+      const t = Number(r.t);
+      if (now - t > win.sec || t > now + 300) continue;
+      totalRows++;
+      const atk = atkFromStats(r.st);
+      if (atk == null || !(atk > 0)) continue;
+      const q = Number(r.q) > 0 ? Number(r.q) : 1;
+      let g = by.get(atk);
+      if (!g) { g = { atk: atk, n: 0, qty: 0, amt: 0, _prices: [] }; by.set(atk, g); }
+      g.n++;
+      g.qty += q;
+      g.amt += Number(r.p) * q;
+      g._prices.push(Number(r.p));
+      matchedCount++;
+      totalQty += q;
     }
-    if (!valid.length) return null;
-    const winSec = cfg.recentWindowDays * 86400;
-    const inWin = valid.filter(function (d) { return now - d.t <= winSec; });
-    const used = inWin.length >= 3 ? inWin : valid;
-    const pairs = used.map(function (d) { return { p: d.p, w: Math.pow(0.5, d.ageH / cfg.halfLifeHours) }; });
-    const recentMed = weightedQuantileSorted(pairs, 0.5);
-    const fastSec = cfg.fastTtsHours * 3600;
-    const fast = used.filter(function (d) { return d.tts != null && d.tts <= fastSec; });
-    const pPool = fast.length >= 3 ? fast : used;
-    const p25 = percentileSorted(pPool.map(function (d) { return d.p; }).sort(function (a, b) { return a - b; }), 0.25);
-    if (!(recentMed > 0)) return null;
-    const exitBase = p25 > 0 ? Math.min(recentMed, p25) : recentMed;
-    const anchor = fallbackCommon > 0 ? fallbackCommon : valueMedian(valid.map(function (d) { return d.p; }));
-    return {
-      exitBase: exitBase, recentMed: recentMed, p25: p25,
-      fastUsed: fast.length >= 3, fastCount: fast.length,
-      recentCount: inWin.length, usedCount: used.length,
-      thinLiquidity: inWin.length < 3,
-      trendRatio: anchor > 0 ? (recentMed / anchor) : null
-    };
-  }
-
-  // 纯函数：输入 [{ price, commonPrice, sales, groupKey, seller, deals? }]（deals 为该 roll 的真实成交 [{t,p,tts}]），按原下标返回每条评分与分级
-  function scoreValueDeals(items, opts) {
-    const cfg = normalizeValueConfig(Object.assign({}, getValueConfig(), opts || {}));
-    const nowSec = (opts && opts.nowSec) || Math.floor(Date.now() / 1000);
-    const list = Array.isArray(items) ? items : [];
-    const out = list.map(function (it, idx) {
-      it = it || {};
-      const price = Number(it.price);
-      const commonPrice = Number(it.commonPrice);
-      const sales = Number(it.sales);
-      const ok = isFinite(price) && price > 0 && isFinite(commonPrice) && commonPrice > 0 && isFinite(sales) && sales > 0;
+    const groups = Array.from(by.values()).map(function (g) {
+      g._prices.sort(function (a, b) { return a - b; });
       return {
-        index: idx, price: ok ? price : null, commonPrice: ok ? commonPrice : null, sales: ok ? sales : 0,
-        groupKey: it.groupKey != null ? String(it.groupKey) : '',
-        seller: it.seller != null ? String(it.seller) : '',
-        valid: ok, groupSize: 0, medianX: null, madS: null, x: null,
-        discount: (isFinite(price) && price > 0 && isFinite(commonPrice) && commonPrice > 0) ? (1 - price / commonPrice) : null,
-        z: null, weight: null, score: null, netExit: null, netProfit: null, netRoi: null,
-        refPrice: ok ? commonPrice : null, exitSource: 'typical',
-        recentMed: null, exitP25: null, recentCount: 0, usedCount: 0, thinLiquidity: false, trendRatio: null,
-        _deals: it.deals,
-        tier: null, code: '', badge: '', label: '', sellerWarn: false
+        atk: g.atk, n: g.n, qty: g.qty,
+        avgPrice: g.qty > 0 ? g.amt / g.qty : 0,
+        medianPrice: hotAtkMedian(g._prices),
+        pct: 0
       };
     });
-    const groups = new Map();
-    for (const r of out) {
-      if (!r.valid) continue;
-      if (!groups.has(r.groupKey)) groups.set(r.groupKey, []);
-      groups.get(r.groupKey).push(r);
-    }
-    for (const g of groups.values()) {
-      for (const r of g) {
-        r.groupSize = g.length;
-        const de = computeValueDealExit(r._deals, cfg, r.commonPrice, nowSec);
-        if (de) {
-          r.exitSource = 'deals';
-          r.refPrice = de.exitBase;
-          r.recentMed = de.recentMed;
-          r.exitP25 = de.p25;
-          r.recentCount = de.recentCount;
-          r.usedCount = de.usedCount;
-          r.thinLiquidity = de.thinLiquidity;
-          r.trendRatio = de.trendRatio;
-          r.netExit = r.refPrice * (1 - cfg.dealSafetyPct) * (1 - cfg.feePct);
-        } else {
-          r.netExit = r.commonPrice * (1 - cfg.quickDiscountPct) * (1 - cfg.feePct);
-        }
-        r.x = Math.log(r.refPrice / r.price);
-      }
-      const xs = g.map(function (r) { return r.x; });
-      const M = valueMedian(xs);
-      // 小组（当前页同 roll 仅 1~2 条挂单）不硬拿自己比中位数（否则 z 恒为 0），直接向真实成交出货基准（x=0）收缩
-      const center = g.length >= 3 ? M : (g.length === 2 ? M * 0.5 : 0);
-      const mad = valueMedian(xs.map(function (x) { return Math.abs(x - M); }));
-      const s = Math.max(1.4826 * mad, g.length >= 3 ? 0.05 : 0.08);
-      for (let i = 0; i < g.length; i++) {
-        const r = g[i];
-        r.medianX = center;
-        r.madS = s;
-        r.z = (r.x - center) / Math.sqrt(s * s + Math.pow(0.5 / Math.sqrt(r.sales), 2));
-        r.weight = r.sales / (r.sales + cfg.priorK);
-        r.score = r.weight * r.z;
-        r.netProfit = r.netExit - r.price;
-        r.netRoi = r.netProfit / r.price;
-      }
-    }
-    const eligible = out.filter(function (r) {
-      return r.valid && r.sales >= cfg.minSales && r.groupSize >= cfg.minGroupSize && r.netProfit > 0;
-    });
-    const picked = new Set();
-    const take = function (arr, tier, label, codeFn) {
-      arr.forEach(function (r, i) {
-        picked.add(r);
-        r.tier = tier;
-        r.label = label;
-        r.code = codeFn(i);
-        r.badge = formatValueBadge(r);
-      });
+    groups.sort(function (a, b) { return (b.n - a.n) || (a.atk - b.atk); });
+    const totGroupN = matchedCount || 1;
+    for (const g of groups) g.pct = matchedCount ? (g.n / totGroupN) : 0;
+    return {
+      days: win.days, label: win.label, sec: win.sec,
+      totalRows: totalRows, matchedCount: matchedCount, totalQty: totalQty,
+      groupCount: groups.length, maxN: groups.length ? groups[0].n : 0,
+      groups: groups, top: groups[0] || null
     };
-    const sList = eligible.filter(function (r) {
-      return !picked.has(r) && r.score >= cfg.sMinScore && r.netRoi >= cfg.sMinRoi;
-    }).sort(function (a, b) { return (b.score - a.score) || (b.netProfit - a.netProfit); });
-    take(sList, 'S', 'S级首选捡漏', function (i) { return 'S' + (i + 1); });
-
-    const aList = eligible.filter(function (r) {
-      return !picked.has(r) && r.score >= cfg.aMinScore && r.netRoi >= cfg.aMinRoi && r.netProfit >= cfg.aMinProfit;
-    }).sort(function (a, b) { return (b.netProfit - a.netProfit) || (b.score - a.score); });
-    take(aList, 'A', 'A级单笔利润优先', function (i) { return 'A' + (i + 1); });
-
-    const bList = eligible.filter(function (r) {
-      return !picked.has(r) && r.score >= cfg.bMinScore && r.netRoi >= cfg.bMinRoi && r.netProfit >= cfg.bMinProfit;
-    }).sort(function (a, b) { return (b.netProfit - a.netProfit) || (b.score - a.score); });
-    take(bList, 'B', 'B级稳健备选', function (i) { return 'B' + (i + 1); });
-
-    const thinList = eligible.filter(function (r) {
-      return !picked.has(r) && r.score >= cfg.thinMinScore && r.netRoi >= cfg.thinMinRoi && r.netRoi < cfg.thinMaxRoi;
-    }).sort(function (a, b) { return b.score - a.score; });
-    take(thinList, 'THIN', '模型分高但扣费后利差偏薄', function () { return '薄利'; });
-
-    const sSellerCount = {};
-    for (const r of sList) sSellerCount[r.seller] = (sSellerCount[r.seller] || 0) + 1;
-    for (const r of sList) {
-      if (r.seller && sSellerCount[r.seller] > 1) r.sellerWarn = true;
-    }
-    return out;
   }
 
-  function formatValueBadge(r) {
-    if (!r || !r.tier) return '';
-    if (r.tier === 'A') return r.code + ' · +' + fmtCompactMoney(r.netProfit);
-    if (r.tier === 'THIN') return '薄利 ' + Math.round(r.netRoi * 100) + '%';
-    return r.code + ' · ' + Math.round(r.netRoi * 100) + '%';
+  function setHotAtkDays(days) {
+    const d = [1, 7, 30].indexOf(Number(days)) >= 0 ? Number(days) : 7;
+    hotAtkDaysCache = d;
+    hotAtkCalcKey = '';
+    try { localStorage.setItem(LS_HOTATK_DAYS, String(d)); } catch (e) { /* ignore */ }
+    try { enhanceHotAtkBar(); } catch (e) { /* ignore */ }
+    return d;
   }
 
-  // 纯数值模式的统一悬停说明：只讲「这行买卖能赚多少、怎么算的、有什么风险」，不提推荐等级/门槛
-  function formatValueRoiTitle(r, cfg, extraWarns) {
-    if (!r || !r.valid || r.netRoi == null || !isFinite(r.netRoi)) {
-      return '原站未给出常见价（该词条在当前窗口成交不足或暂无成交），缺少估值依据，无法计算净收益率';
-    }
-    const moneyFull = function (v) { return v != null ? Math.round(v).toLocaleString('en-US') : '—'; };
-    const roiTxt = (r.netRoi >= 0 ? '+' : '') + (r.netRoi * 100).toFixed(1) + '%';
-    const profitWord = r.netProfit >= 0 ? '预计净赚 ' : '预计净亏 ';
-    const lines = [
-      '估算净收益率 ' + roiTxt + '（' + profitWord + moneyFull(Math.abs(r.netProfit)) + ' 金币）',
-      '挂单价 ' + moneyFull(r.price) + ' → 预计到手 ' + moneyFull(r.netExit) + '（净收益率 = (预计到手 − 挂单价) ÷ 挂单价）'
-    ];
-    if (r.exitSource === 'deals') {
-      lines.push('出货基准 ' + moneyFull(r.refPrice) + '：取近 ' + Math.round(cfg.recentWindowDays) + ' 天真实成交的时间加权中位价 ' + moneyFull(r.recentMed) + ' 与 24h 内速卖成交偏低价 ' + moneyFull(r.exitP25) + ' 两者较低值，再扣 ' + Math.round(cfg.dealSafetyPct * 100) + '% 安全垫 + ' + Math.round(cfg.feePct * 100) + '% 交易费用（页面常见价 ' + moneyFull(r.commonPrice) + '，' + Math.round(r.sales) + ' 笔成交）');
-      if (r.trendRatio != null && r.trendRatio < 0.92) {
-        lines.push('⚠ 行情走弱提醒：近期成交价中位比页面常见价低 ' + Math.round((1 - r.trendRatio) * 100) + '%，已按近期真实低价估算，避免被滞后的常见价误导');
-      }
-      if (r.thinLiquidity) {
-        lines.push('⚠ 样本偏少：近 ' + Math.round(cfg.recentWindowDays) + ' 天同词条成交仅 ' + r.recentCount + ' 笔，已参考更早的 ' + r.usedCount + ' 笔成交，价格可能不够稳');
-      }
-    } else {
-      lines.push('出货估算：页面常见价 ' + moneyFull(r.commonPrice) + ' 先打 ' + Math.round((1 - cfg.quickDiscountPct) * 100) + ' 折（急售折价 ' + Math.round(cfg.quickDiscountPct * 100) + '%），再扣 ' + Math.round(cfg.feePct * 100) + '% 交易费用（' + Math.round(r.sales) + ' 笔成交；未读到逐笔成交，按常见价保守估算）');
-    }
-    if (r.sales < cfg.minSales) {
-      lines.push('⚠ 样本偏少：常见价对应成交只有 ' + Math.round(r.sales) + ' 笔（少于 ' + cfg.minSales + ' 笔），估值参考性有限');
-    }
-    if (Array.isArray(extraWarns) && extraWarns.length) {
-      for (const w of extraWarns) lines.push(w);
-    }
-    return lines.join('\n');
-  }
-
-  function parseDealValueInfo(dealCell) {
-    if (!dealCell) return { commonPrice: null, sales: 0 };
-    const iEl = dealCell.querySelector('i');
-    const t = norm(iEl ? iEl.textContent : dealCell.textContent);
-    let sales = 0;
-    const ms = /(\d+)\s*(?:笔|sales?\b)/i.exec(t);
-    if (ms) sales = Number(ms[1]);
-    else if (t.indexOf('·') >= 0) {
-      const mn = /(\d+)/.exec(t.split('·').slice(1).join('·'));
-      if (mn) sales = Number(mn[1]);
-    }
-    let commonPrice = null;
-    // 有效行是「常见价 XXX · N笔成交」；「1笔成交 / Only 1 sale」这类只有成交笔数的文本不能把 1 当价格
-    if (t && !/^\d+\s*(?:笔|sales?\b)/i.test(t)) {
-      const seg = t.indexOf('·') >= 0 ? t.split('·')[0] : t;
-      commonPrice = parsePriceText(seg);
-    }
-    return { commonPrice: commonPrice, sales: isFinite(sales) ? sales : 0 };
-  }
-
-  function readValueSlots(tr) {
-    const slotEl = tr.querySelector('.c-slots, [data-slots]');
-    if (slotEl) {
-      const ds = slotEl.dataset || {};
-      const sv = (ds.slots != null && ds.slots !== '') ? ds.slots : txt(slotEl);
-      if (sv !== '' && isFinite(Number(sv))) return Number(sv);
-    }
-    return null;
-  }
-
-  // ---------- 读取页面内存中的真实逐笔成交 LIVE.sales[itemId]（零额外网络请求） ----------
-  function fallbackRollKeyFromStats(st) {
-    if (!st || typeof st !== 'object') return '';
-    const keys = Object.keys(st).filter(function (k) { return k !== 'slots' && Number(st[k]) > 0; }).sort();
-    const parts = keys.map(function (k) { return k + ':' + Number(st[k]); });
-    return parts.join(',') + '|slots=' + (st.slots != null ? st.slots : '?');
-  }
-
-  function collectLiveDealGroups(itemId) {
-    const groups = new Map();
-    try {
-      if (!itemId) return groups;
-      const L = (typeof LIVE !== 'undefined' && LIVE) || window.LIVE;
-      const s = L && L.sales && L.sales[itemId];
-      if (!s || !Array.isArray(s.rows) || !s.rows.length) return groups;
-      const rollIdFn = (window.MW && window.MW.listing && typeof window.MW.listing.rollId === 'function') ? window.MW.listing.rollId : null;
-      const nowSec = Math.floor(Date.now() / 1000);
-      let typDays = 30;
-      try {
-        const v = Number(localStorage.getItem('mw-typ-days'));
-        if ([1, 3, 7, 21, 30].indexOf(v) >= 0) typDays = v;
-      } catch (e) { /* ignore */ }
-      for (const row of s.rows) {
-        if (!row || !(Number(row.p) > 0) || !isFinite(Number(row.t)) || !row.st) continue;
-        const key = rollIdFn ? rollIdFn(row.st) : fallbackRollKeyFromStats(row.st);
-        if (!key) continue;
-        let g = groups.get(key);
-        if (!g) { g = { key: key, deals: [], allPrices: [], winPrices: [] }; groups.set(key, g); }
-        const d = { t: Number(row.t), p: Number(row.p), tts: row.tts != null ? Number(row.tts) : null };
-        g.deals.push(d);
-        g.allPrices.push(d.p);
-        if (nowSec - d.t <= typDays * 86400) g.winPrices.push(d.p);
-      }
-      for (const g of groups.values()) {
-        g.deals.sort(function (a, b) { return b.t - a.t; });
-        g.medianAll = g.allPrices.length ? valueMedian(g.allPrices) : null;
-        g.medianWin = g.winPrices.length >= 3 ? valueMedian(g.winPrices) : null;
-        g.countWin = g.winPrices.length;
-        g.countAll = g.allPrices.length;
-      }
-      return groups;
-    } catch (e) {
-      return new Map();
-    }
-  }
-
-  // 用页面上显示的「常见价 + 成交笔数」与 LIVE.sales 分组的中位数+笔数核对，精确定位该挂单属于哪个 rollId 组
-  function matchLiveDealGroup(groups, commonPrice, sales) {
-    if (!groups || !groups.size || !(commonPrice > 0)) return null;
-    let best = null, bestErr = Infinity;
-    const fits = function (med, n) {
-      if (med == null || n < 3) return null;
-      const priceErr = Math.abs(med - commonPrice) / commonPrice;
-      const countErr = Math.abs(n - sales) / Math.max(sales, 10);
-      return { priceErr: priceErr, countErr: countErr, err: priceErr * 10 + countErr };
-    };
-    for (const g of groups.values()) {
-      for (const pair of [[g.medianWin, g.countWin], [g.medianAll, g.countAll]]) {
-        const r = fits(pair[0], pair[1]);
-        if (!r) continue;
-        if (r.priceErr <= 0.03 && r.err < bestErr) { best = g; bestErr = r.err; }
-      }
-    }
-    return best;
-  }
-  function valueGroupKey(tr, slots) {
-    const skip = { ico: 1, item: 1, stats: 1, amount: 1, price: 1, deal: 1, seller: 1, seen: 1, slots: 1 };
-    const parts = [];
-    const itemCell = tr.querySelector('.c-item');
-    if (itemCell) parts.push('item:' + norm(itemCell.textContent));
-    for (const el of Array.prototype.slice.call(tr.children)) {
-      const cls = String(el.className || '');
-      const m = /(?:^|\s)c-([a-z0-9_]+)(?:\s|$)/.exec(cls);
-      if (!m || skip[m[1]]) continue;
-      if (m[1] === 'roll' && !norm(el.textContent)) continue;
-      parts.push(m[1] + ':' + norm(el.textContent));
-    }
-    return parts.join(',') + '|slots=' + (slots == null ? '?' : slots);
-  }
-
-  function ensureValueStyle() {
-    let st = document.getElementById('mw-nm-value-style');
+  function ensureHotAtkStyle() {
+    let st = document.getElementById('mw-nm-hotatk-style');
     if (!st) {
       st = document.createElement('style');
-      st.id = 'mw-nm-value-style';
+      st.id = 'mw-nm-hotatk-style';
       (document.head || document.documentElement).appendChild(st);
     }
-    if (st.getAttribute('data-v') === '4') return;
-    st.setAttribute('data-v', '4');
+    if (st.getAttribute('data-v') === '1') return;
+    st.setAttribute('data-v', '1');
     st.textContent = [
-      '.mw-nm-value-cell{text-align:right;white-space:nowrap;overflow:visible}',
-      'button.mw-nm-value-th{white-space:nowrap;cursor:pointer}',
-      '.mw-nm-value{display:inline-block;line-height:1.2;box-sizing:border-box;vertical-align:middle}',
-      '.mw-nm-vroi{font:700 13px/1.3 -apple-system,BlinkMacSystemFont,"PingFang SC",sans-serif;font-variant-numeric:tabular-nums;padding:1px 2px;border-radius:4px;cursor:default}',
-      '.mw-nm-vroi-hi{color:#10b981}',
-      '.mw-nm-vroi-pos{color:#10b981;opacity:.7;font-weight:600}',
-      '.mw-nm-vroi-neg{color:#f04438;font-weight:600}',
-      '.mw-nm-value-none{color:var(--ink3,#7f8da3);font-size:12px}'
+      '#mw-nm-hotatk{display:flex;flex-wrap:wrap;align-items:center;gap:8px 10px;margin:0 0 8px;padding:7px 11px;border-radius:9px;background:rgba(127,141,163,.09);border:1px solid rgba(127,141,163,.22);font:12px/1.4 -apple-system,BlinkMacSystemFont,"PingFang SC",sans-serif;color:inherit;box-sizing:border-box;position:relative;z-index:2}',
+      '#mw-nm-hotatk .ha-title{font-weight:700;white-space:nowrap}',
+      '#mw-nm-hotatk .ha-seg{display:inline-flex;gap:2px;padding:2px;border-radius:7px;background:rgba(127,141,163,.12)}',
+      '#mw-nm-hotatk button.ha-day{appearance:none;border:0;background:transparent;color:inherit;opacity:.7;font:600 11px/1.4 -apple-system,BlinkMacSystemFont,"PingFang SC",sans-serif;padding:3px 8px;border-radius:5px;cursor:pointer;white-space:nowrap}',
+      '#mw-nm-hotatk button.ha-day:hover{opacity:1;background:rgba(127,141,163,.14)}',
+      '#mw-nm-hotatk button.ha-day.on{opacity:1;background:rgba(16,185,129,.18);color:#10b981}',
+      '#mw-nm-hotatk .ha-top{color:#10b981;font-weight:600;white-space:nowrap}',
+      '#mw-nm-hotatk .ha-chips{display:flex;flex-wrap:wrap;align-items:center;gap:5px}',
+      '#mw-nm-hotatk .ha-chip{position:relative;overflow:hidden;display:inline-flex;align-items:baseline;gap:5px;padding:3px 8px 5px;border-radius:6px;background:rgba(16,185,129,.07);font-variant-numeric:tabular-nums;white-space:nowrap;cursor:default}',
+      '#mw-nm-hotatk .ha-chip.top1{background:rgba(16,185,129,.15)}',
+      '#mw-nm-hotatk .ha-chip b{font-weight:700}',
+      '#mw-nm-hotatk .ha-chip .ha-cnt{opacity:.78;font-size:11px}',
+      '#mw-nm-hotatk .ha-bar{position:absolute;left:0;bottom:0;height:2px;background:#10b981;opacity:.65;border-radius:2px;pointer-events:none}',
+      '#mw-nm-hotatk .ha-meta{opacity:.65;font-size:11px;margin-left:auto;white-space:nowrap}',
+      '#mw-nm-hotatk .ha-empty{opacity:.7;font-size:12px}'
     ].join('\n');
   }
 
-  function clearValueMarks(tbl) {
-    if (!tbl) return;
-    tbl.querySelectorAll('.mw-nm-value-cell, .mw-nm-value-th').forEach(function (n) { if (n.parentNode) n.parentNode.removeChild(n); });
-    tbl.querySelectorAll('.tr.mw-nm-val-S, .tr.mw-nm-val-A, .tr.mw-nm-val-B').forEach(function (tr) {
-      tr.classList.remove('mw-nm-val-S', 'mw-nm-val-A', 'mw-nm-val-B');
-    });
-    const head = tbl.querySelector('.tr.th');
-    if (head) syncExtraTableCols(tbl, head);
+  function removeHotAtkBar() {
+    const old = document.getElementById('mw-nm-hotatk');
+    if (old && old.parentNode) old.parentNode.removeChild(old);
   }
 
-  function syncValueHeader(th) {
-    if (!th) return;
-    const key = valueSort || '';
-    if (th.getAttribute('data-val-sort') === key && th.querySelector('.sa')) return;
-    th.setAttribute('data-val-sort', key);
-    th.classList.toggle('on', !!valueSort);
-    th.textContent = VALUE_HEAD_LABEL;
-    const em = document.createElement('em');
-    em.className = 'sa' + (valueSort ? '' : ' off');
-    em.textContent = valueSort === 'desc' ? '↓' : (valueSort === 'asc' ? '↑' : '↕');
-    th.appendChild(em);
-  }
-
-  // 排序：'desc' = 净ROI从高到低（缺数据行最后）；
-  //       'asc'  = 净ROI从低到高（缺数据行最后）；null = 还原站点原顺序（valueBaseOrder）。
-  function applyValueSort(tbl, rows, scored) {
-    let desired;
-    if (valueSort === 'desc') {
-      valueSortApplied = true;
-      desired = rows.slice().sort(function (ra, rb) {
-        const a = scored[rows.indexOf(ra)], b = scored[rows.indexOf(rb)];
-        const na = a && a.netRoi != null && isFinite(a.netRoi) ? a.netRoi : null;
-        const nb = b && b.netRoi != null && isFinite(b.netRoi) ? b.netRoi : null;
-        if (na == null && nb == null) return 0;
-        if (na == null) return 1;
-        if (nb == null) return -1;
-        return (nb - na) || ((b.netProfit || 0) - (a.netProfit || 0));
-      });
-    } else if (valueSort === 'asc') {
-      valueSortApplied = true;
-      desired = rows.slice().sort(function (ra, rb) {
-        const a = scored[rows.indexOf(ra)], b = scored[rows.indexOf(rb)];
-        const na = a && a.netRoi != null ? a.netRoi : null;
-        const nb = b && b.netRoi != null ? b.netRoi : null;
-        if (na == null && nb == null) return 0;
-        if (na == null) return 1;
-        if (nb == null) return -1;
-        return na - nb;
-      });
-    } else if (valueSortApplied) {
-      valueSortApplied = false;
-      if (!valueBaseOrder.length) return;
-      const present = new Set(rows);
-      desired = valueBaseOrder.filter(function (tr) { return present.has(tr); });
-      for (let i = 0; i < rows.length; i++) {
-        if (desired.indexOf(rows[i]) < 0) desired.push(rows[i]);
-      }
-    } else {
-      return;
-    }
-    let same = desired.length === rows.length;
-    if (same) {
-      for (let i = 0; i < rows.length; i++) {
-        if (rows[i] !== desired[i]) { same = false; break; }
-      }
-    }
-    if (same) return;
-    for (let i = 0; i < desired.length; i++) tbl.appendChild(desired[i]);
-  }
-
-  function onValueTableClick(ev) {
-    const t = ev.target;
-    if (!t || !t.closest) return;
-    if (t.closest('.mw-nm-value-th')) {
-      ev.preventDefault();
-      valueSort = valueSort === null ? 'desc' : (valueSort === 'desc' ? 'asc' : null);
-      enhanceValueMarks();
-      return;
-    }
-    if (t.closest('.tr.th [data-sort]') && (valueSort || valueSortApplied)) {
-      valueSort = null;
-      valueSortApplied = false;
-      try { enhanceValueMarks(); } catch (e) { /* ignore */ }
-    }
-  }
-
-  function enhanceValueMarks() {
-    valueTableTimer = null;
+  function enhanceHotAtkBar() {
+    hotAtkTimer = null;
     const tbl = document.getElementById('tbl');
-    if (!tbl) return;
-    ensureValueTableObs(tbl);
-    const isList = tbl.classList.contains('lst');
-    const head = isList ? tbl.querySelector('.tr.th') : null;
-    const rows = isList ? Array.prototype.slice.call(tbl.querySelectorAll('.tr[data-i]')) : [];
-    const hasDeal = rows.some(function (tr) { return !!tr.querySelector('.c-deal'); });
-    if (!isList || !head || !rows.length || !hasDeal) {
-      clearValueMarks(tbl);
-      return;
-    }
-    ensureValueStyle();
-    if (tbl.getAttribute('data-mw-value-click') !== '1') {
-      tbl.setAttribute('data-mw-value-click', '1');
-      tbl.addEventListener('click', onValueTableClick);
-    }
-
-    // 站点刚重绘（行或表头还没有我们的节点）：记下站点原始顺序
-    if (!rows[0].querySelector('.mw-nm-value-cell') || !head.querySelector('.mw-nm-value-th')) {
-      valueBaseOrder = rows.slice();
-    }
-
-    // 表头「性价比」放在「对比常价」表头后面
-    const dealIdx = Array.prototype.indexOf.call(rows[0].children, rows[0].querySelector('.c-deal'));
-    const dealTh = (dealIdx >= 0 && head.children[dealIdx]) || head.querySelector('[data-sort="deal"]');
-    let th = head.querySelector('.mw-nm-value-th');
-    if (!th) {
-      th = document.createElement('button');
-      th.type = 'button';
-      th.className = 'r mw-nm-value-th';
-      th.setAttribute('data-mw-nm-value', '1');
-      if (dealTh && dealTh.parentNode === head) dealTh.insertAdjacentElement('afterend', th);
-      else head.appendChild(th);
-    } else if (dealTh && th.previousElementSibling !== dealTh && dealTh.parentNode === head) {
-      dealTh.insertAdjacentElement('afterend', th);
-    }
-    th.title = VALUE_HEAD_TITLE;
-    th.setAttribute('aria-label', VALUE_HEAD_TITLE);
-    syncValueHeader(th);
-
-    const cfg = getValueConfig();
-    const dealGroups = collectLiveDealGroups(String(getItemId() || ''));
-    const inputs = rows.map(function (tr) {
-      const dealCell = tr.querySelector('.c-deal');
-      const pa = readRowPriceAtk(tr);
-      const info = parseDealValueInfo(dealCell);
-      const sellerEl = tr.querySelector('.c-seller .who b, .c-seller b');
-      const slots = readValueSlots(tr);
-      const matched = matchLiveDealGroup(dealGroups, info.commonPrice, info.sales);
-      return {
-        price: pa.price, commonPrice: info.commonPrice, sales: info.sales,
-        groupKey: matched ? ('roll:' + matched.key) : valueGroupKey(tr, slots),
-        seller: sellerEl ? norm(sellerEl.textContent) : '',
-        deals: matched ? matched.deals : null,
-        _dealCell: dealCell, _tr: tr
-      };
-    });
-    const scored = scoreValueDeals(inputs, cfg);
-    // 同卖家多条高净收益（≥25%）挂单的复核提醒：只写进悬停，不改格子里的纯数值
-    const hotSellerCnt = {};
-    for (const r of scored) {
-      if (r.seller && r.valid && r.netRoi != null && r.netRoi >= 0.25) hotSellerCnt[r.seller] = (hotSellerCnt[r.seller] || 0) + 1;
-    }
+    if (!tbl || !tbl.parentNode) { removeHotAtkBar(); return; }
+    let visible = true;
+    try { visible = phElVisible(tbl); } catch (e) { visible = true; }
+    const L = (typeof LIVE !== 'undefined' && LIVE) || window.LIVE;
+    const itemId = String(getItemId() || '');
+    const s = (L && L.sales && itemId) ? L.sales[itemId] : null;
+    const rows = (s && Array.isArray(s.rows)) ? s.rows : null;
+    // 非单物品视图、表格隐藏、成交未加载或无攻击力属性（非武器装备）时不显示横条
+    if (!visible || !rows || !rows.length) { removeHotAtkBar(); return; }
+    let anyAtk = false;
     for (let i = 0; i < rows.length; i++) {
-      const tr = inputs[i]._tr;
-      let cell = tr.querySelector('.mw-nm-value-cell');
-      if (!cell) {
-        cell = document.createElement('span');
-        cell.className = 'r mw-nm-value-cell';
-        cell.setAttribute('data-mw-nm-value', '1');
-        if (inputs[i]._dealCell) inputs[i]._dealCell.insertAdjacentElement('afterend', cell);
-        else tr.appendChild(cell);
-      } else if (inputs[i]._dealCell && cell.previousElementSibling !== inputs[i]._dealCell) {
-        inputs[i]._dealCell.insertAdjacentElement('afterend', cell);
+      if (atkFromStats(rows[i] && rows[i].st) != null) { anyAtk = true; break; }
+    }
+    if (!anyAtk) { removeHotAtkBar(); return; }
+
+    const days = getHotAtkDays();
+    const nowSec = Math.floor(Date.now() / 1000);
+    const calcKey = itemId + '|' + (s.at || 0) + '|' + rows.length + '|' + (rows[0] ? rows[0].t : 0) + '|' + days + '|' + Math.floor(nowSec / 60);
+    if (hotAtkCalcKey !== calcKey || !hotAtkCalcVal) {
+      hotAtkCalcKey = calcKey;
+      hotAtkCalcVal = calcHotAtkByDays(rows, days, nowSec);
+    }
+    const st = hotAtkCalcVal;
+    ensureHotAtkStyle();
+    let bar = document.getElementById('mw-nm-hotatk');
+    if (!bar) {
+      bar = document.createElement('div');
+      bar.id = 'mw-nm-hotatk';
+      bar.setAttribute('data-mw-nm-hotatk', '1');
+      if (bar.__mwHotAtkBound !== true) {
+        bar.addEventListener('click', function (ev) {
+          const btn = ev.target && ev.target.closest ? ev.target.closest('[data-ha-days]') : null;
+          if (btn) { ev.preventDefault(); setHotAtkDays(Number(btn.getAttribute('data-ha-days'))); }
+        });
+        bar.__mwHotAtkBound = true;
       }
-      const r = scored[i];
-      tr.classList.remove('mw-nm-val-S', 'mw-nm-val-A', 'mw-nm-val-B');
-      const extraWarns = [];
-      if (r.seller && hotSellerCnt[r.seller] > 1) {
-        extraWarns.push('⚠ 同一卖家在当前页有 ' + hotSellerCnt[r.seller] + ' 条净收益率 ≥25% 的挂单，买前请核对完整词条/隐藏属性');
+    }
+    if (bar.parentNode !== tbl.parentNode || bar.nextElementSibling !== tbl) tbl.parentNode.insertBefore(bar, tbl);
+
+    const maxN = st.maxN || 1;
+    const chipSig = st.groups.slice(0, 5).map(function (g) { return g.atk + ':' + g.n + ':' + Math.round(g.qty) + ':' + Math.round(g.avgPrice) + ':' + Math.round(g.medianPrice); }).join(',');
+    const sig = days + '|' + st.matchedCount + '|' + st.totalRows + '|' + chipSig + '|' + (s.days || '') + '|' + itemId;
+    if (bar.getAttribute('data-ha-sig') !== sig) {
+      bar.setAttribute('data-ha-sig', sig);
+      let html = '<span class="ha-title">热门攻击力</span><span class="ha-seg">';
+      for (const w of HOTATK_WINDOWS) {
+        html += '<button type="button" class="ha-day' + (w.days === days ? ' on' : '') + '" data-ha-days="' + w.days + '">' + w.label + '</button>';
       }
-      const title = formatValueRoiTitle(r, cfg, extraWarns);
-      const showRoi = r.valid && r.netRoi != null && isFinite(r.netRoi);
-      const roiCls = !showRoi ? '' : (r.netRoi >= 0.25 ? 'mw-nm-vroi-hi' : (r.netRoi >= 0 ? 'mw-nm-vroi-pos' : 'mw-nm-vroi-neg'));
-      const text = showRoi ? ((r.netRoi >= 0 ? '+' : '') + Math.round(r.netRoi * 100) + '%') : '—';
-      const sig = 'num|' + text + '|' + roiCls + '|' + title;
-      if (cell.getAttribute('data-mw-val') === sig && cell.firstElementChild) continue;
-      cell.setAttribute('data-mw-val', sig);
-      cell.title = title;
-      cell.textContent = '';
-      const badge = document.createElement('span');
-      badge.className = 'mw-nm-value ' + (showRoi ? ('mw-nm-vroi ' + roiCls) : 'mw-nm-value-none');
-      badge.setAttribute('data-mw-value', '1');
-      badge.title = title;
-      badge.textContent = text;
-      if (showRoi) badge.setAttribute('aria-label', '估算净收益率 ' + (r.netRoi * 100).toFixed(1) + '%');
-      cell.appendChild(badge);
+      html += '</span>';
+      if (st.top) {
+        html += '<span class="ha-top">最多人买：' + st.top.atk + '攻（' + st.top.n + '笔 · ' + (st.top.pct * 100).toFixed(1) + '%）</span>';
+        html += '<span class="ha-chips">';
+        st.groups.slice(0, 5).forEach(function (g, i) {
+          const w = Math.max(6, Math.round((g.n / maxN) * 100));
+          const tip = g.atk + '攻：近' + st.label + '成交 ' + g.n + ' 笔（占 ' + (g.pct * 100).toFixed(1) + '%），共 ' + g.qty + ' 件；成交均价 ' + Math.round(g.avgPrice).toLocaleString('en-US') + '，成交价中位数 ' + Math.round(g.medianPrice).toLocaleString('en-US') + '（按纯攻击力合并，不区分升级次数/副词条）';
+          html += '<span class="ha-chip' + (i === 0 ? ' top1' : '') + '" data-ha-atk="' + g.atk + '" data-tip="' + encodeURIComponent(tip) + '"><b>' + g.atk + '攻</b><span class="ha-cnt">' + g.n + '笔</span><i class="ha-bar" style="width:' + w + '%"></i></span>';
+        });
+        html += '</span>';
+      } else {
+        html += '<span class="ha-empty">近' + st.label + '暂无带攻击力的成交记录</span>';
+      }
+      html += '<span class="ha-meta">' + (st.matchedCount ? ('共 ' + st.matchedCount + ' 笔 · 悬停看全部') : ('窗口内 0 笔')) + '</span>';
+      bar.innerHTML = html;
+      bar.querySelectorAll('.ha-chip').forEach(function (c) { c.title = decodeURIComponent(c.getAttribute('data-tip') || ''); });
     }
 
-    applyValueSort(tbl, rows, scored);
-    syncExtraTableCols(tbl, head);
-  }
-
-  function scheduleValueMarks() {
-    if (valueTableTimer) return;
-    valueTableTimer = setTimeout(function () { try { enhanceValueMarks(); } catch (e) { /* ignore */ } }, 30);
-  }
-
-  // 监听 #tbl 自身的 style（站点 fitNow / 缩放改写 --cols）与 direct childList（表头/行块替换），自动补回性价比列与轨道
-  let valueObsTbl = null;
-  let valueColsObs = null;
-  function ensureValueTableObs(tbl) {
-    if (!tbl || valueObsTbl === tbl) return;
-    valueObsTbl = tbl;
-    if (!valueColsObs) {
-      valueColsObs = new MutationObserver(function () { scheduleValueMarks(); });
+    // 容器悬停显示完整排行榜（如悬停在子 chip 上则由子 chip 自己的 title 覆盖显示单档详情）
+    const itemName = getItemName() || ('物品 ' + itemId);
+    const moneyFull = function (v) { return Math.round(v).toLocaleString('en-US'); };
+    const lines = [
+      itemName + ' · 近' + st.label + '各攻击力成交排行（按成交笔数衡量「买的人最多」）',
+      '数据源：站点逐笔成交（接口窗口近 ' + (s.days || 30) + ' 天；已合并同攻击力的不同升级次数/副词条），窗口内总成交 ' + st.totalRows + ' 笔，其中可识别攻击力 ' + st.matchedCount + ' 笔'
+    ];
+    if (st.groups.length) {
+      lines.push('档位       笔数     占比      件数      成交均价       中位成交价');
+      st.groups.slice(0, 20).forEach(function (g, i) {
+        const label = (g.atk + '攻').padEnd(5, '　');
+        lines.push((i + 1) + '. ' + label + '  ' + String(g.n).padStart(4) + '笔  ' + (g.pct * 100).toFixed(1).padStart(5) + '%  ' + String(g.qty).padStart(5) + '  ' + moneyFull(g.avgPrice).padStart(10) + '  ' + moneyFull(g.medianPrice).padStart(10));
+      });
+      if (st.groups.length > 20) lines.push('…… 其余 ' + (st.groups.length - 20) + ' 个攻击力档位共 ' + (st.matchedCount - st.groups.slice(0, 20).reduce(function (a, g) { return a + g.n; }, 0)) + ' 笔');
+    } else {
+      lines.push('当前时间窗口内暂无成交，可点击上方按钮切换到 7天 / 30天 查看。');
     }
-    try { valueColsObs.observe(tbl, { childList: true, attributes: true, attributeFilter: ['style'] }); } catch (e) { /* ignore */ }
+    lines.push('注：接口不记录买家身份，「买的人最多」按成交笔数统计；均价按成交数量加权。');
+    bar.title = lines.join('\n');
   }
 
-  function readValueRows() {
-    const tbl = document.getElementById('tbl');
-    if (!tbl) return [];
-    return Array.prototype.map.call(tbl.querySelectorAll('.tr[data-i]'), function (tr) {
-      const cell = tr.querySelector('.mw-nm-value-cell');
-      const val = cell ? cell.querySelector('.mw-nm-value') : null;
-      return {
-        seller: txt(tr.querySelector('.c-seller .who b, .c-seller b')),
-        badge: '',
-        text: val ? norm(val.textContent) : '',
-        tierClass: '',
-        title: val ? (val.title || '') : (cell ? cell.title || '' : '')
-      };
-    });
+  function scheduleHotAtkBar() {
+    if (hotAtkTimer) return;
+    hotAtkTimer = setTimeout(function () { try { enhanceHotAtkBar(); } catch (e) { /* ignore */ } }, 60);
   }
 
-  // ======================= 最近成交：合适的买入价 =======================
+  function hotAtkStats(days) {
+    const L = (typeof LIVE !== 'undefined' && LIVE) || window.LIVE;
+    const itemId = String(getItemId() || '');
+    const s = (L && L.sales && itemId) ? L.sales[itemId] : null;
+    return calcHotAtkByDays(s && s.rows ? s.rows : [], days || getHotAtkDays(), Math.floor(Date.now() / 1000));
+  }
+
+
   // 从最近成交列表（侧栏 #sdsList / 详情 #psList）的每行“单价”列按显示顺序读价格
   // （站点“最新的在前”），给出两档参考：
   //   买入上限 = (卖出参考价（时间加权中位数）− 手续费) ÷ (1 + 目标收益率)，向下取整；
@@ -1682,158 +1193,13 @@
     return (v == null || !isFinite(Number(v))) ? '—' : fmtMesos(Number(v));
   }
 
-  function fmtBuyPct(p) {
-    if (p == null || !isFinite(p)) return '—';
-    return (Math.round(p * 1000) / 10) + '%';
-  }
-
-  function fmtBuyPctSigned(p) {
-    if (p == null || !isFinite(p)) return '—';
-    const v = Math.round(p * 1000) / 10;
-    return (v > 0 ? '+' : '') + v + '%';
-  }
-
-  function fmtBuyMoney(v) {
-    const n = Math.round(Number(v));
-    return isFinite(n) ? String(n).replace(/\B(?=(\d{3})+(?!\d))/g, ',') : '—';
-  }
-
-  function stepLabel(step) {
-    return step === 1000 ? '1,000' : (step === 100 ? '100' : '1');
-  }
-
-  function buyPriceTitle(res) {
-    if (!res) return '合适的买入价：暂无成交数据（先有成交价才能算买入上限和捡漏价）';
-    const exitDisplay = fmtBuyPrice(res.exitRef);
-    const ceilDisplay = fmtBuyPrice(res.ceiling);
-    const bargainDisplay = fmtBuyPrice(res.bargainPrice);
-    const targetTxt = fmtBuyPct(res.targetPct);
-    const sampleTxt = res.n < 5 ? '；样本较少，仅供参考' : '';
-    const feeTxt = res.feePct > 0 ? '，手续费 ' + fmtBuyPct(res.feePct) : '';
-    let t = '合适的买入价（在捡漏价上再赚 ' + targetTxt + feeTxt + '）：';
-    if (res.ceiling != null) {
-      const rawCeiling = (res.netExit != null ? res.netExit : res.exitRef - res.fee) / (1 + res.targetPct);
-      t += '买入上限 ' + ceilDisplay + ' = (卖出参考价 ' + exitDisplay + '（时间加权中位数，越新权重越高）' +
-        (res.feePct > 0 ? ' − 手续费 ' + fmtBuyPct(res.feePct) + '（' + fmtBuyMoney(res.fee) + '）' : '') +
-        ') ÷ ' + (Math.round((1 + res.targetPct) * 100) / 100) +
-        ' = ' + fmtBuyMoney(rawCeiling) + '，向下取整到 ' + stepLabel(res.ceilingStep) +
-        '；按买入价赚 ' + targetTxt + ' 即卖价须达到买价的 ' + (Math.round((1 + res.targetPct) * 100) / 100) + ' 倍，买入价不高于 ' + ceilDisplay + ' 才能达成。';
-    } else {
-      t += '买入上限 —：卖出参考价过低，算不出正的买入上限。';
-    }
-    if (res.src === 'hist') {
-      t += '捡漏价 ' + bargainDisplay + '：按近 ' + res.histDays + ' 天 ' + res.n + ' 笔成交价的时间加权 25% 分位（半衰期 ' + res.halfLife + ' 天，越新权重越高；偏低成交价，约四分之一成交不高于它）向下取整到 ' + stepLabel(res.step) + sampleTxt + '。';
-    } else {
-      t += '捡漏价 ' + bargainDisplay + '：按下方最近 ' + res.n + ' 笔成交价的 25% 分位（偏低成交价，约四分之一成交不高于它）向下取整到 ' + stepLabel(res.step) + sampleTxt + '。';
-    }
-    if (res.targetSellAtBargain != null) {
-      t += '按捡漏价 ' + bargainDisplay + ' 买入，要赚 ' + targetTxt + ' 需卖到 ' + fmtBuyMoney(res.targetSellAtBargain) +
-        '；按参考价 ' + exitDisplay + ' 卖出' +
-        (res.roiAtBargain != null ? '实得 ' + fmtBuyPctSigned(res.roiAtBargain) + '（' + fmtBuyMoney(res.profitAtBargain) + '）' : '') + '。';
-    }
-    if (res.ceiling != null && !res.spreadOk) {
-      t += '空间不足：捡漏价 ' + bargainDisplay + ' 高于买入上限 ' + ceilDisplay + '，按捡漏价买入达不到 ' + targetTxt + ' 收益；想赚 ' + targetTxt + ' 需买入价不高于 ' + ceilDisplay + '（即比捡漏价还低）。';
-    } else if (res.ceiling != null) {
-      t += '空间充足：捡漏价 ' + bargainDisplay + ' 不高于买入上限 ' + ceilDisplay + '，按捡漏价买入再卖到 ' + fmtBuyMoney(res.targetSellAtBargain) + ' 可达成 ' + targetTxt + ' 收益。';
-    }
-    if (res.trend === 'down') {
-      t += '近段走低：近一半成交中位 ' + fmtBuyPrice(res.recentMedian) + ' 低于较早一半 ' + fmtBuyPrice(res.olderMedian) + '（' + fmtBuyPctSigned(res.trendPct) + '），买入后可能继续下跌，可等更低再收。';
-    } else if (res.trend === 'up') {
-      t += '近段走高：近一半成交中位 ' + fmtBuyPrice(res.recentMedian) + ' 高于较早一半 ' + fmtBuyPrice(res.olderMedian) + '（' + fmtBuyPctSigned(res.trendPct) + '）。';
-    } else if (res.trend === 'flat') {
-      t += '近段平稳：近一半成交中位 ' + fmtBuyPrice(res.recentMedian) + ' 与较早一半 ' + fmtBuyPrice(res.olderMedian) + ' 基本持平。';
-    } else {
-      t += '走势：成交不足 4 笔，暂不判断近段走势。';
-    }
-    return t + (res.src === 'hist' ? '数据来自站点成交接口（近 ' + res.histDays + ' 天、绝对成交时间），不是页面下方滚动列表。' : '') + '仅为参考，不保证能成交。';
-  }
-
-  function makeBuyBox(doc, id) {
-    const box = doc.createElement('div');
-    box.className = 'mw-nm-buy';
-    box.id = id;
-    box.setAttribute('data-mw-nm-buy', '1');
-    box.setAttribute('role', 'note');
-    box.innerHTML = '<span class="mw-nm-buy-top"><span class="mw-nm-buy-k">买入上限</span>' +
-      '<span class="mw-nm-buy-flags"><span class="mw-nm-buy-flag mw-nm-buy-trend" hidden>↓走低</span>' +
-      '<span class="mw-nm-buy-flag mw-nm-buy-thin" hidden>空间不足</span></span></span>' +
-      '<b class="mw-nm-buy-v">—</b>' +
-      '<span class="mw-nm-buy-p"><span class="mw-nm-buy-pk">捡漏价</span><b class="mw-nm-buy-pv">—</b></span>';
-    return box;
-  }
-
-  function updateBuySource(host, listEl, rowSel, id) {
-    if (!host) return;
-    const doc = host.ownerDocument || document;
-    let box = host.querySelector(':scope > .mw-nm-buy');
-    if (!box) {
-      const old = doc.getElementById(id);
-      if (old) old.remove();
-      box = makeBuyBox(doc, id);
-      host.appendChild(box);
-    }
-    // 优先站点成交接口（近 7/30 天、绝对时间、时间衰减加权）；不足或不可用时退回页面列表
-    let res = null;
-    try { res = phBuyFromApi(getItemId()); } catch (e) { res = null; }
-    if (!res) res = calcSuitableBuyPrice(recentSalePrices(listEl, rowSel));
-    const ceilingDisplay = fmtBuyPrice(res ? res.ceiling : null);
-    const bargainDisplay = fmtBuyPrice(res ? res.bargainPrice : null);
-    const thin = !!(res && res.ceiling != null && !res.spreadOk);
-    const down = !!(res && res.trend === 'down');
-    const targetSellDisplay = fmtBuyPrice(res ? res.targetSellAtBargain : null);
-    const roiBargain = res && res.roiAtBargain != null ? Math.round(res.roiAtBargain * 1000) / 10 : null;
-    const sig = [ceilingDisplay, bargainDisplay, targetSellDisplay, res ? res.n : 0, res ? Math.round(res.p25 * 100) : 0,
-      res && res.exitRef != null ? Math.round(res.exitRef * 100) : 0,
-      res ? Math.round(res.targetPct * 1000) : 0, res ? Math.round(res.feePct * 1000) : 0,
-      res ? res.trend : '', thin ? '1' : '0', res ? res.step : 0,
-      res ? res.src : '', res && res.histDays != null ? res.histDays : ''].join('|');
-    if (box.getAttribute('data-sig') === sig) return;
-    box.setAttribute('data-sig', sig);
-    box.setAttribute('data-n', String(res ? res.n : 0));
-    box.setAttribute('data-p25', res ? String(Math.round(res.p25)) : '');
-    box.setAttribute('data-bargain', res ? String(res.bargainPrice) : '');
-    box.setAttribute('data-exit', res && res.exitRef != null ? String(res.exitRef) : '');
-    box.setAttribute('data-ceiling', res && res.ceiling != null ? String(res.ceiling) : '');
-    box.setAttribute('data-target-pct', res ? String(Math.round(res.targetPct * 1000) / 10) : '');
-    box.setAttribute('data-fee-pct', res ? String(Math.round(res.feePct * 1000) / 10) : '');
-    box.setAttribute('data-target-sell', res && res.targetSellAtBargain != null ? String(res.targetSellAtBargain) : '');
-    box.setAttribute('data-roi-bargain', roiBargain != null ? String(roiBargain) : '');
-    box.setAttribute('data-trend', res && res.trend ? res.trend : '');
-    box.setAttribute('data-spread-ok', thin ? '0' : (res && res.spreadOk ? '1' : '0'));
-    box.setAttribute('data-margin', String(res ? res.margin : BUY_PROFIT_MARGIN));
-    box.setAttribute('data-src', res && res.src ? res.src : 'dom');
-    box.setAttribute('data-hist-days', res && res.histDays != null ? String(res.histDays) : '');
-    const val = box.querySelector('.mw-nm-buy-v');
-    if (val) val.textContent = ceilingDisplay;
-    const p = box.querySelector('.mw-nm-buy-p');
-    if (p) p.classList.toggle('thin', thin);
-    const pk = box.querySelector('.mw-nm-buy-pk');
-    if (pk) pk.textContent = thin ? '25%分位' : '捡漏价';
-    const pv = box.querySelector('.mw-nm-buy-pv');
-    if (pv) pv.textContent = bargainDisplay;
-    const trendEl = box.querySelector('.mw-nm-buy-trend');
-    if (trendEl) trendEl.hidden = !down;
-    const thinEl = box.querySelector('.mw-nm-buy-thin');
-    if (thinEl) thinEl.hidden = !thin;
-    const title = buyPriceTitle(res);
-    box.title = title;
-    box.setAttribute('aria-label', title);
-  }
-
-  // 侧栏“最近成交”标题右上角 + 物品详情“最近成交”标题右上角（只处理当前可见的面板，隐藏面板里可能是上一件物品的旧行）
+  // 「最近成交」标题右侧的买入价徽章已移除；
+  // 这里只清理可能残留的旧徽章 DOM，并继续触发成交价历史采集（phOnBuyPriceTick）。
   function updateBuyPriceUI() {
-    const sideSec = document.querySelector('#mkSide .sd-sales');
-    if (sideSec && phElVisible(sideSec)) {
-      const head = sideSec.querySelector('.hp-h');
-      const list = sideSec.querySelector('#sdsList') || sideSec.querySelector('.hl');
-      if (head) updateBuySource(head, list, '.sd-s', 'mw-nm-buy-side');
-    }
-    const pSales = document.getElementById('pSales');
-    if (pSales && phElVisible(pSales)) {
-      const head = pSales.querySelector('.ch');
-      const list = pSales.querySelector('#psList') || pSales.querySelector('.ps-list');
-      if (head) updateBuySource(head, list, '.ps-r', 'mw-nm-buy-detail');
-    }
+    try {
+      const old = document.querySelectorAll('.mw-nm-buy');
+      for (let i = 0; i < old.length; i++) old[i].remove();
+    } catch (e) { /* ignore */ }
     try { phOnBuyPriceTick(); } catch (e) { /* ignore */ }
   }
 
@@ -2416,7 +1782,7 @@
     return val;
   }
 
-  // 历史口径的参考价/捡漏价（不足 20 笔返回 null → 徽章回退页面滚动列表口径）
+  // 历史口径的参考价/捡漏价（不足 20 笔返回 null；供 __mwNM.historyBuy 调试接口调用）
   function phBuyFromApi(itemId) {
     const hs = phHistorySamples(itemId);
     if (!hs) return null;
@@ -5937,8 +5303,6 @@
       '#mw-nm-panel .mw-nm-add input::placeholder{color:rgba(235,235,245,.38)}',
       '#mw-nm-panel .mw-nm-add input:focus{border-color:rgba(var(--mw-nm-acc-rgb),.8);box-shadow:0 0 0 3px rgba(var(--mw-nm-acc-rgb),.28)}',
       '#mw-nm-panel .mw-nm-add .mw-nm-btn{width:30px;height:28px;padding:0;font-size:12.5px;flex:0 0 auto}',
-      '#mw-nm-panel .mw-nm-msg{font-size:12.5px;line-height:1.55;color:rgba(235,235,245,.82);background:rgba(255,255,255,.05);border:1px solid rgba(255,255,255,.07);border-left:3px solid rgba(var(--mw-nm-acc-rgb),.6);border-radius:8px;padding:8px 10px;max-height:132px;overflow:auto;word-break:break-word}',
-      '#mw-nm-panel .mw-nm-msg:empty{display:none}',
       '#mw-nm-panel .mw-nm-btns{display:flex;align-items:center;gap:8px;flex-wrap:wrap;flex:0 0 auto;padding:10px 14px 12px;border-top:1px solid rgba(255,255,255,.08);background:linear-gradient(180deg,rgba(255,255,255,.025),rgba(0,0,0,.06))}',
       '#mw-nm-panel .mw-nm-btn{appearance:none;-webkit-appearance:none;display:inline-flex;align-items:center;justify-content:center;height:28px;border:1px solid rgba(255,255,255,.13);background:rgba(255,255,255,.1);box-shadow:0 1px 1px rgba(0,0,0,.18),inset 0 1px 0 rgba(255,255,255,.08);color:rgba(255,255,255,.92);font:500 13px/1 -apple-system,BlinkMacSystemFont,"SF Pro Text",sans-serif;padding:0 12px;border-radius:6px;cursor:pointer;white-space:nowrap}',
       '#mw-nm-panel .mw-nm-btn:hover{background:rgba(255,255,255,.15)}',
@@ -6115,33 +5479,16 @@
       '#mw-nm-locpop .mw-nm-stat-row .mw-nm-marks{flex:0 0 auto;justify-content:flex-end;max-width:64%}',
       '#mw-nm-locpop .mw-nm-stat-tip{margin-top:2px;font-size:10.5px;line-height:1.5;color:rgba(235,235,245,.42)}',
       '#tbl .tr.mw-nm-new{background:linear-gradient(90deg,rgba(var(--mw-nm-acc-rgb),.16),rgba(var(--mw-nm-acc-rgb),0) 72%)!important;box-shadow:inset 3px 0 0 var(--mw-nm-acc)}',
-      // 最近成交标题右上角「合适的买入价」（侧栏 .hp-h + 详情 #pSales .ch）：买入上限 + 捡漏价 + 走低/空间不足标记
-      '.mw-nm-buy{display:flex;flex-direction:column;align-items:flex-end;justify-content:center;gap:1px;min-width:100px;padding:5px 10px 5px 11px;border-radius:10px;background:linear-gradient(135deg,rgba(255,198,92,.17),rgba(255,198,92,.07));box-shadow:inset 0 0 0 1px rgba(255,198,92,.4),0 1px 2px rgba(0,0,0,.16);line-height:1.15;white-space:nowrap;text-align:right;flex:0 0 auto;font-family:var(--ui,-apple-system,BlinkMacSystemFont,"SF Pro Text","PingFang SC","Helvetica Neue",Arial,sans-serif);cursor:help}',
-      '.hp-h > .mw-nm-buy{grid-column:2;grid-row:1 / span 2;justify-self:end;align-self:center}',
-      '#pSales .ch > .mw-nm-buy{margin-left:auto}',
-      '.mw-nm-buy .mw-nm-buy-top{display:flex;align-items:center;justify-content:flex-end;gap:4px;max-width:100%}',
-      '.mw-nm-buy .mw-nm-buy-k{font-size:10.5px;font-weight:600;color:var(--ink3,#8d97a8);letter-spacing:.01em}',
-      '.mw-nm-buy .mw-nm-buy-flags{display:inline-flex;align-items:center;gap:3px}',
-      '.mw-nm-buy .mw-nm-buy-flag{display:inline-flex;align-items:center;padding:1px 4px;border-radius:4px;font-size:9px;font-weight:700;line-height:1.25;letter-spacing:.01em}',
-      '.mw-nm-buy .mw-nm-buy-flag[hidden]{display:none}',
-      '.mw-nm-buy .mw-nm-buy-trend{color:#ffb454;background:rgba(255,154,60,.16);box-shadow:inset 0 0 0 1px rgba(255,154,60,.36)}',
-      '.mw-nm-buy .mw-nm-buy-thin{color:#ff8f8f;background:rgba(255,110,110,.15);box-shadow:inset 0 0 0 1px rgba(255,110,110,.36)}',
-      '.mw-nm-buy .mw-nm-buy-v{font:800 17px/1.1 var(--ui,-apple-system,BlinkMacSystemFont,"SF Pro Text","PingFang SC","Helvetica Neue",Arial,sans-serif);color:var(--gold,#ffc65c);font-variant-numeric:tabular-nums;letter-spacing:-.01em}',
-      '.mw-nm-buy .mw-nm-buy-p{display:flex;align-items:baseline;gap:4px;margin-top:1px;padding-top:1px;border-top:1px solid rgba(255,198,92,.22)}',
-      '.mw-nm-buy .mw-nm-buy-pk{font-size:10px;font-weight:600;color:var(--ink3,#8d97a8);letter-spacing:.01em}',
-      '.mw-nm-buy .mw-nm-buy-pv{font:800 12px/1.15 var(--ui,-apple-system,BlinkMacSystemFont,"SF Pro Text","PingFang SC","Helvetica Neue",Arial,sans-serif);color:#8ee6b0;font-variant-numeric:tabular-nums;letter-spacing:-.01em}',
-      '.mw-nm-buy .mw-nm-buy-p.thin .mw-nm-buy-pk,.mw-nm-buy .mw-nm-buy-p.thin .mw-nm-buy-pv{color:var(--ink3,#8d97a8)}',
-      '@media(max-width:560px){.mw-nm-buy{min-width:0;padding:4px 8px}.mw-nm-buy .mw-nm-buy-k{font-size:10px}.mw-nm-buy .mw-nm-buy-flag{font-size:8.5px;padding:0 3px}.mw-nm-buy .mw-nm-buy-v{font-size:15px}.mw-nm-buy .mw-nm-buy-pk{font-size:9.5px}.mw-nm-buy .mw-nm-buy-pv{font-size:11px}}',
       // ======================= macOS 15 外观（浅色默认 / 深色） =======================
       // 浅色 / 深色共用 token：挂在面板、收起胶囊、位置弹窗上，由 data-appearance="light|dark" 切换
-      '#mw-nm-panel,#mw-nm-fab,#mw-nm-locpop{--mw-nm-txt:#1d1d1f;--mw-nm-sec:rgba(60,60,67,.72);--mw-nm-ter:rgba(60,60,67,.47);--mw-nm-hair:rgba(0,0,0,.09);--mw-nm-fill:rgba(0,0,0,.05);--mw-nm-fill2:rgba(0,0,0,.09);--mw-nm-card:rgba(255,255,255,.66);--mw-nm-card-bd:rgba(0,0,0,.06);--mw-nm-card-sh:0 1px 3px rgba(0,0,0,.07),inset 0 .5px 0 rgba(255,255,255,.82);--mw-nm-foot:rgba(255,255,255,.34);--mw-nm-sheet:rgba(247,247,250,.97);--mw-nm-input:#ffffff;--mw-nm-input-bd:rgba(0,0,0,.1);--mw-nm-btn-bg:#ffffff;--mw-nm-btn-bg-h:#f4f4f6;--mw-nm-btn-sh:0 .5px 1px rgba(0,0,0,.06);--mw-nm-pop:rgba(250,250,252,.94);--mw-nm-pop-bd:rgba(0,0,0,.1);--mw-nm-ok:#1a7f3c;--mw-nm-bad:#c0392f;--mw-nm-btntx:#3a3a3c;--mw-nm-panel-bg:rgba(246,246,249,.86);--mw-nm-panel-bd:rgba(0,0,0,.12);--mw-nm-panel-sh:0 0 0 .5px rgba(0,0,0,.14),0 26px 64px rgba(40,30,20,.26),0 6px 18px rgba(40,30,20,.12),inset 0 .5px 0 rgba(255,255,255,.7)}',
-      '#mw-nm-panel[data-appearance="dark"],#mw-nm-fab[data-appearance="dark"],#mw-nm-locpop[data-appearance="dark"]{--mw-nm-txt:#f5f5f7;--mw-nm-sec:rgba(235,235,245,.64);--mw-nm-ter:rgba(235,235,245,.4);--mw-nm-hair:rgba(255,255,255,.1);--mw-nm-fill:rgba(255,255,255,.075);--mw-nm-fill2:rgba(255,255,255,.14);--mw-nm-card:rgba(255,255,255,.07);--mw-nm-card-bd:rgba(255,255,255,.09);--mw-nm-card-sh:0 1px 2px rgba(0,0,0,.16),inset 0 .5px 0 rgba(255,255,255,.06);--mw-nm-foot:rgba(255,255,255,.03);--mw-nm-sheet:rgba(30,30,32,.97);--mw-nm-input:rgba(0,0,0,.28);--mw-nm-input-bd:rgba(255,255,255,.13);--mw-nm-btn-bg:rgba(255,255,255,.1);--mw-nm-btn-bg-h:rgba(255,255,255,.16);--mw-nm-btn-sh:0 1px 1px rgba(0,0,0,.18),inset 0 .5px 0 rgba(255,255,255,.08);--mw-nm-pop:rgba(38,38,42,.94);--mw-nm-pop-bd:rgba(255,255,255,.14);--mw-nm-ok:#6fe08c;--mw-nm-bad:#ff8a80;--mw-nm-btntx:rgba(235,235,245,.86);--mw-nm-panel-bg:rgba(30,30,32,.78);--mw-nm-panel-bd:rgba(255,255,255,.17);--mw-nm-panel-sh:0 0 0 .5px rgba(0,0,0,.72),0 32px 74px rgba(0,0,0,.52),0 8px 22px rgba(0,0,0,.32),inset 0 .5px 0 rgba(255,255,255,.16)}',
+      '#mw-nm-panel,#mw-nm-fab,#mw-nm-locpop{--mw-nm-txt:#1d1d1f;--mw-nm-sec:rgba(60,60,67,.72);--mw-nm-ter:rgba(60,60,67,.47);--mw-nm-hair:rgba(0,0,0,.09);--mw-nm-fill:rgba(0,0,0,.05);--mw-nm-fill2:rgba(0,0,0,.09);--mw-nm-card:#ffffff;--mw-nm-card-bd:rgba(0,0,0,.06);--mw-nm-card-sh:0 1px 3px rgba(0,0,0,.07),inset 0 .5px 0 rgba(255,255,255,.82);--mw-nm-foot:rgba(255,255,255,.34);--mw-nm-sheet:#f7f7fa;--mw-nm-input:#ffffff;--mw-nm-input-bd:rgba(0,0,0,.1);--mw-nm-btn-bg:#ffffff;--mw-nm-btn-bg-h:#f4f4f6;--mw-nm-btn-sh:0 .5px 1px rgba(0,0,0,.06);--mw-nm-pop:#fafafc;--mw-nm-pop-bd:rgba(0,0,0,.1);--mw-nm-ok:#1a7f3c;--mw-nm-bad:#c0392f;--mw-nm-btntx:#3a3a3c;--mw-nm-panel-bg:#f5f5f7;--mw-nm-panel-bd:rgba(0,0,0,.12);--mw-nm-panel-sh:0 0 0 .5px rgba(0,0,0,.14),0 26px 64px rgba(40,30,20,.26),0 6px 18px rgba(40,30,20,.12),inset 0 .5px 0 rgba(255,255,255,.7);--mw-nm-frost:url("data:image/svg+xml,%3Csvg xmlns=%27http://www.w3.org/2000/svg%27 width=%27120%27 height=%27120%27%3E%3Cfilter id=%27n%27%3E%3CfeTurbulence type=%27fractalNoise%27 baseFrequency=%27.9%27 numOctaves=%272%27 stitchTiles=%27stitch%27/%3E%3CfeColorMatrix type=%27saturate%27 values=%270%27/%3E%3C/filter%3E%3Crect width=%27100%25%27 height=%27100%25%27 filter=%27url(%23n)%27 opacity=%27.14%27/%3E%3C/svg%3E")}',
+      '#mw-nm-panel[data-appearance="dark"],#mw-nm-fab[data-appearance="dark"],#mw-nm-locpop[data-appearance="dark"]{--mw-nm-txt:#f5f5f7;--mw-nm-sec:rgba(235,235,245,.64);--mw-nm-ter:rgba(235,235,245,.4);--mw-nm-hair:rgba(255,255,255,.1);--mw-nm-fill:rgba(255,255,255,.075);--mw-nm-fill2:rgba(255,255,255,.14);--mw-nm-card:#2a2a2d;--mw-nm-card-bd:rgba(255,255,255,.09);--mw-nm-card-sh:0 1px 2px rgba(0,0,0,.16),inset 0 .5px 0 rgba(255,255,255,.06);--mw-nm-foot:rgba(255,255,255,.03);--mw-nm-sheet:#1e1e20;--mw-nm-input:#141416;--mw-nm-input-bd:rgba(255,255,255,.13);--mw-nm-btn-bg:#2c2c2f;--mw-nm-btn-bg-h:#38383b;--mw-nm-btn-sh:0 1px 1px rgba(0,0,0,.18),inset 0 .5px 0 rgba(255,255,255,.08);--mw-nm-pop:#26262a;--mw-nm-pop-bd:rgba(255,255,255,.14);--mw-nm-ok:#6fe08c;--mw-nm-bad:#ff8a80;--mw-nm-btntx:rgba(235,235,245,.86);--mw-nm-panel-bg:#1e1e20;--mw-nm-panel-bd:rgba(255,255,255,.17);--mw-nm-panel-sh:0 0 0 .5px rgba(0,0,0,.72),0 32px 74px rgba(0,0,0,.52),0 8px 22px rgba(0,0,0,.32),inset 0 .5px 0 rgba(255,255,255,.16);--mw-nm-frost:url("data:image/svg+xml,%3Csvg xmlns=%27http://www.w3.org/2000/svg%27 width=%27120%27 height=%27120%27%3E%3Cfilter id=%27n%27%3E%3CfeTurbulence type=%27fractalNoise%27 baseFrequency=%27.9%27 numOctaves=%272%27 stitchTiles=%27stitch%27/%3E%3CfeColorMatrix type=%27saturate%27 values=%270%27/%3E%3C/filter%3E%3Crect width=%27100%25%27 height=%27100%25%27 filter=%27url(%23n)%27 opacity=%27.09%27/%3E%3C/svg%3E")}',
       // 独立窗口的白色 / 深色底（兜底，防止透明窗口露白或露黑）
       'html.mw-nm-popdoc,html.mw-nm-popdoc body{background:#ececf0}',
       'html.mw-nm-popdoc[data-appearance="dark"],html.mw-nm-popdoc[data-appearance="dark"] body{background:#141416}',
-      // 窗口本体：毛玻璃材质 + 12px 窗角 + 0.5px 描边 + 大而软的阴影
-      '#mw-nm-panel{background:var(--mw-nm-panel-bg);border:.5px solid var(--mw-nm-panel-bd);box-shadow:var(--mw-nm-panel-sh);-webkit-backdrop-filter:blur(50px) saturate(180%);backdrop-filter:blur(50px) saturate(180%);color:var(--mw-nm-txt);font-family:-apple-system,BlinkMacSystemFont,"SF Pro Text","SF Pro Display","PingFang SC","Helvetica Neue","Noto Sans SC",sans-serif;font-size:13px;line-height:1.38;letter-spacing:-.08px;font-variant-numeric:tabular-nums}',
-      '#mw-nm-panel[data-popout="1"]{background:var(--mw-nm-panel-bg);-webkit-backdrop-filter:blur(50px) saturate(180%);backdrop-filter:blur(50px) saturate(180%)}',
+      // 窗口本体：macOS 15 不透明磨砂材质（实色底 + 细颗粒磨砂纹理，不透出页面内容）+ 12px 窗角 + 0.5px 描边 + 大而软的阴影
+      '#mw-nm-panel{background:var(--mw-nm-frost) var(--mw-nm-panel-bg);border:.5px solid var(--mw-nm-panel-bd);box-shadow:var(--mw-nm-panel-sh);color:var(--mw-nm-txt);font-family:-apple-system,BlinkMacSystemFont,"SF Pro Text","SF Pro Display","PingFang SC","Helvetica Neue","Noto Sans SC",sans-serif;font-size:13px;line-height:1.38;letter-spacing:-.08px;font-variant-numeric:tabular-nums}',
+      '#mw-nm-panel[data-popout="1"]{background:var(--mw-nm-frost) var(--mw-nm-panel-bg)}',
       // 标题栏：52px、无渐变、只有 0.5px 发丝线
       '#mw-nm-panel .mw-nm-head{height:52px;gap:4px;padding:0 16px;border-bottom:.5px solid var(--mw-nm-hair);box-shadow:none;background:transparent;container-type:inline-size}',
       '#mw-nm-panel .mw-nm-title{font-size:13px;font-weight:600;letter-spacing:-.1px;color:var(--mw-nm-txt);max-width:calc(100% - 240px)}',
@@ -6159,7 +5506,7 @@
       '#mw-nm-panel .mw-nm-snd.ringing{color:var(--mw-nm-acc);border-color:rgba(var(--mw-nm-acc-rgb),.55);background:rgba(var(--mw-nm-acc-rgb),.14)}',
       '#mw-nm-panel .mw-nm-sub{display:inline-flex;align-items:center;height:22px;padding:0 7px;border-radius:6px;background:var(--mw-nm-fill);border:.5px solid var(--mw-nm-hair);box-shadow:none;color:var(--mw-nm-txt);font-size:11.5px;font-weight:500;line-height:1;letter-spacing:-.05px}',
       // 配色浮层
-      '#mw-nm-panel .mw-nm-theme-pop{top:60px;right:16px;padding:12px;border-radius:12px;background:var(--mw-nm-pop);border:.5px solid var(--mw-nm-pop-bd);box-shadow:0 0 0 .5px var(--mw-nm-pop-bd),0 16px 40px rgba(0,0,0,.2);-webkit-backdrop-filter:blur(30px) saturate(180%);backdrop-filter:blur(30px) saturate(180%)}',
+      '#mw-nm-panel .mw-nm-theme-pop{top:60px;right:16px;padding:12px;border-radius:12px;background:var(--mw-nm-frost) var(--mw-nm-pop);border:.5px solid var(--mw-nm-pop-bd);box-shadow:0 0 0 .5px var(--mw-nm-pop-bd),0 16px 40px rgba(0,0,0,.2)}',
       '#mw-nm-panel .mw-nm-theme-tt{font-size:12.5px;font-weight:600;color:var(--mw-nm-txt)}',
       '#mw-nm-panel .mw-nm-theme-tt em{font-size:10.5px;color:var(--mw-nm-ter)}',
       '#mw-nm-panel .mw-nm-swatch{box-shadow:inset 0 0 0 .5px rgba(0,0,0,.18),0 1px 2px rgba(0,0,0,.12)}',
@@ -6172,9 +5519,7 @@
       // 内容区
       '#mw-nm-panel .mw-nm-body{padding:12px 16px 14px;gap:10px}',
       '#mw-nm-panel .mw-nm-body > *{flex-shrink:0}',
-      '#mw-nm-panel .mw-nm-msg{display:flex;align-items:flex-start;gap:8px;padding:9px 11px;border-radius:10px;border:.5px solid var(--mw-nm-hair);background:var(--mw-nm-fill);color:var(--mw-nm-sec);font-size:12px;line-height:1.45;letter-spacing:-.05px}',
-      '#mw-nm-panel .mw-nm-msg::before{content:"";flex:0 0 6px;width:6px;height:6px;border-radius:50%;background:var(--mw-nm-acc);margin-top:5px}',
-      '#mw-nm-panel .mw-nm-msg:empty{display:none}',
+      '#mw-nm-panel .mw-nm-msg{display:none!important}',
       '#mw-nm-panel .mw-nm-locs-head{height:24px;margin:0 0 8px;padding:0 2px;color:var(--mw-nm-sec);font-size:11px;font-weight:600;letter-spacing:.1px}',
       '#mw-nm-panel .mw-nm-locs-head b{font-weight:600;color:var(--mw-nm-sec)}',
       '#mw-nm-panel .mw-nm-locs-head button{width:24px;height:24px;border:0;border-radius:6px;background:transparent;color:var(--mw-nm-sec)}',
@@ -6277,11 +5622,11 @@
       '#mw-nm-panel .mw-nm-set-foot .mw-nm-btn.primary:hover{background:var(--mw-nm-acc);filter:brightness(1.04)}',
       '#mw-nm-panel .mw-nm-set-foot .mw-nm-btn.primary .mw-nm-sr{position:static!important;width:auto!important;height:auto!important;margin:0;clip:auto!important;overflow:visible;white-space:nowrap}',
       // 收起胶囊
-      '#mw-nm-fab{height:34px;padding:0 13px;border:.5px solid var(--mw-nm-panel-bd);border-radius:999px;background:var(--mw-nm-panel-bg);color:var(--mw-nm-txt);font-family:-apple-system,BlinkMacSystemFont,"SF Pro Text","PingFang SC",sans-serif;font-size:12px;font-weight:600;letter-spacing:-.05px;box-shadow:var(--mw-nm-panel-sh);-webkit-backdrop-filter:blur(40px) saturate(180%);backdrop-filter:blur(40px) saturate(180%)}',
+      '#mw-nm-fab{height:34px;padding:0 13px;border:.5px solid var(--mw-nm-panel-bd);border-radius:999px;background:var(--mw-nm-frost) var(--mw-nm-panel-bg);color:var(--mw-nm-txt);font-family:-apple-system,BlinkMacSystemFont,"SF Pro Text","PingFang SC",sans-serif;font-size:12px;font-weight:600;letter-spacing:-.05px;box-shadow:var(--mw-nm-panel-sh)}',
       '#mw-nm-fab .mw-nm-fab-badge{background:var(--mw-nm-acc);color:var(--mw-nm-acc-on);font-weight:700}',
       // 位置 / 历史 / 成本统计弹窗（#mw-nm-locpop）：同步浅色与深色
       '#mw-nm-locpop{background:rgba(0,0,0,.32);color:var(--mw-nm-txt);font-family:-apple-system,BlinkMacSystemFont,"SF Pro Text","SF Pro Display","PingFang SC","Helvetica Neue",sans-serif}',
-      '#mw-nm-locpop .mw-nm-locbox{border-radius:14px;background:var(--mw-nm-pop);border:.5px solid var(--mw-nm-pop-bd);box-shadow:0 0 0 .5px rgba(0,0,0,.12),0 28px 64px rgba(0,0,0,.28);-webkit-backdrop-filter:blur(40px) saturate(180%);backdrop-filter:blur(40px) saturate(180%);color:var(--mw-nm-txt)}',
+      '#mw-nm-locpop .mw-nm-locbox{border-radius:14px;background:var(--mw-nm-frost) var(--mw-nm-pop);border:.5px solid var(--mw-nm-pop-bd);box-shadow:0 0 0 .5px rgba(0,0,0,.12),0 28px 64px rgba(0,0,0,.28);color:var(--mw-nm-txt)}',
       '#mw-nm-locpop .mw-nm-locx{width:24px;height:24px;border-radius:50%;background:var(--mw-nm-fill);color:var(--mw-nm-sec)}',
       '#mw-nm-locpop .mw-nm-locx:hover{background:var(--mw-nm-fill2);color:var(--mw-nm-txt)}',
       '#mw-nm-locpop .mw-nm-lochist-btn{width:26px;height:24px;border:.5px solid var(--mw-nm-hair);border-radius:6px;background:var(--mw-nm-btn-bg);color:var(--mw-nm-btntx);box-shadow:var(--mw-nm-btn-sh)}',
@@ -6327,7 +5672,7 @@
       '#mw-nm-locpop .mw-nm-mark-in:focus{border-color:rgba(var(--mw-nm-acc-rgb),.8);box-shadow:0 0 0 2.5px rgba(var(--mw-nm-acc-rgb),.2)}',
       // ======================= 独立窗口材质 + 系统辅助功能降级 =======================
       // 浏览器弹窗本身不透明：用桌面底色（浅 #ececf0 / 深 #141416）+ 柔和渐变壁纸充当「玻璃后面的内容」，
-      // 面板毛玻璃叠在上面才看得出通透；不支持 backdrop-filter 或减少透明度时退回近不透明实色。
+      // 独立窗口仍保留桌面底色以兜底；面板本身为不透明磨砂，减少透明度时去掉磨砂纹理。
       'html.mw-nm-popdoc{background:#ececf0}',
       'html.mw-nm-popdoc[data-appearance="dark"]{background:#141416}',
       'html.mw-nm-popdoc,html.mw-nm-popdoc body{margin:0;padding:0;height:100%;overflow:hidden}',
@@ -6335,15 +5680,15 @@
       'html.mw-nm-popdoc[data-appearance="dark"] body{background-color:#141416;background-image:radial-gradient(56% 52% at 84% 8%,rgba(255,138,76,.3) 0%,rgba(255,138,76,0) 66%),radial-gradient(56% 54% at 8% 90%,rgba(56,122,255,.34) 0%,rgba(56,122,255,0) 66%),radial-gradient(48% 46% at 24% 4%,rgba(124,72,255,.26) 0%,rgba(124,72,255,0) 66%),linear-gradient(155deg,#16161b 0%,#141416 52%,#101014 100%);background-attachment:fixed}',
       // 减少透明度（prefers-reduced-transparency: reduce）：去掉毛玻璃，换成近不透明材质
       'html.mw-nm-popdoc[data-reduced-transparency="1"] body{background-image:none}',
-      '#mw-nm-panel[data-reduced-transparency="1"]{background:rgba(246,246,249,.97);-webkit-backdrop-filter:none;backdrop-filter:none}',
-      '#mw-nm-panel[data-appearance="dark"][data-reduced-transparency="1"]{background:rgba(30,30,32,.97)}',
-      '#mw-nm-panel[data-appearance="light"][data-reduced-transparency="1"],#mw-nm-panel[data-reduced-transparency="1"]:not([data-appearance]){--mw-nm-card:rgba(255,255,255,.92);--mw-nm-sheet:#f7f7fa;--mw-nm-pop:#fafafc}',
-      '#mw-nm-panel[data-appearance="dark"][data-reduced-transparency="1"]{--mw-nm-card:rgba(255,255,255,.12);--mw-nm-sheet:#1e1e20;--mw-nm-pop:#26262a}',
+      '#mw-nm-panel[data-reduced-transparency="1"]{background:var(--mw-nm-panel-bg);-webkit-backdrop-filter:none;backdrop-filter:none}',
+      '#mw-nm-panel[data-appearance="dark"][data-reduced-transparency="1"]{background:var(--mw-nm-panel-bg)}',
+      '#mw-nm-panel[data-appearance="light"][data-reduced-transparency="1"],#mw-nm-panel[data-reduced-transparency="1"]:not([data-appearance]){--mw-nm-card:#ffffff;--mw-nm-sheet:#f7f7fa;--mw-nm-pop:#fafafc}',
+      '#mw-nm-panel[data-appearance="dark"][data-reduced-transparency="1"]{--mw-nm-card:#2a2a2d;--mw-nm-sheet:#1e1e20;--mw-nm-pop:#26262a}',
       '#mw-nm-panel[data-reduced-transparency="1"] .mw-nm-theme-pop{background:var(--mw-nm-pop);-webkit-backdrop-filter:none;backdrop-filter:none}',
-      '#mw-nm-fab[data-reduced-transparency="1"]{background:rgba(246,246,249,.97);-webkit-backdrop-filter:none;backdrop-filter:none}',
-      '#mw-nm-fab[data-appearance="dark"][data-reduced-transparency="1"]{background:rgba(30,30,32,.97)}',
-      '#mw-nm-locpop[data-reduced-transparency="1"]{--mw-nm-card:rgba(255,255,255,.92)}',
-      '#mw-nm-locpop[data-appearance="dark"][data-reduced-transparency="1"]{--mw-nm-card:rgba(255,255,255,.12)}',
+      '#mw-nm-fab[data-reduced-transparency="1"]{background:var(--mw-nm-panel-bg);-webkit-backdrop-filter:none;backdrop-filter:none}',
+      '#mw-nm-fab[data-appearance="dark"][data-reduced-transparency="1"]{background:var(--mw-nm-panel-bg)}',
+      '#mw-nm-locpop[data-reduced-transparency="1"]{--mw-nm-card:#ffffff}',
+      '#mw-nm-locpop[data-appearance="dark"][data-reduced-transparency="1"]{--mw-nm-card:#2a2a2d}',
       '#mw-nm-locpop[data-reduced-transparency="1"] .mw-nm-locbox{background:#fafafc;-webkit-backdrop-filter:none;backdrop-filter:none}',
       '#mw-nm-locpop[data-appearance="dark"][data-reduced-transparency="1"] .mw-nm-locbox{background:#26262a}',
       // 增强对比度（prefers-contrast: more）：加深发丝描边与次级文字
@@ -7135,7 +6480,7 @@
       '  <div class="mw-nm-theme-custom"><label>自定义<input type="color" data-el="themeColor" value="#007aff" aria-label="自定义面板颜色"></label><button type="button" class="mw-nm-btn mw-nm-icobtn" data-act="themeReset" title="恢复默认配色" aria-label="恢复默认配色">' + icoSvg('reset', 12) + '<span class="mw-nm-sr">恢复默认</span></button></div>',
       '</div>',
       '<div class="mw-nm-body">',
-      '  <div class="mw-nm-msg" data-el="msg"></div>',
+      '  <div class="mw-nm-msg" data-el="msg" hidden></div>',
       '  <div class="mw-nm-locs" data-el="locs" hidden>',
       '    <div class="mw-nm-locs-head"><b data-el="locsHead">新上架通知</b><span class="mw-nm-locs-acts"><button type="button" data-el="histBtn" data-act="openHistory" title="查看所有被推送过的新上架通知（点开看房间位置图）" aria-label="推送历史" hidden>' + icoSvg('history', 12) + '<span class="mw-nm-sr">推送历史（0）</span></button><button type="button" data-el="clearLocsBtn" data-act="clearLocs" title="清空最近的通知卡片（推送历史保留）" aria-label="清空最近的通知卡片">' + icoSvg('trash', 12) + '<span class="mw-nm-sr">清空</span></button></span></div>',
       '    <div class="mw-nm-locs-list" data-el="locsList"></div>',
@@ -7544,7 +6889,7 @@
     mountUI();
     setMinimized(false);
     startObserver();
-    scheduleValueMarks();
+    scheduleHotAtkBar();
     try { console.info('[mesos 新上架监控] v' + VERSION + ' 面板已加载（#mw-nm-panel）'); } catch (e) { /* ignore */ }
 
     let on = false;
@@ -7567,7 +6912,7 @@
     if (observer || !window.MutationObserver || !document.body) return;
     observer = new MutationObserver(function () {
       scheduleBuyPriceUI();
-      scheduleValueMarks();
+      scheduleHotAtkBar();
       if (!state.enabled || state.busy) return;
       clearTimeout(observerTimer);
       observerTimer = setTimeout(function () {
@@ -7744,8 +7089,7 @@
       }
       if (state.enabled && !state.busy) updateNextLabel();
       try { updateBuyPriceUI(); } catch (e) { /* ignore */ }
-      // 表格节点被整块换掉时（少见）重新挂上观察器并补列
-      try { const t = document.getElementById('tbl'); if (t && valueObsTbl !== t) scheduleValueMarks(); } catch (e) { /* ignore */ }
+      scheduleHotAtkBar();
     }, 1000);
   }
 
@@ -7931,12 +7275,11 @@
     configData: cfgCollect,
     configSyncMeta: getCfgSyncMeta,
     configSyncNow: cfgSyncNow,
-    // 挂单列表「性价比」独立列（纯净收益率数值 + 颜色分档，可点击排序）
-    scoreValueDeals: scoreValueDeals,
-    valueRows: readValueRows,
-    enhanceValueMarks: enhanceValueMarks,
-    valueConfig: getValueConfig,
-    setValueConfig: setValueConfig,
-    valueSort: function () { return valueSort; },
+    // 热门攻击力横条（按成交笔数统计买得最多的攻击力）
+    calcHotAtkByDays: calcHotAtkByDays,
+    hotAtkStats: hotAtkStats,
+    hotAtkDays: getHotAtkDays,
+    setHotAtkDays: setHotAtkDays,
+    enhanceHotAtkBar: enhanceHotAtkBar,
   };
 })();
