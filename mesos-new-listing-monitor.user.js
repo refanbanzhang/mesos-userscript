@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         mesos.watch 新上架监控（30秒刷新 + 多物品 + 浏览器通知）
 // @namespace    https://mesos.watch/
-// @version      3.12.0
+// @version      3.13.0
 // @updateURL    https://raw.githubusercontent.com/refanbanzhang/mesos-userscript/main/mesos-new-listing-monitor.user.js
 // @downloadURL  https://raw.githubusercontent.com/refanbanzhang/mesos-userscript/main/mesos-new-listing-monitor.user.js
 // @description  打开页面后直接在右下角显示监控面板（默认不开启，点「开启监控」开始）；面板可拖动标题栏移动、拖动右下角调整大小并自动记住位置和大小。定时刷新在售列表保持“出现”最新在前；自己勾选要监控哪些物品标签页，也可手动添加物品 ID；每个物品独立设置价格上限（留空 = 不限）、数量下限、装备可升级次数下限和攻击力下限（只通知单价低于该物品上限、数量不少于下限、剩余可升级次数与攻击力均不少于要求的新上架）；发现新上架时发送浏览器通知（通知正文带物品名、可升级次数与攻击力），点击通知或面板里的「新上架位置」可看原站房间小地图和红点定位，并有「推送历史」查看所有被推送过的新上架位置图；检查间隔可自定义。
@@ -25,7 +25,7 @@
   window.__mwNewMonitorLoaded = true;
   // 运行标记：在控制台输入 document.documentElement.dataset.mwNm 可确认脚本是否真的执行了
   try { document.documentElement.setAttribute('data-mw-nm', '1'); } catch (e) { /* ignore */ }
-  const VERSION = '3.12.0';
+  const VERSION = '3.13.0';
 
   // ======================= 配置 =======================
   const CFG = {
@@ -276,6 +276,7 @@
       if (n) localStorage.setItem(LS_ITEMFILTER, JSON.stringify(out));
       else localStorage.removeItem(LS_ITEMFILTER);
     } catch (e) { /* ignore */ }
+    cfgTouch();
   }
 
   function loadItemFilters() {
@@ -409,6 +410,7 @@
         if (num == null) localStorage.removeItem(LS_MINQTY);
         else localStorage.setItem(LS_MINQTY, String(num));
       } catch (e) { /* ignore */ }
+      cfgTouch();
     }
     updateUI();
     if (!silent && changed) {
@@ -757,6 +759,7 @@
     }
     buyCfgCache = cur;
     try { localStorage.setItem(LS_BUYCFG, JSON.stringify(cur)); } catch (e) { /* ignore */ }
+    cfgTouch();
     try { updateBuyPriceUI(); } catch (e) { /* ignore */ }
     return getBuyConfig();
   }
@@ -1114,6 +1117,10 @@
   const PH_META_LS = 'mw-nm-pricehist-meta-v1';
   const PH_GIST_LS = 'mw-nm-gist-v1';
   const PH_GIST_FILE = 'mw-prices.json';
+  const CFG_GIST_FILE = 'mw-config.json';       // 同一私有 Gist 里的监控配置文件
+  const CFG_META_LS = 'mw-nm-cfgsync-v1';       // 监控配置同步元信息 { updatedAt, dirty, lastSyncAt, lastResult, lastError }
+  const CFG_SYNC_DEBOUNCE_MS = 2500;            // 本地配置修改后防抖上传
+  const CFG_SYNC_POLL_MS = 5 * 60 * 1000;       // 每 5 分钟检查一次云端配置更新
   const PH_CONSOLE_URL = 'https://refanbanzhang.github.io/mesos-userscript/console/'; // 成交价图表控制台（GitHub Pages，纯静态只读）
   const PH_BUCKET_MS = 15 * 60 * 1000;   // 15 分钟桶
   const PH_DAY_MS = 86400000;            // 日桶（更早的 15 分钟桶自动合并）
@@ -2008,36 +2015,54 @@
     const cfg = getGistCfg();
     if (!cfg.token) throw new Error('未填写 GitHub Token');
     const content = JSON.stringify(phSerialize());
+    const cfgTs = cfgDocTimestamp();
     const body = {
-      description: 'mesos.watch 成交价历史（新上架监控脚本自动同步，请勿手动改）',
+      description: 'mesos.watch 成交价历史与监控配置（新上架监控脚本自动同步，请勿手动改）',
       public: false,
       files: {},
     };
     body.files[PH_GIST_FILE] = { content: content };
+    body.files[CFG_GIST_FILE] = { content: JSON.stringify(cfgSerializeDoc(cfgTs)) };
     const j = await phGistFetch('POST', '/gists', body);
     if (!j || !j.id) throw new Error('创建 Gist 失败：返回里没有 id');
     saveGistCfg({ gistId: String(j.id), lastSyncAt: Date.now(), lastResult: 'ok', lastError: '' });
+    saveCfgSyncMeta({ updatedAt: cfgTs, dirty: false, lastSyncAt: Date.now(), lastResult: 'ok', lastError: '' });
     phFillGistInputs();
     return { ok: true, gistId: String(j.id), url: j.html_url || ('https://gist.github.com/' + j.id), bytes: content.length };
+  }
+
+  // 从 Gist API 返回的 files 里读某个文件；被截断（文件过大）时自动走 raw_url 取全文
+  async function phGistReadFile(j, fileName) {
+    const cfg = getGistCfg();
+    const f = j && j.files ? j.files[fileName] : null;
+    if (!f) return null;
+    let content = f.content || '';
+    if (f.truncated || !content) {
+      const rawUrl = f.raw_url || ('https://gist.githubusercontent.com/' + cfg.gistId + '/raw/' + fileName);
+      const raw = await phHttpGist('GET', rawUrl, { 'Authorization': 'Bearer ' + cfg.token }, null);
+      if (raw.status < 200 || raw.status >= 300) throw new Error('下载 Gist 原文失败：HTTP ' + raw.status);
+      content = raw.text;
+    }
+    return content;
   }
 
   async function phGistPull() {
     const cfg = getGistCfg();
     if (!cfg.gistId) throw new Error('还没有 Gist（先点「新建 Gist」或填入已有 Gist ID）');
     const j = await phGistFetch('GET', '/gists/' + encodeURIComponent(cfg.gistId));
-    const f = j && j.files ? j.files[PH_GIST_FILE] : null;
-    if (!f) return { ok: true, empty: true, data: null };
-    let content = f.content || '';
-    if (f.truncated || !content) {
-      // 文件过大时 API 返回 truncated：走 raw_url 取全文
-      const rawUrl = f.raw_url || ('https://gist.githubusercontent.com/' + cfg.gistId + '/raw/' + PH_GIST_FILE);
-      const raw = await phHttpGist('GET', rawUrl, { 'Authorization': 'Bearer ' + cfg.token }, null);
-      if (raw.status < 200 || raw.status >= 300) throw new Error('下载 Gist 原文失败：HTTP ' + raw.status);
-      content = raw.text;
-    }
+    const pricesContent = await phGistReadFile(j, PH_GIST_FILE);
     let data = null;
-    try { data = JSON.parse(content); } catch (e) { throw new Error('Gist 内容不是有效的 JSON'); }
-    return { ok: true, data: data, updatedAt: j.updated_at || '' };
+    if (pricesContent != null) {
+      try { data = JSON.parse(pricesContent); } catch (e) { throw new Error('Gist 内容不是有效的 JSON'); }
+    }
+    // 监控配置文件损坏/不存在都不影响成交价同步（按“云端还没有配置”处理）
+    let config = null;
+    try {
+      const cfgContent = await phGistReadFile(j, CFG_GIST_FILE);
+      if (cfgContent != null) config = JSON.parse(cfgContent);
+    } catch (e) { config = null; }
+    if (pricesContent == null) return { ok: true, empty: true, data: null, config: config, updatedAt: j.updated_at || '' };
+    return { ok: true, data: data, config: config, updatedAt: j.updated_at || '' };
   }
 
   async function phGistSync() {
@@ -2062,25 +2087,30 @@
       await phFlushSaves();
     }
     await phRollup();
+    // 同一次同步里顺带合并/上传监控配置（先按 updatedAt 决定拉取还是回写）
+    const cfgRes = cfgResolve(pulled ? pulled.config : null);
     const content = JSON.stringify(phSerialize());
     const body = { files: {} };
     body.files[PH_GIST_FILE] = { content: content };
+    if (cfgRes.needPush && cfgRes.doc) body.files[CFG_GIST_FILE] = { content: JSON.stringify(cfgRes.doc) };
     await phGistFetch('PATCH', '/gists/' + encodeURIComponent(cfg.gistId), body);
+    if (cfgRes.needPush && cfgRes.doc) saveCfgSyncMeta({ updatedAt: cfgRes.updatedAt, dirty: false });
     saveGistCfg({ lastSyncAt: Date.now(), lastResult: 'ok', lastError: '' });
+    saveCfgSyncMeta({ lastSyncAt: Date.now(), lastResult: 'ok', lastError: '' });
     phRenderGistUI();
-    return { ok: true, merged: merged, bytes: content.length, gistId: cfg.gistId };
+    return { ok: true, merged: merged, bytes: content.length, gistId: cfg.gistId, config: cfgRes.action };
   }
 
   // 设置页按钮统一入口：出错不抛，把失败原因记到配置并显示在状态里
   async function phGistAction(kind, silent) {
-    if (phSyncBusy) return { ok: false, error: '同步进行中，请稍候' };
+    if (phSyncBusy || cfgSyncBusy) return { ok: false, error: '同步进行中，请稍候' };
     phSyncBusy = true;
     try {
       await phInit();
       let res;
       if (kind === 'create') res = await phGistCreate();
       else res = await phGistSync();
-      if (!silent) { try { setMsg(kind === 'create' ? '已新建私有 Gist 并上传本地成交历史。' : '成交价历史已同步到 Gist。'); } catch (e) { /* ignore */ } }
+      if (!silent) { try { setMsg(kind === 'create' ? '已新建私有 Gist 并上传本地成交历史与监控配置。' : '成交价历史与监控配置已同步到 Gist。'); } catch (e) { /* ignore */ } }
       return res;
     } catch (e) {
       let msg = (e && e.message) || String(e);
@@ -2088,6 +2118,7 @@
         msg += '（站点 CSP 拦截了页面直连 GitHub：请安装「mesos.watch 成交价 Gist 同步助手」油猴脚本）';
       }
       saveGistCfg({ lastResult: 'err', lastError: msg });
+      saveCfgSyncMeta({ lastResult: 'err', lastError: msg });
       if (!silent) { try { setMsg('Gist 同步失败：' + msg); } catch (e2) { /* ignore */ } }
       return { ok: false, error: msg };
     } finally {
@@ -2100,10 +2131,311 @@
     gistCfgCache = null;
     try { localStorage.removeItem(PH_GIST_LS); } catch (e) { /* ignore */ }
     gistCfgCache = null;
+    saveCfgSyncMeta({ lastSyncAt: 0, lastResult: '', lastError: '' });
     phFillGistInputs();
     phRenderGistUI();
-    try { setMsg('已断开 Gist：本机保存的 Token 和 Gist ID 已清除（本地历史和云端 Gist 都没删）。'); } catch (e) { /* ignore */ }
+    try { setMsg('已断开 Gist：本机保存的 Token 和 Gist ID 已清除（本地历史、配置和云端 Gist 都没删）。'); } catch (e) { /* ignore */ }
     return true;
+  }
+
+  // ======================= 监控配置云同步（与成交价共用私有 Gist，文件 mw-config.json） =======================
+  // 同步内容：检查间隔、全局数量下限、手动添加的物品 ID、标签页勾选、逐物品条件、配色、提示音、买入价配置。
+  // 不同步：面板位置/大小（跟屏幕有关）、监控开关、推送历史、Gist Token / Gist ID。
+  // 冲突策略：按文档 updatedAt 后写覆盖（本地修改取 max(当前时间, 上次 + 1) 保证单调递增）；
+  //   每次同步先拉取云端配置，云端更新则应用到本地，否则把本地回写云端。
+  let cfgApplying = false;       // 正在应用云端配置：避免回写 localStorage 时又被标记为本地修改
+  let cfgSyncBusy = false;
+  let cfgSyncTimer = 0;
+  let cfgLastAutoTry = 0;
+  let cfgMetaCache = null;
+
+  function getCfgSyncMeta() {
+    if (!cfgMetaCache) {
+      const m = { updatedAt: 0, dirty: false, lastSyncAt: 0, lastResult: '', lastError: '' };
+      try {
+        const o = JSON.parse(localStorage.getItem(CFG_META_LS) || 'null') || {};
+        if (isFinite(Number(o.updatedAt))) m.updatedAt = Math.max(0, Number(o.updatedAt) || 0);
+        m.dirty = !!o.dirty;
+        if (isFinite(Number(o.lastSyncAt))) m.lastSyncAt = Number(o.lastSyncAt) || 0;
+        if (typeof o.lastResult === 'string') m.lastResult = o.lastResult;
+        if (typeof o.lastError === 'string') m.lastError = o.lastError;
+      } catch (e) { /* ignore */ }
+      cfgMetaCache = m;
+    }
+    return Object.assign({}, cfgMetaCache);
+  }
+
+  function saveCfgSyncMeta(patch) {
+    const cur = getCfgSyncMeta();
+    if (patch && typeof patch === 'object') {
+      for (const k of ['updatedAt', 'dirty', 'lastSyncAt', 'lastResult', 'lastError']) {
+        if (patch[k] !== undefined) cur[k] = patch[k];
+      }
+    }
+    cfgMetaCache = cur;
+    try { localStorage.setItem(CFG_META_LS, JSON.stringify(cur)); } catch (e) { /* ignore */ }
+    return cur;
+  }
+
+  // 本地配置有修改：更新时间戳、标记待上传，并防抖触发同步（未连接 Gist 时只留待同步标记）
+  function cfgTouch() {
+    if (cfgApplying) return;
+    const m = getCfgSyncMeta();
+    m.updatedAt = Math.max(Date.now(), (m.updatedAt || 0) + 1);
+    m.dirty = true;
+    saveCfgSyncMeta(m);
+    try { phRenderGistUI(); } catch (e) { /* ignore */ }
+    const g = getGistCfg();
+    if (g.token && g.gistId) cfgScheduleSync(CFG_SYNC_DEBOUNCE_MS);
+  }
+
+  function cfgScheduleSync(ms) {
+    if (cfgSyncTimer) clearTimeout(cfgSyncTimer);
+    cfgSyncTimer = setTimeout(function () {
+      cfgSyncTimer = 0;
+      cfgSyncNow().then(function (r) {
+        // 正在同步成交价时先让路，稍后重试（本地修改已记 dirty，不会丢）
+        if (r && r.busy) cfgScheduleSync(2000);
+      }).catch(function () { /* ignore */ });
+    }, Math.max(50, ms || CFG_SYNC_DEBOUNCE_MS));
+  }
+
+  function cfgCollect() {
+    const tabMap = {};
+    for (const [k, v] of state.tabSel) tabMap[k] = !!v;
+    const filters = {};
+    for (const [k, v] of state.itemFilters) {
+      const e = {};
+      if (hasOwn(v, 'p')) e.p = v.p;
+      if (hasOwn(v, 'q')) e.q = v.q;
+      if (hasOwn(v, 's')) e.s = v.s;
+      if (hasOwn(v, 'a')) e.a = v.a;
+      if (hasOwn(e, 'p') || hasOwn(e, 'q') || hasOwn(e, 's') || hasOwn(e, 'a')) filters[k] = e;
+    }
+    const buy = getBuyConfig();
+    return {
+      intervalSec: state.intervalSec,
+      minQty: state.minQty == null ? null : state.minQty,
+      manualIds: state.manualIds.slice(),
+      tabSel: { def: !!state.tabDefault, map: tabMap },
+      itemFilters: filters,
+      theme: themeColor,
+      soundOn: !!state.soundOn,
+      buyCfg: { targetPct: buy.targetPct, feePct: buy.feePct },
+    };
+  }
+
+  function cfgSerializeDoc(ts) {
+    return { v: 1, app: 'mw-nm', kind: 'config', updatedAt: ts, config: cfgCollect() };
+  }
+
+  function cfgDocTimestamp() {
+    const m = getCfgSyncMeta();
+    let ts = m.updatedAt || 0;
+    if (!(ts > 0)) {
+      ts = Date.now();
+      saveCfgSyncMeta({ updatedAt: ts });
+    }
+    return ts;
+  }
+
+  // 校验/归一化云端配置：非法字段丢弃（保留本地当前值），缺省字段也保留本地值，方便旧版本兼容
+  function cfgNormTabSel(raw, base) {
+    if (!raw || typeof raw !== 'object') return base;
+    const out = { def: !!raw.def, map: {} };
+    if (raw.map && typeof raw.map === 'object') {
+      let n = 0;
+      for (const k in raw.map) {
+        if (!hasOwn(raw.map, k) || !/^\d{3,8}$/.test(k)) continue;
+        out.map[k] = !!raw.map[k];
+        if (++n >= 100) break;
+      }
+    }
+    return out;
+  }
+
+  function cfgNormItemFilters(raw, base) {
+    if (!raw || typeof raw !== 'object') return base;
+    const out = {};
+    let n = 0;
+    for (const k in raw) {
+      if (!hasOwn(raw, k) || !/^\d{3,8}$/.test(k)) continue;
+      const e = raw[k];
+      if (!e || typeof e !== 'object') continue;
+      const f = {};
+      if (hasOwn(e, 'p') && typeof e.p === 'number' && isFinite(e.p) && e.p > 0) f.p = Math.round(e.p);
+      if (hasOwn(e, 'q')) {
+        if (e.q === null) f.q = null;
+        else if (typeof e.q === 'number' && isFinite(e.q) && e.q > 0) f.q = Math.round(e.q);
+      }
+      if (hasOwn(e, 's') && typeof e.s === 'number' && isFinite(e.s) && e.s > 0) f.s = Math.round(e.s);
+      if (hasOwn(e, 'a') && typeof e.a === 'number' && isFinite(e.a) && e.a > 0) f.a = Math.round(e.a);
+      if (hasOwn(f, 'p') || hasOwn(f, 'q') || hasOwn(f, 's') || hasOwn(f, 'a')) {
+        out[k] = f;
+        if (++n >= 100) break;
+      }
+    }
+    return out;
+  }
+
+  function cfgNormDoc(doc) {
+    if (!doc || typeof doc !== 'object') return null;
+    const ts = Number(doc.updatedAt);
+    if (!isFinite(ts) || ts <= 0) return null;
+    const src = doc.config;
+    if (!src || typeof src !== 'object') return null;
+    const b = cfgCollect();
+    const out = {};
+    if (typeof src.intervalSec === 'number' && isFinite(src.intervalSec)) {
+      out.intervalSec = Math.max(CFG.minIntervalSec, Math.min(CFG.maxIntervalSec, Math.round(src.intervalSec)));
+    } else out.intervalSec = b.intervalSec;
+    if (hasOwn(src, 'minQty')) {
+      if (src.minQty === null) out.minQty = null;
+      else if (typeof src.minQty === 'number' && isFinite(src.minQty) && src.minQty > 0) out.minQty = Math.round(src.minQty);
+      else out.minQty = b.minQty;
+    } else out.minQty = b.minQty;
+    if (Array.isArray(src.manualIds)) {
+      const ids = [];
+      const seen = new Set();
+      for (const x of src.manualIds) {
+        const sid = String(x);
+        if (!/^\d{3,8}$/.test(sid) || seen.has(sid)) continue;
+        seen.add(sid);
+        ids.push(sid);
+        if (ids.length >= CFG.maxManual) break;
+      }
+      out.manualIds = ids;
+    } else out.manualIds = b.manualIds;
+    out.tabSel = cfgNormTabSel(src.tabSel, b.tabSel);
+    out.itemFilters = cfgNormItemFilters(src.itemFilters, b.itemFilters);
+    if (typeof src.theme === 'string') {
+      const p = parseHexColor(src.theme);
+      out.theme = p ? p.hex : b.theme;
+    } else out.theme = b.theme;
+    out.soundOn = (typeof src.soundOn === 'boolean') ? src.soundOn : b.soundOn;
+    if (src.buyCfg && typeof src.buyCfg === 'object') {
+      const bc = { targetPct: b.buyCfg.targetPct, feePct: b.buyCfg.feePct };
+      if (src.buyCfg.targetPct != null) {
+        const t = clampPct(src.buyCfg.targetPct, 0.9);
+        if (t != null) bc.targetPct = t;
+      }
+      if (src.buyCfg.feePct != null) {
+        const f = clampPct(src.buyCfg.feePct, 0.5);
+        if (f != null) bc.feePct = f;
+      }
+      out.buyCfg = bc;
+    } else out.buyCfg = b.buyCfg;
+    return { updatedAt: ts, config: out };
+  }
+
+  // 把云端配置写入本地状态与 localStorage（期间 cfgApplying=true，不会触发 cfgTouch 回写/上传）
+  function cfgApply(c) {
+    if (!c) return false;
+    cfgApplying = true;
+    try {
+      if (typeof c.intervalSec === 'number') {
+        try { localStorage.setItem(LS_INT, String(c.intervalSec)); } catch (e) { /* ignore */ }
+        setIntervalSec(c.intervalSec, true);
+      }
+      if (hasOwn(c, 'minQty')) {
+        try {
+          if (c.minQty == null) localStorage.removeItem(LS_MINQTY);
+          else localStorage.setItem(LS_MINQTY, String(c.minQty));
+        } catch (e) { /* ignore */ }
+        setMinQty(c.minQty, true);
+      }
+      if (Array.isArray(c.manualIds)) {
+        state.manualIds = c.manualIds.slice();
+        saveManualIds();
+      }
+      if (c.tabSel && typeof c.tabSel === 'object') {
+        state.tabDefault = !!c.tabSel.def;
+        state.tabSel = new Map();
+        const m = c.tabSel.map || {};
+        for (const k in m) if (hasOwn(m, k)) state.tabSel.set(String(k), !!m[k]);
+        saveTabSel();
+      }
+      if (c.itemFilters && typeof c.itemFilters === 'object') {
+        state.itemFilters = new Map();
+        for (const k in c.itemFilters) {
+          if (hasOwn(c.itemFilters, k)) state.itemFilters.set(k, Object.assign({}, c.itemFilters[k]));
+        }
+        saveItemFilters();
+      }
+      if (c.theme) setTheme(c.theme);
+      if (typeof c.soundOn === 'boolean') setSound(c.soundOn, false);
+      if (c.buyCfg) setBuyConfig(c.buyCfg);
+    } finally {
+      cfgApplying = false;
+    }
+    try { updateUI(); } catch (e) { /* ignore */ }
+    if (state.enabled) {
+      try { setTimeout(function () { if (state.enabled) tick(); }, 50); } catch (e) { /* ignore */ }
+    }
+    return true;
+  }
+
+  // 比较云端与本地配置，决定拉取还是回写：返回 { action: 'pulled'|'pushed'|'none', needPush, doc?, updatedAt }
+  function cfgResolve(remoteDoc) {
+    const meta = getCfgSyncMeta();
+    const norm = cfgNormDoc(remoteDoc);
+    const remoteAt = norm ? norm.updatedAt : 0;
+    if (norm && remoteAt > (meta.updatedAt || 0)) {
+      cfgApply(norm.config);
+      saveCfgSyncMeta({ updatedAt: remoteAt, dirty: false });
+      return { action: 'pulled', needPush: false, updatedAt: remoteAt };
+    }
+    if (norm && remoteAt === (meta.updatedAt || 0) && !meta.dirty) {
+      return { action: 'none', needPush: false, updatedAt: remoteAt };
+    }
+    const ts = cfgDocTimestamp();
+    return { action: 'pushed', needPush: true, doc: cfgSerializeDoc(ts), updatedAt: ts };
+  }
+
+  async function cfgGistPull() {
+    const cfg = getGistCfg();
+    if (!cfg.gistId) throw new Error('还没有 Gist（先点「新建 Gist」或填入已有 Gist ID）');
+    const j = await phGistFetch('GET', '/gists/' + encodeURIComponent(cfg.gistId));
+    const content = await phGistReadFile(j, CFG_GIST_FILE);
+    if (content == null) return { ok: true, data: null };
+    let data = null;
+    try { data = JSON.parse(content); } catch (e) { data = null; }
+    return { ok: true, data: data };
+  }
+
+  async function cfgGistPut(doc) {
+    const cfg = getGistCfg();
+    if (!cfg.token) throw new Error('未填写 GitHub Token');
+    if (!cfg.gistId) throw new Error('还没有 Gist（先点「新建 Gist」或填入已有 Gist ID）');
+    const body = { files: {} };
+    body.files[CFG_GIST_FILE] = { content: JSON.stringify(doc) };
+    await phGistFetch('PATCH', '/gists/' + encodeURIComponent(cfg.gistId), body);
+  }
+
+  // 轻量配置同步：只拉取/回写 mw-config.json（不改动成交价文件）
+  async function cfgSyncNow() {
+    const g = getGistCfg();
+    if (!g.token || !g.gistId) return { ok: false, skipped: true, error: '未连接 Gist' };
+    if (phSyncBusy || cfgSyncBusy) return { ok: false, busy: true, error: '同步进行中，请稍候' };
+    cfgSyncBusy = true;
+    try {
+      const pulled = await cfgGistPull();
+      const res = cfgResolve(pulled ? pulled.data : null);
+      if (res.needPush && res.doc) {
+        await cfgGistPut(res.doc);
+        saveCfgSyncMeta({ updatedAt: res.updatedAt, dirty: false });
+      }
+      saveCfgSyncMeta({ lastSyncAt: Date.now(), lastResult: 'ok', lastError: '' });
+      try { phRenderGistUI(); } catch (e) { /* ignore */ }
+      return { ok: true, action: res.action, updatedAt: res.updatedAt };
+    } catch (e) {
+      const msg = (e && e.message) || String(e);
+      saveCfgSyncMeta({ lastResult: 'err', lastError: msg });
+      try { phRenderGistUI(); } catch (e2) { /* ignore */ }
+      return { ok: false, error: msg };
+    } finally {
+      cfgSyncBusy = false;
+    }
   }
 
   function phFillGistInputs() {
@@ -2151,6 +2483,25 @@
       }
       gsEl.textContent = line;
       gsEl.setAttribute('data-state', st);
+    }
+    const csEl = panel.querySelector('[data-el="cfgStat"]');
+    if (csEl) {
+      const cfg = getGistCfg();
+      const m = getCfgSyncMeta();
+      let line, st;
+      if (!cfg.token || !cfg.gistId) {
+        st = 'off';
+        line = '监控配置同步：连接 Gist 后自动同步（监控物品、逐物品条件、检查间隔、配色、提示音、买入价参数）；面板位置/大小、监控开关、推送历史和 Token 不同步。';
+      } else {
+        st = m.lastResult === 'err' ? 'err' : (m.lastSyncAt ? 'on' : 'wait');
+        line = '监控配置同步：';
+        if (m.lastSyncAt) line += '上次同步 ' + phClock(m.lastSyncAt) + (m.lastResult === 'err' ? ' 失败' : ' 成功') + ' · ';
+        if (m.lastResult === 'err' && m.lastError) line += '错误：' + m.lastError + ' · ';
+        if (m.dirty) line += '有未上传修改 · ';
+        line += '本地修改自动上传，每 5 分钟检查云端更新';
+      }
+      csEl.textContent = line;
+      csEl.setAttribute('data-state', st);
     }
     const conEl = panel.querySelector('[data-el="histConsole"]');
     if (conEl) {
@@ -2243,6 +2594,7 @@
 
   function saveManualIds() {
     try { localStorage.setItem(LS_IDS, JSON.stringify(state.manualIds)); } catch (e) { /* ignore */ }
+    cfgTouch();
   }
 
   // 从输入里解析物品 ID：纯数字，或包含 item=ID / icons/ID.png 的链接/文本
@@ -2316,6 +2668,7 @@
       for (const [k, v] of state.tabSel) map[k] = !!v;
       localStorage.setItem(LS_TABSEL, JSON.stringify({ def: !!state.tabDefault, map: map }));
     } catch (e) { /* ignore */ }
+    cfgTouch();
   }
 
   function loadTabSel() {
@@ -2758,6 +3111,7 @@
     } catch (e) { /* ignore */ }
     if (!state.soundOn) stopRingRepeat();
     syncSoundUI();
+    cfgTouch();
     if (state.soundOn && preview) { soundLastAt = 0; playNotifySound(); }
     return state.soundOn;
   }
@@ -4384,6 +4738,7 @@
     state.intervalSec = v;
     if (!silent) {
       try { localStorage.setItem(LS_INT, String(v)); } catch (e) { /* ignore */ }
+      cfgTouch();
     }
     if (state.enabled) startTicker(); // 重启计时器，按新间隔重新倒计时
     updateUI();
@@ -4493,6 +4848,7 @@
       else localStorage.setItem(LS_THEME, themeColor);
     } catch (e) { /* ignore */ }
     applyTheme();
+    cfgTouch();
     return true;
   }
 
@@ -5594,6 +5950,11 @@
 
   function saveSettings() {
     setSettingsOpen(false);
+    // 设置页点「保存」时，如果已连接 Gist，立即同步一次监控配置（含刚填好的 Token / Gist ID）
+    try {
+      const g = getGistCfg();
+      if (g.token && g.gistId) cfgSyncNow().catch(function () { /* ignore */ });
+    } catch (e) { /* ignore */ }
     return true;
   }
 
@@ -5677,6 +6038,7 @@
       '          <div class="mw-nm-set-row"><span>Gist ID</span><b class="mw-nm-hist-in"><input type="text" data-el="gistId" value="" placeholder="留空 = 新建时自动填" autocomplete="off" spellcheck="false" aria-label="Gist ID 或链接（可留空）"></b></div>',
       '          <div class="mw-nm-gist-acts"><button type="button" class="mw-nm-btn" data-act="gistSync" title="拉取云端 Gist → 与本地合并 → 回写 Gist">立即同步</button><button type="button" class="mw-nm-btn" data-act="gistCreate" title="用上面的 Token 新建一个私有 Gist 并上传本地历史">新建 Gist</button><button type="button" class="mw-nm-btn" data-act="histExport" title="把本地成交历史下载成 JSON 文件">导出</button><a class="mw-nm-btn" data-el="histConsole" href="https://refanbanzhang.github.io/mesos-userscript/console/" target="_blank" rel="noopener" title="打开成交价图表控制台（新标签页；只读展示，不会修改数据）">图表</a><button type="button" class="mw-nm-btn" data-act="gistClear" title="清除本机保存的 Token 和 Gist ID（本地历史与云端 Gist 都不删）">断开</button></div>',
       '          <div class="mw-nm-set-tip mw-nm-gist-stat" data-el="gistStat">未连接：填 GitHub 细粒度 Token（只勾 gist 权限）→ 点「新建 Gist」；之后每 15 分钟自动同步一次。</div>',
+      '          <div class="mw-nm-set-tip mw-nm-gist-stat" data-el="cfgStat">监控配置同步：连接 Gist 后自动同步（监控物品、逐物品条件、检查间隔、配色、提示音、买入价参数）；面板位置/大小、监控开关、推送历史和 Token 不同步。</div>',
       '        </section>',
       '      </div>',
       '      <div class="mw-nm-set-right">',
@@ -6106,6 +6468,38 @@
     loadPanel();
     // 加载本地成交价历史（IndexedDB，失败自动退回 localStorage）并开始采集
     try { phInit(); } catch (e) { /* ignore */ }
+    // 监控配置同步：启动后如果已连接 Gist，稍等助手就绪后拉取一次（同时同步成交价）；之后每 5 分钟检查云端配置更新
+    setTimeout(function () {
+      try {
+        if (phSyncBusy || cfgSyncBusy) return;
+        const cfg = getGistCfg();
+        if (cfg.token && cfg.gistId) phGistAction('sync', true);
+      } catch (e) { /* ignore */ }
+    }, 1500);
+    setInterval(function () {
+      try {
+        if (phSyncBusy || cfgSyncBusy) return;
+        const cfg = getGistCfg();
+        if (!cfg.token || !cfg.gistId) return;
+        const now = Date.now();
+        if (now - cfgLastAutoTry < CFG_SYNC_POLL_MS) return;
+        cfgLastAutoTry = now;
+        cfgSyncNow();
+      } catch (e) { /* ignore */ }
+    }, CFG_SYNC_POLL_MS);
+    // 页面从后台切回前台时，如果距上次检查超过 30 秒，也拉一次云端配置（及时拿到另一台设备的修改）
+    document.addEventListener('visibilitychange', function () {
+      try {
+        if (document.visibilityState !== 'visible') return;
+        if (phSyncBusy || cfgSyncBusy) return;
+        const cfg = getGistCfg();
+        if (!cfg.token || !cfg.gistId) return;
+        const now = Date.now();
+        if (now - cfgLastAutoTry < 30000) return;
+        cfgLastAutoTry = now;
+        cfgSyncNow();
+      } catch (e) { /* ignore */ }
+    });
     // Gist 自动同步：配好 Token + Gist ID 后每 15 分钟一次（成功或失败后都隔 15 分钟再试）
     let phLastAutoTry = 0;
     setInterval(function () {
@@ -6333,5 +6727,9 @@
     gistSync: phGistSync,
     gistAction: phGistAction,
     gistClear: phGistClear,
+    // 监控配置同步（与成交价共用 Gist，文件 mw-config.json）
+    configData: cfgCollect,
+    configSyncMeta: getCfgSyncMeta,
+    configSyncNow: cfgSyncNow,
   };
 })();
