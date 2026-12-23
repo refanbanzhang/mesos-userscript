@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         大富豪 新上架监控
 // @namespace    https://github.com/refanbanzhang/mesos-userscript
-// @version      0.2.0
-// @description  在 mxddfh.com 物品页监控在售挂单：定时拉取物品页 HTML，发现新上架就响铃 + 弹浏览器通知 + 面板提示，支持价格上限过滤
+// @version      0.3.0
+// @description  在 mxddfh.com 物品页监控在售挂单：多物品单标签页抓取、多标签页共享清单与同步卡片，发现新上架响铃 + 浏览器通知，支持价格上限过滤
 // @match        https://mxddfh.com/item/*
 // @match        https://www.mxddfh.com/item/*
 // @updateURL    https://raw.githubusercontent.com/refanbanzhang/mesos-userscript/main/mxddfh-new-listing-monitor.user.js
@@ -15,9 +15,14 @@
 (function () {
   'use strict';
 
-  const VERSION = '0.2.0';
+  const VERSION = '0.3.0';
   const LS_SETTINGS = 'mdh-nm-settings-v1';
   const LS_HISTORY = 'mdh-nm-history-v1';
+  const LS_SHARED = 'mdh-nm-shared-v1';      // 跨标签页共享的运行状态与通知卡片
+  const LS_LEADER = 'mdh-nm-leader-v1';      // 负责定时抓取的主标签页心跳
+  const LS_STOP_ALARM = 'mdh-nm-stop-alarm'; // 任一标签页停止响铃时广播
+  const LEADER_TTL = 8000;
+  const TAB_ID = 'tab-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 8);
   const MAX_HISTORY = 100;
   const MAX_CARDS = 30;
   const MAX_ROUNDS = 5;
@@ -32,7 +37,7 @@
     enabled: false,        // 监控开关（刷新后恢复）
     minimized: false,
     geom: null,            // { right, bottom }
-    items: [],             // 额外监控的物品：[{ id, name, pmax }]（当前页物品始终监控，不在此列）
+    items: [],             // 监控的物品清单（所有标签页共享）：[{ id, name, pmax }]
   };
 
   // ---------------------------------------------------------------- 工具
@@ -200,6 +205,12 @@
     msg: '',
     nextCheckAt: 0,
     timer: null,
+    domRows: [],
+    domMeta: {},
+    isLeader: false,
+    remoteChecking: false,
+    lastSharedRev: '',
+    tickCount: 0,
   };
 
   function loadSettings() {
@@ -260,36 +271,137 @@
     return out;
   }
 
-  // 当前页物品 + 设置里的额外物品 → state.monitors（保留已有物品的基线与最近结果）
+  // state.settings.items（localStorage 共享）→ state.monitors（保留已有物品的基线与最近结果）
   function syncMonitors() {
-    const defs = [{ id: state.itemId, name: state.itemName || '', pmax: '', fixed: true }]
-      .concat(state.settings.items.filter((x) => x.id !== state.itemId).map((x) => ({ id: x.id, name: x.name || '', pmax: x.pmax || '', fixed: false })));
+    const defs = state.settings.items.map((x) => ({ id: x.id, name: x.name || '', pmax: x.pmax || '' }));
     const next = defs.map((d) => {
       const old = state.monitors.find((m) => m.id === d.id);
+      const isCur = d.id === state.itemId;
       return {
         id: d.id,
         name: (old && old.name) || d.name || '',
-        pmax: d.fixed ? '' : (d.pmax || ''),
-        fixed: !!d.fixed,
+        pmax: d.pmax || '',
+        fixed: isCur,
         prevKeys: old ? old.prevKeys : null,
-        listings: old ? old.listings : [],
-        total: old ? old.total : 0,
-        meta: old ? old.meta : {},
+        listings: old ? old.listings : (isCur ? state.domRows : []),
+        total: old ? old.total : (isCur ? (state.domMeta.total || 0) : 0),
+        meta: old ? old.meta : (isCur ? Object.assign({}, state.domMeta) : {}),
         lastCheckAt: old ? old.lastCheckAt : 0,
         lastError: old ? old.lastError : '',
       };
     });
     state.monitors = next;
-    const cur = next[0];
-    if (cur && cur.name) state.itemName = cur.name;
     for (const x of state.settings.items) {
       const m = next.find((n) => n.id === x.id);
       if (m && m.name && x.name !== m.name) x.name = m.name;
     }
   }
 
+  // 面板「在售/行情」行优先显示当前页物品的数据
   function curMonitor() {
-    return state.monitors[0] || { listings: [], total: 0, meta: {} };
+    return state.monitors.find((m) => m.id === state.itemId) || state.monitors[0] || { listings: [], total: 0, meta: {} };
+  }
+
+  // ---------------------------------------------------------------- 多标签页协同（单一抓取 + 状态共享）
+
+  function readJSON(key, fallback) {
+    try {
+      const raw = localStorage.getItem(key);
+      if (!raw) return fallback;
+      const v = JSON.parse(raw);
+      return v == null ? fallback : v;
+    } catch (e) { return fallback; }
+  }
+
+  function writeJSON(key, val) {
+    try { localStorage.setItem(key, JSON.stringify(val)); } catch (e) { /* ignore */ }
+  }
+
+  function publishShared() {
+    const rec = readJSON(LS_LEADER, null);
+    const payload = {
+      rev: `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`,
+      by: TAB_ID,
+      at: Date.now(),
+      leaderId: state.isLeader ? TAB_ID : (rec && rec.id) || '',
+      cards: state.cards.slice(0, MAX_CARDS),
+      msg: state.msg,
+      lastCheckAt: state.lastCheckAt,
+      lastError: state.lastError,
+      nextCheckAt: state.nextCheckAt,
+      checking: state.checking,
+      monitors: state.monitors.map((m) => ({
+        id: m.id, name: m.name || '', total: m.total || 0, meta: m.meta || {},
+        lastCheckAt: m.lastCheckAt || 0, lastError: m.lastError || '',
+        prevKeys: m.prevKeys ? [...m.prevKeys] : null,
+      })),
+    };
+    state.lastSharedRev = payload.rev;
+    writeJSON(LS_SHARED, payload);
+  }
+
+  function applyShared(s, force) {
+    if (!s || typeof s !== 'object') return;
+    if (!force && s.rev && s.rev === state.lastSharedRev) return;
+    if (s.rev) state.lastSharedRev = s.rev;
+    if (Array.isArray(s.cards)) state.cards = s.cards.slice(0, MAX_CARDS);
+    state.msg = s.msg || '';
+    state.lastError = s.lastError || '';
+    state.lastCheckAt = s.lastCheckAt || 0;
+    state.nextCheckAt = s.nextCheckAt || 0;
+    state.remoteChecking = !!s.checking;
+    for (const sm of (Array.isArray(s.monitors) ? s.monitors : [])) {
+      const m = state.monitors.find((x) => x.id === sm.id);
+      if (!m) continue;
+      if (sm.name) m.name = sm.name;
+      m.total = sm.total || 0;
+      if (sm.meta && typeof sm.meta === 'object') m.meta = sm.meta;
+      m.lastCheckAt = sm.lastCheckAt || 0;
+      m.lastError = sm.lastError || '';
+      if (Array.isArray(sm.prevKeys)) m.prevKeys = new Set(sm.prevKeys);
+    }
+    if (els) render();
+  }
+
+  function isLeaderFresh(rec) {
+    return !!(rec && rec.id && Number.isFinite(rec.ts) && Date.now() - rec.ts < LEADER_TTL);
+  }
+
+  function claimLeadership() {
+    state.isLeader = true;
+    writeJSON(LS_LEADER, { id: TAB_ID, ts: Date.now() });
+  }
+
+  function refreshLeadership() {
+    const rec = readJSON(LS_LEADER, null);
+    if (isLeaderFresh(rec) && rec.id !== TAB_ID) {
+      state.isLeader = false;
+      return false;
+    }
+    state.isLeader = true;
+    writeJSON(LS_LEADER, { id: TAB_ID, ts: Date.now() });
+    return true;
+  }
+
+  function onStorage(e) {
+    if (!e.key) return;
+    if (e.key === LS_SHARED) {
+      if (e.newValue) applyShared(readJSON(LS_SHARED, null), true);
+      else { state.cards = []; state.remoteChecking = false; if (els) render(); }
+    } else if (e.key === LS_HISTORY) {
+      state.history = loadHistory();
+      if (els) render();
+    } else if (e.key === LS_SETTINGS) {
+      loadSettings();
+      syncMonitors();
+      applyGeom();
+      if (els) render();
+    } else if (e.key === LS_LEADER) {
+      const rec = e.newValue ? readJSON(LS_LEADER, null) : null;
+      if (rec && rec.id !== TAB_ID && isLeaderFresh(rec)) state.isLeader = false;
+    } else if (e.key === LS_STOP_ALARM) {
+      if (alarm.active) stopAlarm();
+    }
   }
 
   function effectivePmax(m) {
@@ -493,8 +605,14 @@
   async function check(opts) {
     opts = opts || {};
     if (state.checking) return;
+    if (!state.monitors.length) {
+      state.msg = '监控列表为空：在设置里添加物品 ID，或打开一个物品页自动加入';
+      render();
+      return;
+    }
     state.checking = true;
     state.lastError = '';
+    publishShared();
     render();
 
     const baselineAll = !!opts.baseline;
@@ -520,11 +638,9 @@
           m.meta = meta;
           if (meta.name && meta.name !== m.name) {
             m.name = meta.name;
-            if (m.fixed) state.itemName = meta.name;
-            else {
-              const it = state.settings.items.find((x) => x.id === m.id);
-              if (it && it.name !== meta.name) { it.name = meta.name; namesChanged = true; }
-            }
+            if (m.id === state.itemId) state.itemName = meta.name;
+            const it = state.settings.items.find((x) => x.id === m.id);
+            if (it && it.name !== meta.name) { it.name = meta.name; namesChanged = true; }
           }
           const keys = new Set(rows.map((r) => r.key));
           const isBase = baselineAll || m.prevKeys === null;
@@ -575,6 +691,7 @@
       if (namesChanged) persistSettings();
       state.checking = false;
       scheduleNext();
+      publishShared();
       render();
     }
   }
@@ -624,8 +741,15 @@
   })();
 
   function onTick() {
+    state.tickCount += 1;
+    if (state.tickCount % 2 === 0) {
+      refreshLeadership();
+      const sh = readJSON(LS_SHARED, null);
+      if (sh && sh.rev !== state.lastSharedRev) applyShared(sh, false);
+    }
     if (els) els.status.textContent = statusText();
-    if (state.settings.enabled && !state.checking && state.nextCheckAt && Date.now() >= state.nextCheckAt) {
+    // 只有主标签页跑自动轮询，其余标签页通过 localStorage 同步结果
+    if (state.settings.enabled && state.isLeader && !state.checking && state.nextCheckAt && Date.now() >= state.nextCheckAt) {
       check();
     }
   }
@@ -642,11 +766,13 @@
   async function enableMonitor() {
     state.settings.enabled = true;
     persistSettings();
+    claimLeadership();
     getAudio();
     requestNotifyPermission();
     state.msg = `已开启监控，正在读取 ${state.monitors.length} 个物品的在售列表…`;
     state.nextCheckAt = Date.now() + state.settings.interval * 1000;
     startTicker();
+    publishShared();
     render();
     await check({ baseline: true });
   }
@@ -654,10 +780,10 @@
   function disableMonitor() {
     state.settings.enabled = false;
     persistSettings();
-    stopTicker();
     stopAlarm();
     state.nextCheckAt = 0;
     state.msg = '已暂停监控';
+    publishShared();
     render();
   }
 
@@ -945,7 +1071,7 @@
           h('input', { class: 'mdh-field', 'data-el': 'addItemInput', type: 'text', placeholder: '物品 ID 或链接，如 69 或 /item/69' }),
           h('button', { class: 'mdh-btn', 'data-el': 'btnAddItem', type: 'button', text: '添加' })
         ),
-        h('span', { class: 'mdh-hint', text: '当前页的物品始终监控；其他物品填 ID 添加即可，不用另开标签页。每多一个物品每轮多拉一次页面，会占用站点今日刷新次数（1,500 次/天）。' }),
+        h('span', { class: 'mdh-hint', text: '所有标签页共用这份清单，卡片与状态实时同步（只由一个标签页负责定时抓取，不重复消耗刷新次数）。打开物品页会自动加入该物品；点 × 移除后不再监控。每多一个物品每轮多拉一次页面（站点今日共 1,500 次）。' }),
         h('div', { class: 'mdh-set-msg', 'data-el': 'itemMsg' })
       ),
       h('div', { class: 'mdh-row' },
@@ -1049,7 +1175,7 @@
     });
 
     // 点击页面任意处 / 按键 停止响铃
-    const stop = () => { if (alarm.active) stopAlarm(); };
+    const stop = () => { if (alarm.active) { stopAlarm(); writeJSON(LS_STOP_ALARM, { ts: Date.now() }); } };
     document.addEventListener('pointerdown', stop, true);
     document.addEventListener('keydown', stop, true);
 
@@ -1124,17 +1250,12 @@
     if (!els || !els.itemList) return;
     const list = els.itemList;
     list.textContent = '';
-    list.appendChild(h('div', { class: 'mdh-item', dataset: { item: state.itemId } },
-      h('div', { class: 'mdh-item-main' },
-        h('span', { class: 'mdh-item-name', text: state.itemName || ('物品 #' + state.itemId) }),
-        h('span', { class: 'mdh-item-sub', text: `#${state.itemId} · 当前页（跟随全局价格上限）` })
-      )
-    ));
     for (const it of state.draftItems || []) {
+      const isCur = it.id === state.itemId;
       list.appendChild(h('div', { class: 'mdh-item', dataset: { item: it.id } },
         h('div', { class: 'mdh-item-main' },
           h('span', { class: 'mdh-item-name', text: it.name || ('物品 #' + it.id) }),
-          h('span', { class: 'mdh-item-sub', text: '#' + it.id })
+          h('span', { class: 'mdh-item-sub', text: '#' + it.id + (isCur ? ' · 当前页' : '') })
         ),
         h('input', { class: 'mdh-field mdh-item-pmax', type: 'text', placeholder: '价≤ 跟随全局', value: it.pmax || '', dataset: { itemPmax: it.id } }),
         h('button', { class: 'mdh-item-x', type: 'button', title: '移除', dataset: { itemRemove: it.id } }, '×')
@@ -1156,8 +1277,10 @@
     const raw = String(els.addItemInput.value || '').trim();
     const id = normalizeItemId(raw);
     if (!id) { els.itemMsg.textContent = '填物品 ID（如 69）或物品页链接'; return; }
-    if (id === state.itemId) { els.itemMsg.textContent = '这个就是当前页的物品，已经在监控里了'; return; }
-    if ((state.draftItems || []).some((x) => x.id === id)) { els.itemMsg.textContent = `物品 #${id} 已在列表里`; return; }
+    if ((state.draftItems || []).some((x) => x.id === id)) {
+      els.itemMsg.textContent = id === state.itemId ? '当前页的物品已在列表里' : `物品 #${id} 已在列表里`;
+      return;
+    }
     const it = { id, name: '', pmax: '' };
     state.draftItems.push(it);
     els.addItemInput.value = '';
@@ -1245,6 +1368,7 @@
     persistSettings();
     syncMonitors();
     if (state.settings.enabled) state.nextCheckAt = Date.now() + iv * 1000;
+    publishShared();
     closeSettings();
     state.msg = '设置已保存';
     render();
@@ -1257,7 +1381,7 @@
     if (!state.settings.enabled) {
       return state.lastCheckAt ? `未开启 · ${multi}上次检查 ${fmtTime(state.lastCheckAt)}` : '未开启 · 点底部「开启监控」';
     }
-    if (state.checking) return `监控中 · ${multi}正在检查…`;
+    if (state.checking || state.remoteChecking) return `监控中 · ${multi}正在检查…`;
     if (state.lastError) return `监控中 · ${multi}检查失败：${state.lastError}`;
     if (!state.lastCheckAt) return `监控中 · ${multi}准备第一次检查…`;
     const remain = state.nextCheckAt ? Math.max(0, Math.ceil((state.nextCheckAt - Date.now()) / 1000)) : 0;
@@ -1310,8 +1434,11 @@
     const s = state.settings;
     els.panel.classList.toggle('is-min', !!s.minimized);
     els.dot.className = `mdh-dot${s.enabled ? (state.lastError ? ' is-warn' : ' is-on') : ''}`;
-    els.itemName.textContent = (state.itemName || `物品 ${state.itemId}`) + (state.monitors.length > 1 ? ` · 共 ${state.monitors.length} 个物品` : '');
-    els.itemName.title = state.itemName || '';
+    const titleText = state.monitors.length === 0 ? '未设置监控物品'
+      : state.monitors.length === 1 ? (state.monitors[0].name || '物品 #' + state.monitors[0].id)
+      : `共 ${state.monitors.length} 个物品`;
+    els.itemName.textContent = titleText;
+    els.itemName.title = state.monitors.map((m) => `${m.name || '物品'} (#${m.id})`).join('、') || titleText;
     els.btnMute.textContent = s.sound ? '🔊' : '🔇';
     els.btnMute.title = s.sound ? '提示音：开（点击静音）' : '提示音：关（点击开启）';
     els.btnMin.textContent = s.minimized ? '▢' : '—';
@@ -1346,26 +1473,35 @@
     // 先用页面当前 DOM 作为展示与名称来源
     const domRows = parseListingsFromDoc(document);
     const domMeta = parseMeta(document, domRows);
+    state.domRows = domRows;
+    state.domMeta = domMeta;
     state.itemName = domMeta.name || clean(document.title || '').replace(/\s*[·\-|]\s*大富豪\s*$/, '');
 
-    syncMonitors();
-    const cur = state.monitors[0];
-    if (cur) {
-      if (!cur.name) cur.name = state.itemName;
-      cur.listings = domRows;
-      cur.total = domMeta.total;
-      cur.meta = domMeta;
+    // 当前页物品自动并入共享监控清单（所有标签页共用同一份 settings.items）
+    if (!state.settings.items.some((x) => x.id === state.itemId)) {
+      state.settings.items.push({ id: state.itemId, name: state.itemName || '', pmax: '' });
+      persistSettings();
     }
+    syncMonitors();
+    applyShared(readJSON(LS_SHARED, null), true);
 
+    refreshLeadership();
     injectStyle();
     buildPanel();
+    startTicker();
+    window.addEventListener('storage', onStorage);
+    window.addEventListener('pagehide', () => {
+      if (state.isLeader) {
+        try { localStorage.removeItem(LS_LEADER); } catch (e) { /* ignore */ }
+      }
+    });
+    window.addEventListener('pageshow', (e) => { if (e.persisted) refreshLeadership(); });
     render();
 
-    if (state.settings.enabled) {
-      // 刷新后自动恢复监控：重记基线，不重复报旧挂单
-      state.nextCheckAt = Date.now() + 500;
-      startTicker();
-      check({ baseline: true });
+    if (state.settings.enabled && state.isLeader) {
+      // 恢复监控：沿用共享基线 diff（基线缺失的物品会自动补基线），卡片保留不重复提醒
+      state.nextCheckAt = Date.now() + 400;
+      check({ baseline: false });
     }
 
     window.__mdhNM = {
@@ -1376,6 +1512,8 @@
           itemId: state.itemId,
           itemName: state.itemName,
           enabled: state.settings.enabled,
+          isLeader: state.isLeader,
+          tabId: TAB_ID,
           checking: state.checking,
           lastCheckAt: state.lastCheckAt,
           lastError: state.lastError,
@@ -1391,7 +1529,7 @@
           settings: JSON.parse(JSON.stringify(state.settings)),
           alarmActive: alarm.active,
           monitors: state.monitors.map((m) => ({
-            id: m.id, name: m.name, pmax: m.pmax, fixed: !!m.fixed,
+            id: m.id, name: m.name, pmax: m.pmax, fixed: m.id === state.itemId,
             total: m.total || 0, count: (m.listings || []).length,
             prevKeys: m.prevKeys ? [...m.prevKeys] : null,
             lastCheckAt: m.lastCheckAt || 0, lastError: m.lastError || '',
@@ -1420,6 +1558,7 @@
         if (p.items != null || p.pmax != null) syncMonitors();
         persistSettings();
         if (state.settings.enabled) state.nextCheckAt = Date.now() + state.settings.interval * 1000;
+        publishShared();
         render();
       },
       parse(html) {
@@ -1435,15 +1574,26 @@
         applyGeom();
       },
       resetAll() {
-        try { localStorage.removeItem(LS_SETTINGS); localStorage.removeItem(LS_HISTORY); } catch (e) { /* ignore */ }
+        try {
+          localStorage.removeItem(LS_SETTINGS);
+          localStorage.removeItem(LS_HISTORY);
+          localStorage.removeItem(LS_SHARED);
+          localStorage.removeItem(LS_LEADER);
+        } catch (e) { /* ignore */ }
         state.cards = [];
         state.history = [];
         state.msg = '';
         state.lastError = '';
         state.lastCheckAt = 0;
+        state.nextCheckAt = 0;
+        state.remoteChecking = false;
         state.monitors = [];
         loadSettings();
+        if (!state.settings.items.some((x) => x.id === state.itemId)) {
+          state.settings.items.push({ id: state.itemId, name: state.itemName || '', pmax: '' });
+        }
         syncMonitors();
+        claimLeadership();
         render();
       },
     };
