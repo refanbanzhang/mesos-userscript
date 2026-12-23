@@ -1,10 +1,11 @@
 // ==UserScript==
 // @name         大富豪 新上架监控
 // @namespace    https://github.com/refanbanzhang/mesos-userscript
-// @version      0.4.0
+// @version      0.4.1
 // @description  在 mxddfh.com 物品页监控在售挂单：多物品单标签页抓取、多标签页共享清单与同步卡片，发现新上架响铃 + 浏览器通知，支持价格上限过滤
-// @match        https://mxddfh.com/item/*
-// @match        https://www.mxddfh.com/item/*
+// @match        https://mxddfh.com/*
+// @match        https://www.mxddfh.com/*
+// @match        https://*.mxddfh.com/*
 // @updateURL    https://raw.githubusercontent.com/refanbanzhang/mesos-userscript/main/mxddfh-new-listing-monitor.user.js
 // @downloadURL  https://raw.githubusercontent.com/refanbanzhang/mesos-userscript/main/mxddfh-new-listing-monitor.user.js
 // @run-at       document-idle
@@ -14,8 +15,9 @@
 
 (function () {
   'use strict';
+  if (window.top !== window.self) return;
 
-  const VERSION = '0.4.0';
+  const VERSION = '0.4.1';
   const LS_THEME = 'mw-nm-theme-v1';   // 与 mesos 新上架监控相同的面板配色键
   const LS_SETTINGS = 'mdh-nm-settings-v1';
   const LS_HISTORY = 'mdh-nm-history-v1';
@@ -747,6 +749,8 @@
 
   function onTick() {
     state.tickCount += 1;
+    const nowPath = location.pathname + location.search;
+    if (state.lastPath && nowPath !== state.lastPath) onUrlChange();
     if (state.tickCount % 2 === 0) {
       refreshLeadership();
       const sh = readJSON(LS_SHARED, null);
@@ -1831,7 +1835,7 @@
     const cur = curMonitor();
     const meta = cur.meta || {};
     const parts = [];
-    if (cur.total) parts.push(`当前页在售 ${cur.total} 条`);
+    if (cur.total) parts.push(cur.id === state.itemId ? `当前页在售 ${cur.total} 条` : `${cur.name || '物品 #' + cur.id} 在售 ${cur.total} 条`);
     if (meta.low) parts.push(`最低在售 ${meta.low}`);
     if (meta.normal) parts.push(`行情 ${meta.normal}`);
     if (meta.sold) parts.push(`24h 成交 ${meta.sold}`);
@@ -1995,26 +1999,53 @@
 
   // ---------------------------------------------------------------- 启动
 
-  function init() {
+  function syncPageContext() {
     const m = location.pathname.match(/^\/item\/(\d+)/);
-    if (!m) return;
-    state.itemId = m[1];
+    state.itemId = m ? m[1] : '';
+    state.lastPath = location.pathname + location.search;
+    if (state.itemId) {
+      const domRows = parseListingsFromDoc(document);
+      const domMeta = parseMeta(document, domRows);
+      state.domRows = domRows;
+      state.domMeta = domMeta;
+      if (domMeta.name) state.itemName = domMeta.name;
+      if (!domMeta.name || !state.itemName) {
+        state.itemName = clean(document.title || '').replace(/\s*[·\-|]\s*大富豪\s*$/, '');
+      }
+      // 当前页物品自动并入共享监控清单（所有标签页共用同一份 settings.items）
+      if (!state.settings.items.some((x) => x.id === state.itemId)) {
+        const known = state.monitors.find((mm) => mm.id === state.itemId);
+        state.settings.items.push({ id: state.itemId, name: state.itemName || (known && known.name) || '', pmax: '' });
+        persistSettings();
+      }
+    } else {
+      state.domRows = [];
+      state.domMeta = {};
+      state.itemName = '';
+    }
+  }
 
+  // 站内无刷新跳转（pushState / replaceState / popstate）时同步当前页物品与面板
+  function onUrlChange() {
+    syncPageContext();
+    syncMonitors();
+    if (state.settings.enabled && state.isLeader && !state.checking) {
+      // 已有基线的物品不受影响直接 diff；新加入且没有基线的物品下一轮自动补基线
+      state.nextCheckAt = Date.now() + 800;
+    }
+    render();
+    // SPA 可能先改 URL 再异步替换 DOM，延迟再读一次当前页名称/行情
+    setTimeout(() => {
+      syncPageContext();
+      syncMonitors();
+      render();
+    }, 700);
+  }
+
+  function init() {
     loadSettings();
     state.history = loadHistory();
-
-    // 先用页面当前 DOM 作为展示与名称来源
-    const domRows = parseListingsFromDoc(document);
-    const domMeta = parseMeta(document, domRows);
-    state.domRows = domRows;
-    state.domMeta = domMeta;
-    state.itemName = domMeta.name || clean(document.title || '').replace(/\s*[·\-|]\s*大富豪\s*$/, '');
-
-    // 当前页物品自动并入共享监控清单（所有标签页共用同一份 settings.items）
-    if (!state.settings.items.some((x) => x.id === state.itemId)) {
-      state.settings.items.push({ id: state.itemId, name: state.itemName || '', pmax: '' });
-      persistSettings();
-    }
+    syncPageContext();
     syncMonitors();
     applyShared(readJSON(LS_SHARED, null), true);
 
@@ -2125,9 +2156,10 @@
         state.remoteChecking = false;
         state.monitors = [];
         loadSettings();
-        if (!state.settings.items.some((x) => x.id === state.itemId)) {
+        if (state.itemId && !state.settings.items.some((x) => x.id === state.itemId)) {
           state.settings.items.push({ id: state.itemId, name: state.itemName || '', pmax: '' });
         }
+        persistSettings();
         syncMonitors();
         claimLeadership();
         render();
