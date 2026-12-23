@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         mesos.watch 新上架监控（30秒刷新 + 多物品 + 浏览器通知）
 // @namespace    https://mesos.watch/
-// @version      3.13.0
+// @version      3.17.0
 // @updateURL    https://raw.githubusercontent.com/refanbanzhang/mesos-userscript/main/mesos-new-listing-monitor.user.js
 // @downloadURL  https://raw.githubusercontent.com/refanbanzhang/mesos-userscript/main/mesos-new-listing-monitor.user.js
 // @description  打开页面后直接在右下角显示监控面板（默认不开启，点「开启监控」开始）；面板可拖动标题栏移动、拖动右下角调整大小并自动记住位置和大小。定时刷新在售列表保持“出现”最新在前；自己勾选要监控哪些物品标签页，也可手动添加物品 ID；每个物品独立设置价格上限（留空 = 不限）、数量下限、装备可升级次数下限和攻击力下限（只通知单价低于该物品上限、数量不少于下限、剩余可升级次数与攻击力均不少于要求的新上架）；发现新上架时发送浏览器通知（通知正文带物品名、可升级次数与攻击力），点击通知或面板里的「新上架位置」可看原站房间小地图和红点定位，并有「推送历史」查看所有被推送过的新上架位置图；检查间隔可自定义。
@@ -25,7 +25,7 @@
   window.__mwNewMonitorLoaded = true;
   // 运行标记：在控制台输入 document.documentElement.dataset.mwNm 可确认脚本是否真的执行了
   try { document.documentElement.setAttribute('data-mw-nm', '1'); } catch (e) { /* ignore */ }
-  const VERSION = '3.13.0';
+  const VERSION = '3.17.0';
 
   // ======================= 配置 =======================
   const CFG = {
@@ -41,6 +41,7 @@
     maxItems: 12,             // 最多同时监控 12 个标签页物品（与站点标签页上限一致）
     maxManual: 20,            // 手动添加的物品 ID 上限
     maxAlerts: 12,            // 面板「新上架位置」最多保留多少条位置卡片
+    feedEmptyHideMs: 5 * 60 * 1000, // 空状态引导（还没有新上架通知）显示多久后自动隐藏，避免和新通知互相干扰
     maxHistory: 100,          // 推送历史最多保留多少条（localStorage 持久化）
     panelWidth: 960,          // 面板默认宽度（px），可拖右下角改大小并记住（主视图是通知列表：宽时通知卡片自动排两列）
     panelTwoColMin: 700,      // 面板宽度达到该值时设置页用双栏（主视图通知卡片按宽度自动分列），更窄时单栏
@@ -120,7 +121,9 @@
   let panelGeom = null;    // 用户拖动/缩放后的面板位置和大小 { left, top, width, height }；null = 默认右下角
   let zoomRestore = null;  // 最大化前记住的 panelGeom（可能为 null = 默认右下角），还原时用
   let themeColor = DEFAULT_THEME; // 当前面板主色（#rrggbb）
-  let msgText = '点击下方「开启监控」开始检查；有新上架时会立刻显示在这里。';
+  let msgText = ''; // 默认不显示消息条（.mw-nm-msg:empty 隐藏），有检查结果 / 操作提示时才出现
+  let feedEmptyDeadline = 0; // 空状态引导自动隐藏的截止时间戳（0 = 还没开始计时）
+  let feedEmptyTimer = 0;
   let observer = null;
   let observerTimer = 0;
   let highlightTimer = 0;
@@ -213,16 +216,44 @@
     return filterDesc(getItemFilter(id));
   }
 
-  // 主面板只读摘要用的紧凑条件文本（如「价≤8m · 量≥10 · 升≥7 · 攻≥92」）
-  function itemCondSummary(id) {
-    const o = state.itemFilters.get(String(id)) || {};
-    const parts = [];
-    parts.push(hasOwn(o, 'p') ? '价≤' + fmtMesos(o.p) : '价不限');
-    if (hasOwn(o, 'q')) parts.push(o.q == null ? '量不限' : '量≥' + o.q);
-    else parts.push(state.minQty == null ? '量不限' : '量≥' + state.minQty);
-    if (hasOwn(o, 's')) parts.push('升≥' + o.s);
-    if (hasOwn(o, 'a')) parts.push('攻≥' + o.a);
-    return parts.join(' · ');
+  // 统一图标按钮：内联 SVG 图标 + 视觉隐藏的文字标签（.mw-nm-sr，读屏/测试仍能读到文字），hover 由 title 显示说明
+  const UI_ICONS = {
+    palette: '<path d="M8 2.2a5.8 5.8 0 1 0 0 11.6c.9 0 1.5-.6 1.5-1.3 0-.4-.2-.8-.4-1-.3-.3-.4-.6-.4-1 0-.7.6-1.2 1.3-1.2h1.3c1 0 1.7-.8 1.7-1.7C13 4.2 10.8 2.2 8 2.2Z"/><circle cx="5.3" cy="7.1" r=".75" fill="currentColor" stroke="none"/><circle cx="6.9" cy="4.9" r=".75" fill="currentColor" stroke="none"/><circle cx="9.6" cy="5.1" r=".75" fill="currentColor" stroke="none"/>',
+    reset: '<path d="M3.2 8a4.8 4.8 0 1 0 1.5-3.5"/><path d="M3 2.8v2.6h2.6"/>',
+    history: '<path d="M3 8a5 5 0 1 0 1.5-3.6"/><path d="M3 2.9v2.6h2.6"/><path d="M8 5.2V8l1.9 1.1"/>',
+    trash: '<path d="M3 4.5h10"/><path d="M6.2 4.5V3.2h3.6v1.3"/><path d="M4.3 4.5l.6 7.2h6.2l.6-7.2"/><path d="M6.8 7v2.7M9.2 7v2.7"/>',
+    play: '<path d="M5 3.2v9.6l7.2-4.8z" fill="currentColor" stroke="none"/>',
+    pause: '<rect x="4.2" y="3.2" width="2.6" height="9.6" rx=".6" fill="currentColor" stroke="none"/><rect x="9.2" y="3.2" width="2.6" height="9.6" rx=".6" fill="currentColor" stroke="none"/>',
+    refresh: '<path d="M13 8a5 5 0 1 1-1.5-3.6"/><path d="M13 2.9v2.6h-2.6"/>',
+    bell: '<path d="M8 2.2a3.6 3.6 0 0 0-3.6 3.6c0 3-1.2 3.7-1.2 3.7h9.6s-1.2-.7-1.2-3.7A3.6 3.6 0 0 0 8 2.2Z"/><path d="M6.6 12.2a1.5 1.5 0 0 0 2.8 0"/>',
+    chart: '<path d="M3 13V9.2M6.3 13V6.2M9.7 13V4M13 13V7.4"/><path d="M2.2 13h11.6"/>',
+    popout: '<path d="M9 3h4v4"/><path d="M13 3 7.5 8.5"/><path d="M11.5 9.5V12a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V5.5a1 1 0 0 1 1-1h2.5"/>',
+    popin: '<path d="M10 3h3v3"/><path d="M13 3 8.4 7.6"/><path d="M11 9.5V12a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V5.5a1 1 0 0 1 1-1h2.5"/>',
+    gear: '<path d="M6.8 1.5h2.4l.35 1.75c.36.13.7.31 1.02.52l1.66-.66 1.2 2.08-1.3 1.2c.04.38.04.75 0 1.12l1.3 1.2-1.2 2.08-1.66-.66c-.32.21-.66.39-1.02.52l-.35 1.75H6.8l-.35-1.75a4.9 4.9 0 0 1-1.02-.52l-1.66.66-1.2-2.08 1.3-1.2a5.3 5.3 0 0 1 0-1.12l-1.3-1.2 1.2-2.08 1.66.66c.32-.21.66-.39 1.02-.52L6.8 1.5Z"/><circle cx="8" cy="7.9" r="1.9"/>',
+    plus: '<path d="M8 3v10M3 8h10"/>',
+    download: '<path d="M8 2.8v7.4"/><path d="M5 7.4 8 10.4l3-3"/><path d="M3 12.6h10"/>',
+    unlink: '<path d="M6.5 4.2 8 2.7a2.6 2.6 0 0 1 3.7 3.7l-1.5 1.5"/><path d="M9.5 11.8 8 13.3a2.6 2.6 0 0 1-3.7-3.7l1.5-1.5"/><path d="M2.8 2.8l10.4 10.4"/>',
+    checkAll: '<rect x="2.5" y="2.5" width="11" height="11" rx="2"/><path d="M5.2 8.2 7.2 10.2 11 6.4"/>',
+    clearAll: '<rect x="2.5" y="2.5" width="11" height="11" rx="2"/><path d="M5.5 5.5l5 5M10.5 5.5l-5 5"/>',
+    save: '<path d="M3.2 8.4 6.4 11.6 12.8 5.2"/>',
+    x: '<path d="M4 4l8 8M12 4l-8 8"/>',
+    edit: '<path d="M10.8 2.8l2.4 2.4L5.6 12.8 2.8 13.2l.4-2.8z"/>',
+    undo: '<path d="M5 4 2.5 6.5 5 9"/><path d="M2.8 6.5h6.4a3.2 3.2 0 0 1 0 6.4H6.2"/>',
+    external: '<path d="M9 3h4v4"/><path d="M13 3 7.5 8.5"/><path d="M11.5 9.5V12a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V5.5a1 1 0 0 1 1-1h2.5"/>',
+    back: '<path d="M9.8 3.2 5 8l4.8 4.8"/>',
+  };
+  function icoSvg(name, size) {
+    const px = size || 14;
+    return '<svg class="mw-nm-ico" viewBox="0 0 16 16" width="' + px + '" height="' + px + '" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' + (UI_ICONS[name] || '') + '</svg>';
+  }
+  function setBtnLabel(btn, icon, label) {
+    if (!btn) return;
+    const doc = btn.ownerDocument || document;
+    btn.innerHTML = icoSvg(icon);
+    const sp = doc.createElement('span');
+    sp.className = 'mw-nm-sr';
+    sp.textContent = label;
+    btn.appendChild(sp);
   }
 
   // 解析单个物品条件的输入（价格没有全局默认，每个物品独立设置）：
@@ -3712,9 +3743,19 @@
       if (cls) el.className = cls;
       if (act) el.setAttribute('data-act', act);
       el.setAttribute('data-uid', uid);
-      if (tag === 'button') el.type = 'button';
+      if (tag === 'button') {
+        el.type = 'button';
+        const ic = ({ markBuy: 'check', markMiss: 'x', markEdit: 'edit', markUndo: 'undo', markSave: 'save', markCancel: 'x' })[act] || 'check';
+        el.innerHTML = icoSvg(ic, 12);
+        const sp = doc.createElement('span');
+        sp.className = 'mw-nm-sr';
+        sp.textContent = text;
+        el.appendChild(sp);
+        el.setAttribute('aria-label', title || text);
+      } else {
+        el.textContent = text;
+      }
       if (title) el.title = title;
-      el.textContent = text;
       return el;
     };
     const input = function (field, cls, value, mode, label) {
@@ -3902,7 +3943,8 @@
     open.setAttribute('data-act', 'openStore');
     open.setAttribute('data-idx', String(i));
     open.title = '切到该物品并打开原站的店铺位置弹窗';
-    open.textContent = '在原站打开这家店';
+    open.setAttribute('aria-label', '在原站打开这家店');
+    open.innerHTML = icoSvg('external', 13) + '<span class="mw-nm-sr">在原站打开这家店</span>';
     info.appendChild(open);
     info.appendChild(makeMarkControls(a, { big: true }));
     card.appendChild(info);
@@ -3956,7 +3998,7 @@
     x.setAttribute('data-act', 'closeLoc');
     x.setAttribute('aria-label', '关闭');
     x.title = '关闭';
-    x.textContent = '×';
+    x.innerHTML = icoSvg('x', 13) + '<span class="mw-nm-sr">关闭</span>';
     return x;
   }
 
@@ -4094,7 +4136,8 @@
         clr.className = 'mw-nm-lochist-btn';
         clr.setAttribute('data-act', 'clearPurchases');
         clr.title = '清空所有买到 / 没买到标记与买入记录（不影响推送历史）';
-        clr.textContent = '清空记录';
+        clr.setAttribute('aria-label', '清空记录');
+        clr.innerHTML = icoSvg('trash', 12) + '<span class="mw-nm-sr">清空记录</span>';
         acts.appendChild(clr);
       }
       acts.appendChild(makeLocCloseBtn());
@@ -4118,7 +4161,8 @@
         clr.className = 'mw-nm-lochist-btn';
         clr.setAttribute('data-act', 'clearHistory');
         clr.title = '清空所有推送历史';
-        clr.textContent = '清空历史';
+        clr.setAttribute('aria-label', '清空历史');
+        clr.innerHTML = icoSvg('trash', 12) + '<span class="mw-nm-sr">清空历史</span>';
         acts.appendChild(clr);
       }
       acts.appendChild(makeLocCloseBtn());
@@ -4145,7 +4189,8 @@
       back.className = 'mw-nm-lochist-btn mw-nm-locback';
       back.setAttribute('data-act', 'histBack');
       back.title = '返回推送历史';
-      back.textContent = '‹ 历史';
+      back.setAttribute('aria-label', '返回推送历史');
+      back.innerHTML = icoSvg('back', 12) + '<span class="mw-nm-sr">历史</span>';
       left.appendChild(back);
     }
     const tt = doc.createElement('b');
@@ -4158,7 +4203,8 @@
       hb.className = 'mw-nm-lochist-btn';
       hb.setAttribute('data-act', 'openHistory');
       hb.title = '查看所有被推送过的新上架位置';
-      hb.textContent = '推送历史（' + state.history.length + '）';
+      hb.setAttribute('aria-label', '推送历史（' + state.history.length + '）');
+      hb.innerHTML = icoSvg('history', 12) + '<span class="mw-nm-sr">推送历史（' + state.history.length + '）</span>';
       acts.appendChild(hb);
     }
     acts.appendChild(makeLocCloseBtn());
@@ -4942,7 +4988,7 @@
       '#mw-nm-panel[data-on="1"][data-err="1"] .mw-nm-led{background:#ff9f0a;box-shadow:inset 0 0 0 .5px rgba(0,0,0,.28),inset 0 1px .5px rgba(255,255,255,.22),0 0 0 2px rgba(255,159,10,.22)}',
       '#mw-nm-panel .mw-nm-title{position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);max-width:calc(100% - 236px);overflow:hidden;text-overflow:ellipsis;font-weight:600;font-size:13px;letter-spacing:-.01em;color:rgba(255,255,255,.92);white-space:nowrap;pointer-events:none}',
       '#mw-nm-panel .mw-nm-sub{position:relative;z-index:2;margin-left:0;font-size:11px;font-weight:600;color:rgba(255,255,255,.6);background:rgba(255,255,255,.09);border:1px solid rgba(255,255,255,.07);border-radius:5px;padding:1px 6px;font-variant-numeric:tabular-nums;line-height:1.5}',
-      '#mw-nm-panel .mw-nm-theme-btn{appearance:none;-webkit-appearance:none;position:relative;z-index:2;display:inline-flex;align-items:center;gap:5px;height:22px;padding:0 8px 0 6px;border:1px solid rgba(255,255,255,.07);border-radius:5px;background:rgba(255,255,255,.09);color:rgba(255,255,255,.78);font:600 11px/1 -apple-system,BlinkMacSystemFont,"SF Pro Text",sans-serif;cursor:pointer;white-space:nowrap}',
+      '#mw-nm-panel .mw-nm-theme-btn{appearance:none;-webkit-appearance:none;position:relative;z-index:2;display:inline-flex;align-items:center;justify-content:center;gap:0;width:24px;height:22px;padding:0;border:1px solid rgba(255,255,255,.07);border-radius:5px;background:rgba(255,255,255,.09);color:rgba(255,255,255,.78);font:600 11px/1 -apple-system,BlinkMacSystemFont,"SF Pro Text",sans-serif;cursor:pointer;white-space:nowrap}',
       '#mw-nm-panel .mw-nm-theme-btn:hover{background:rgba(255,255,255,.15);color:#fff}',
       '#mw-nm-panel .mw-nm-theme-btn:active{background:rgba(255,255,255,.06)}',
       '#mw-nm-panel .mw-nm-theme-dot{display:inline-block;width:11px;height:11px;border-radius:50%;background:var(--mw-nm-acc);box-shadow:inset 0 0 0 .5px rgba(0,0,0,.3),0 0 0 1px rgba(255,255,255,.1)}',
@@ -4987,7 +5033,7 @@
       '#mw-nm-panel .mw-nm-int i{font-style:normal;color:rgba(235,235,245,.55);font-weight:500}',
       '#mw-nm-panel .mw-nm-tabs-head{display:flex;align-items:center;justify-content:space-between;gap:6px;margin:0 0 8px;padding:0 2px;color:rgba(235,235,245,.52);font-size:11.5px;font-weight:600;letter-spacing:.01em}',
       '#mw-nm-panel .mw-nm-tabs-act{display:inline-flex;gap:1px;flex:0 0 auto;padding:1px;border-radius:6px;background:rgba(255,255,255,.09);border:1px solid rgba(255,255,255,.06)}',
-      '#mw-nm-panel .mw-nm-tabs-act button{appearance:none;-webkit-appearance:none;border:0;background:transparent;color:rgba(255,255,255,.74);font:500 11px/1 -apple-system,BlinkMacSystemFont,sans-serif;padding:3px 8px;border-radius:5px;cursor:pointer}',
+      '#mw-nm-panel .mw-nm-tabs-act button{appearance:none;-webkit-appearance:none;display:inline-flex;align-items:center;justify-content:center;width:24px;height:22px;border:0;background:transparent;color:rgba(255,255,255,.74);font:500 11px/1 -apple-system,BlinkMacSystemFont,sans-serif;padding:0;border-radius:5px;cursor:pointer}',
       '#mw-nm-panel .mw-nm-tabs-act button:hover{background:rgba(255,255,255,.1);color:#fff}',
       '#mw-nm-panel .mw-nm-tabs-act button:active{background:rgba(255,255,255,.16)}',
       '#mw-nm-panel .mw-nm-tabs{display:flex;flex-direction:column;gap:5px;margin:0 0 6px;padding-right:2px;overflow:visible}',
@@ -5022,16 +5068,11 @@
       '#mw-nm-panel .mw-nm-itemfilter input:focus{border-color:rgba(var(--mw-nm-acc-rgb),.85);background:rgba(0,0,0,.26);box-shadow:0 0 0 2.5px rgba(var(--mw-nm-acc-rgb),.28)}',
       '#mw-nm-panel .mw-nm-rm{appearance:none;-webkit-appearance:none;display:flex;align-items:center;justify-content:center;width:18px;height:18px;border:0;background:transparent;color:rgba(235,235,245,.48);font:500 14px/1 -apple-system,BlinkMacSystemFont,sans-serif;cursor:pointer;padding:0;border-radius:50%;flex:0 0 auto}',
       '#mw-nm-panel .mw-nm-rm:hover{color:#fff;background:rgba(255,255,255,.16)}',
-      '#mw-nm-panel .mw-nm-watch-list{display:flex;flex-direction:column;gap:5px;padding-right:2px}',
-      '#mw-nm-panel .mw-nm-watch-item{display:flex;align-items:center;gap:7px;padding:6px 9px;border-radius:8px;border:1px solid rgba(255,255,255,.07);background:rgba(255,255,255,.05);font-size:12.5px;min-width:0}',
-      '#mw-nm-panel .mw-nm-watch-item .mw-nm-pername{font-weight:600;flex:0 1 auto;max-width:46%}',
-      '#mw-nm-panel .mw-nm-watch-cond{margin-left:auto;min-width:0;font-size:11px;color:rgba(235,235,245,.55);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;text-align:right}',
-      '#mw-nm-panel .mw-nm-watch-empty{font-size:12px;line-height:1.5;color:rgba(235,235,245,.5);padding:6px 2px}',
       '#mw-nm-panel .mw-nm-add{display:flex;gap:6px;margin:0 0 9px}',
       '#mw-nm-panel .mw-nm-add input{flex:1 1 auto;min-width:0;height:28px;padding:0 9px;border-radius:6px;border:1px solid rgba(255,255,255,.12);background:rgba(0,0,0,.22);box-shadow:inset 0 1px 2px rgba(0,0,0,.22);color:#f5f5f7;font:400 12.5px/1 -apple-system,BlinkMacSystemFont,"SF Pro Text",sans-serif;outline:none}',
       '#mw-nm-panel .mw-nm-add input::placeholder{color:rgba(235,235,245,.38)}',
       '#mw-nm-panel .mw-nm-add input:focus{border-color:rgba(var(--mw-nm-acc-rgb),.8);box-shadow:0 0 0 3px rgba(var(--mw-nm-acc-rgb),.28)}',
-      '#mw-nm-panel .mw-nm-add .mw-nm-btn{height:28px;padding:0 12px;font-size:12.5px;flex:0 0 auto}',
+      '#mw-nm-panel .mw-nm-add .mw-nm-btn{width:30px;height:28px;padding:0;font-size:12.5px;flex:0 0 auto}',
       '#mw-nm-panel .mw-nm-msg{font-size:12.5px;line-height:1.55;color:rgba(235,235,245,.82);background:rgba(255,255,255,.05);border:1px solid rgba(255,255,255,.07);border-left:3px solid rgba(var(--mw-nm-acc-rgb),.6);border-radius:8px;padding:8px 10px;max-height:132px;overflow:auto;word-break:break-word}',
       '#mw-nm-panel .mw-nm-msg:empty{display:none}',
       '#mw-nm-panel .mw-nm-btns{display:flex;align-items:center;gap:8px;flex-wrap:wrap;flex:0 0 auto;padding:10px 14px 12px;border-top:1px solid rgba(255,255,255,.08);background:linear-gradient(180deg,rgba(255,255,255,.025),rgba(0,0,0,.06))}',
@@ -5040,11 +5081,14 @@
       '#mw-nm-panel .mw-nm-btn:active{background:rgba(255,255,255,.07)}',
       '#mw-nm-panel .mw-nm-btn:disabled{opacity:.45;cursor:default}',
       '#mw-nm-panel .mw-nm-btn[hidden]{display:none!important}',
+      '#mw-nm-panel .mw-nm-sr,#mw-nm-locpop .mw-nm-sr{position:absolute!important;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap;border:0}',
+      '#mw-nm-panel .mw-nm-ico,#mw-nm-locpop .mw-nm-ico{display:block;flex:0 0 auto;pointer-events:none}',
+      '#mw-nm-panel .mw-nm-btn.mw-nm-icobtn{width:30px;height:28px;padding:0;flex:0 0 auto}',
       '#mw-nm-panel .mw-nm-btn.primary{flex:1 1 auto;background:linear-gradient(180deg,var(--mw-nm-acc-hi),var(--mw-nm-acc));color:var(--mw-nm-acc-on);border-color:rgba(var(--mw-nm-acc-rgb),.6);font-weight:600;box-shadow:0 1px 2px rgba(0,0,0,.22),inset 0 1px 0 rgba(255,255,255,.22)}',
       '#mw-nm-panel .mw-nm-btn.primary:hover{filter:brightness(1.06);background:linear-gradient(180deg,var(--mw-nm-acc-hi),var(--mw-nm-acc))}',
       '#mw-nm-panel .mw-nm-btn.stop{flex:1 1 auto;background:rgba(255,69,58,.16);color:#ff6961;border-color:rgba(255,69,58,.38);box-shadow:none}',
       '#mw-nm-panel .mw-nm-btn.stop:hover{background:rgba(255,69,58,.24)}',
-      '#mw-nm-panel .mw-nm-btns .mw-nm-btn.primary,#mw-nm-panel .mw-nm-btns .mw-nm-btn.stop{flex:0 0 auto;min-width:112px;margin-right:auto}',
+      '#mw-nm-panel .mw-nm-btns .mw-nm-btn.primary,#mw-nm-panel .mw-nm-btns .mw-nm-btn.stop{flex:0 0 auto;min-width:0;width:34px;padding:0;margin-right:auto}',
       '#mw-nm-panel .mw-nm-set{position:absolute;left:0;right:0;top:40px;bottom:0;z-index:18;display:flex;flex-direction:column;background:rgb(var(--mw-nm-bg-rgb));border-radius:0 0 12px 12px}',
       '#mw-nm-panel .mw-nm-set[hidden]{display:none!important}',
       '#mw-nm-panel .mw-nm-set-head{display:flex;align-items:center;gap:8px;flex:0 0 auto;padding:12px 16px 9px}',
@@ -5075,13 +5119,13 @@
       '#mw-nm-panel .mw-nm-set-row .mw-nm-hist-in input::placeholder{color:rgba(235,235,245,.38)}',
       '#mw-nm-panel .mw-nm-set-row .mw-nm-hist-in input:focus{border-color:rgba(var(--mw-nm-acc-rgb),.8);box-shadow:0 0 0 3px rgba(var(--mw-nm-acc-rgb),.28)}',
       '#mw-nm-panel .mw-nm-gist-acts{display:flex;flex-wrap:wrap;gap:6px;margin:8px 0 0}',
-      '#mw-nm-panel .mw-nm-gist-acts .mw-nm-btn{height:26px;padding:0 10px;font-size:11.5px;flex:0 0 auto}',
+      '#mw-nm-panel .mw-nm-gist-acts .mw-nm-btn{display:inline-flex;align-items:center;justify-content:center;width:28px;height:26px;padding:0;font-size:11.5px;flex:0 0 auto}',
       '#mw-nm-panel .mw-nm-gist-acts a.mw-nm-btn{text-decoration:none}',
       '#mw-nm-panel .mw-nm-gist-stat[data-state="err"]{color:#ff6961}',
       '#mw-nm-panel .mw-nm-gist-stat[data-state="on"]{color:#5fd68a}',
       '#mw-nm-panel .mw-nm-set-foot{display:flex;align-items:center;justify-content:flex-end;gap:10px;flex:0 0 auto;padding:10px 16px 14px;border-top:1px solid rgba(255,255,255,.08);background:rgb(var(--mw-nm-bg-rgb))}',
       '#mw-nm-panel .mw-nm-set-hint{margin-right:auto;font-size:11px;color:rgba(235,235,245,.42)}',
-      '#mw-nm-panel .mw-nm-set-foot .mw-nm-btn.primary{flex:0 0 auto;min-width:104px;height:30px;padding:0 18px}',
+      '#mw-nm-panel .mw-nm-set-foot .mw-nm-btn.primary{flex:0 0 auto;min-width:0;width:32px;height:30px;padding:0}',
       '#mw-nm-panel .mw-nm-resize{position:absolute;right:0;bottom:0;width:22px;height:22px;z-index:6;cursor:nwse-resize;touch-action:none}',
       '#mw-nm-panel .mw-nm-resize::before,#mw-nm-panel .mw-nm-resize::after{content:"";position:absolute;right:6px;bottom:6px;border-right:1.5px solid rgba(255,255,255,.36);border-bottom:1.5px solid rgba(255,255,255,.36);border-radius:0 0 2px 0}',
       '#mw-nm-panel .mw-nm-resize::before{width:10px;height:10px}',
@@ -5097,7 +5141,7 @@
       '#mw-nm-panel .mw-nm-locs[hidden]{display:none!important}',
       '#mw-nm-panel .mw-nm-locs-head{display:flex;align-items:center;justify-content:space-between;gap:8px;margin:0 0 7px;padding:0 2px;color:rgba(235,235,245,.52);font-size:11.5px;font-weight:600;letter-spacing:.01em}',
       '#mw-nm-panel .mw-nm-locs-head b{font-weight:600;color:rgba(235,235,245,.52)}',
-      '#mw-nm-panel .mw-nm-locs-head button{appearance:none;-webkit-appearance:none;height:22px;border:1px solid rgba(255,255,255,.13);background:rgba(255,255,255,.1);color:rgba(255,255,255,.84);font:500 11px/1 -apple-system,BlinkMacSystemFont,sans-serif;padding:0 8px;border-radius:5px;cursor:pointer}',
+      '#mw-nm-panel .mw-nm-locs-head button{appearance:none;-webkit-appearance:none;display:inline-flex;align-items:center;justify-content:center;width:24px;height:22px;border:1px solid rgba(255,255,255,.13);background:rgba(255,255,255,.1);color:rgba(255,255,255,.84);font:500 11px/1 -apple-system,BlinkMacSystemFont,sans-serif;padding:0;border-radius:5px;cursor:pointer}',
       '#mw-nm-panel .mw-nm-locs-head button:hover{background:rgba(255,255,255,.16);color:#fff}',
       '#mw-nm-panel .mw-nm-locs-head button[hidden]{display:none!important}',
       '#mw-nm-panel .mw-nm-locs-acts{display:flex;align-items:center;gap:5px}',
@@ -5125,7 +5169,7 @@
       '#mw-nm-panel .mw-nm-marks,#mw-nm-locpop .mw-nm-marks{display:flex;align-items:center;flex-wrap:wrap;gap:4px;min-width:0}',
       '#mw-nm-panel .mw-nm-marks{padding:0 2px}',
       '#mw-nm-locpop .mw-nm-marks.big{margin-top:6px}',
-      '#mw-nm-panel .mw-nm-markbtn,#mw-nm-locpop .mw-nm-markbtn{appearance:none;-webkit-appearance:none;display:inline-flex;align-items:center;justify-content:center;height:21px;padding:0 8px;border-radius:5px;border:1px solid rgba(255,255,255,.14);background:rgba(255,255,255,.09);color:rgba(255,255,255,.88);font:600 10.5px/1 -apple-system,BlinkMacSystemFont,"SF Pro Text","PingFang SC",sans-serif;cursor:pointer;white-space:nowrap}',
+      '#mw-nm-panel .mw-nm-markbtn,#mw-nm-locpop .mw-nm-markbtn{appearance:none;-webkit-appearance:none;display:inline-flex;align-items:center;justify-content:center;width:23px;height:21px;padding:0;border-radius:5px;border:1px solid rgba(255,255,255,.14);background:rgba(255,255,255,.09);color:rgba(255,255,255,.88);font:600 10.5px/1 -apple-system,BlinkMacSystemFont,"SF Pro Text","PingFang SC",sans-serif;cursor:pointer;white-space:nowrap}',
       '#mw-nm-panel .mw-nm-markbtn:hover,#mw-nm-locpop .mw-nm-markbtn:hover{background:rgba(255,255,255,.16);color:#fff}',
       '#mw-nm-panel .mw-nm-markbtn.buy,#mw-nm-locpop .mw-nm-markbtn.buy{color:#6fe39a;border-color:rgba(48,209,88,.42);background:rgba(48,209,88,.13)}',
       '#mw-nm-panel .mw-nm-markbtn.buy:hover,#mw-nm-locpop .mw-nm-markbtn.buy:hover{background:rgba(48,209,88,.24);color:#a6f3c1}',
@@ -5167,13 +5211,13 @@
       '#mw-nm-locpop .mw-nm-locbig-meta{font-size:13px;font-weight:600;color:var(--mw-nm-acc-ink)}',
       '#mw-nm-locpop .mw-nm-locbig-where{font-size:12px;color:rgba(235,235,245,.7)}',
       '#mw-nm-locpop .mw-nm-locbig-nodot{font-size:11.5px;line-height:1.45;color:#ffc9d2;background:rgba(255,69,58,.1);border:1px solid rgba(255,69,58,.24);border-radius:7px;padding:5px 7px;margin-top:3px}',
-      '#mw-nm-locpop .mw-nm-locopen{align-self:flex-start;margin-top:6px;appearance:none;-webkit-appearance:none;height:28px;border:1px solid rgba(var(--mw-nm-acc-rgb),.55);background:linear-gradient(180deg,var(--mw-nm-acc-hi),var(--mw-nm-acc));color:var(--mw-nm-acc-on);font:600 12px/1 -apple-system,BlinkMacSystemFont,sans-serif;padding:0 12px;border-radius:6px;cursor:pointer;white-space:nowrap;box-shadow:0 1px 2px rgba(0,0,0,.22),inset 0 1px 0 rgba(255,255,255,.22)}',
+      '#mw-nm-locpop .mw-nm-locopen{align-self:flex-start;margin-top:6px;appearance:none;-webkit-appearance:none;display:inline-flex;align-items:center;justify-content:center;width:30px;height:28px;border:1px solid rgba(var(--mw-nm-acc-rgb),.55);background:linear-gradient(180deg,var(--mw-nm-acc-hi),var(--mw-nm-acc));color:var(--mw-nm-acc-on);font:600 12px/1 -apple-system,BlinkMacSystemFont,sans-serif;padding:0;border-radius:6px;cursor:pointer;white-space:nowrap;box-shadow:0 1px 2px rgba(0,0,0,.22),inset 0 1px 0 rgba(255,255,255,.22)}',
       '#mw-nm-locpop .mw-nm-locopen:hover{filter:brightness(1.07)}',
       '#mw-nm-locpop .mw-nm-lochead-left{display:flex;align-items:center;gap:7px;min-width:0}',
       '#mw-nm-locpop .mw-nm-lochead-acts{display:flex;align-items:center;gap:6px;flex:0 0 auto}',
-      '#mw-nm-locpop .mw-nm-lochist-btn{appearance:none;-webkit-appearance:none;height:24px;border:1px solid rgba(255,255,255,.13);background:rgba(255,255,255,.1);color:rgba(255,255,255,.86);font:500 11.5px/1 -apple-system,BlinkMacSystemFont,sans-serif;padding:0 9px;border-radius:6px;cursor:pointer;white-space:nowrap}',
+      '#mw-nm-locpop .mw-nm-lochist-btn{appearance:none;-webkit-appearance:none;display:inline-flex;align-items:center;justify-content:center;width:26px;height:24px;border:1px solid rgba(255,255,255,.13);background:rgba(255,255,255,.1);color:rgba(255,255,255,.86);font:500 11.5px/1 -apple-system,BlinkMacSystemFont,sans-serif;padding:0;border-radius:6px;cursor:pointer;white-space:nowrap}',
       '#mw-nm-locpop .mw-nm-lochist-btn:hover{background:rgba(255,255,255,.16);color:#fff}',
-      '#mw-nm-locpop .mw-nm-locback{padding:0 8px}',
+      '#mw-nm-locpop .mw-nm-locback{width:26px;padding:0}',
       '#mw-nm-locpop .mw-nm-lochist{max-height:min(62vh,520px);overflow:auto;gap:6px}',
       '#mw-nm-locpop .mw-nm-histrow{display:flex;align-items:center;gap:8px;width:100%;padding:7px 9px;border-radius:8px;border:1px solid rgba(255,255,255,.07);background:rgba(255,255,255,.05);color:#f5f5f7;font:inherit;text-align:left}',
       '#mw-nm-locpop .mw-nm-histrow:hover{border-color:rgba(var(--mw-nm-acc-rgb),.5);background:rgba(var(--mw-nm-acc-rgb),.09)}',
@@ -5650,7 +5694,7 @@
           x.setAttribute('data-id', id);
           x.setAttribute('aria-label', '移除 ' + id);
           x.title = '移除';
-          x.textContent = '×';
+          x.innerHTML = icoSvg('x', 12) + '<span class="mw-nm-sr">移除</span>';
           row.appendChild(x);
           idsBox.appendChild(row);
         });
@@ -5677,17 +5721,27 @@
       if (lh) lh.textContent = alerts.length ? ('新上架通知（' + alerts.length + '）') : '新上架通知';
       const emptyEl = q('feedEmpty');
       if (emptyEl) {
-        emptyEl.hidden = alerts.length > 0;
-        if (!alerts.length) {
+        const now = Date.now();
+        if (!alerts.length && !feedEmptyDeadline) feedEmptyDeadline = now + CFG.feedEmptyHideMs;
+        const emptyExpired = !!feedEmptyDeadline && now >= feedEmptyDeadline;
+        emptyEl.hidden = alerts.length > 0 || emptyExpired;
+        if (!alerts.length && !emptyExpired) {
           emptyEl.textContent = state.enabled
             ? (hist.length ? '最近没有新上架通知。点上方「推送历史」可以回看之前推送过的记录。' : '监控中：还没有新上架通知，有新上架时会立刻显示在这里。')
             : '还没有新上架通知。点击下方「开启监控」开始监控。';
+          if (!feedEmptyTimer) {
+            feedEmptyTimer = setTimeout(function () {
+              feedEmptyTimer = 0;
+              try { updateUI(); } catch (e) { /* ignore */ }
+            }, Math.max(50, feedEmptyDeadline - now));
+          }
         }
       }
       const hBtn = q('histBtn');
       if (hBtn) {
         hBtn.hidden = !hist.length;
-        hBtn.textContent = '推送历史（' + hist.length + '）';
+        setBtnLabel(hBtn, 'history', '推送历史（' + hist.length + '）');
+        hBtn.title = '查看所有被推送过的新上架通知（' + hist.length + ' 条，点开看房间位置图）';
       }
       const cBtn = q('clearLocsBtn');
       if (cBtn) cBtn.hidden = !alerts.length;
@@ -5717,18 +5771,19 @@
     if (sBtn) {
       const boughtN = state.purchases.filter(function (p) { return p.status === 'bought'; }).length;
       const missedN = state.purchases.length - boughtN;
-      sBtn.textContent = boughtN ? ('成本统计（' + boughtN + '）') : '成本统计';
+      setBtnLabel(sBtn, 'chart', boughtN ? ('成本统计（' + boughtN + '）') : '成本统计');
       sBtn.title = '已买 ' + boughtN + ' 笔' + (missedN ? '，没买到 ' + missedN + ' 笔' : '') + ' · 点开看成本统计';
+      sBtn.setAttribute('aria-label', sBtn.title);
     }
     const badge = panel.querySelector('.mw-nm-sub');
     if (badge) badge.textContent = intervalBadge(state.intervalSec);
     const popBtn = panel.querySelector('[data-el="popoutBtn"]');
     if (popBtn) {
       const inPop = isPopout();
-      popBtn.textContent = inPop ? '收回页面' : '独立窗口';
+      setBtnLabel(popBtn, inPop ? 'popin' : 'popout', inPop ? '收回页面' : '独立窗口');
       popBtn.title = inPop
-        ? '关闭独立窗口，把面板放回网页右下角'
-        : '把监控面板弹到独立窗口（可拖到另一个屏幕常驻查看）；主页面不再占位置';
+        ? '收回页面：关闭独立窗口，把面板放回网页右下角'
+        : '独立窗口：把监控面板弹到独立窗口（可拖到另一个屏幕常驻查看）；主页面不再占位置';
       popBtn.setAttribute('aria-label', inPop ? '收回页面（关闭独立窗口）' : '在独立窗口中打开面板');
     }
     syncSoundUI();
@@ -5756,47 +5811,6 @@
     if (qtySum) {
       qtySum.textContent = state.minQty == null ? '不限' : '≥ ' + state.minQty + ' 个';
       qtySum.title = state.minQty == null ? '数量不限（点「设置」可改）' : '只通知数量不少于 ' + state.minQty + ' 个的新上架';
-    }
-    // 主面板只读摘要：当前监控中的物品 + 各自生效条件（修改请点「设置」）
-    const watchHead = q('watchHead');
-    const watchList = q('watchList');
-    if (watchHead && watchList) {
-      const watched = getMonitoredItems();
-      watchHead.textContent = '监控的物品（' + watched.length + ' 个）';
-      const wSig = watched.map(function (t) {
-        return t.id + ':' + t.name + ':' + (t.manual ? '1' : '0') + ':' + itemCondSummary(t.id);
-      }).join('|');
-      if (watchList.getAttribute('data-sig') !== wSig) {
-        watchList.setAttribute('data-sig', wSig);
-        watchList.innerHTML = '';
-        if (!watched.length) {
-          const empty = doc.createElement('div');
-          empty.className = 'mw-nm-watch-empty';
-          empty.textContent = '还没有监控中的物品：点「修改」或左下角「设置」勾选标签页，或添加物品 ID。';
-          watchList.appendChild(empty);
-        }
-        watched.forEach(function (t) {
-          const row = doc.createElement('div');
-          row.className = 'mw-nm-watch-item' + (t.manual ? ' manual' : '');
-          row.setAttribute('data-item-id', t.id);
-          if (t.manual) {
-            const tag = doc.createElement('span');
-            tag.className = 'mw-nm-manualtag';
-            tag.textContent = '手动';
-            row.appendChild(tag);
-          }
-          const nm = doc.createElement('span');
-          nm.className = 'mw-nm-pername';
-          nm.textContent = (t.manual && t.name === ('物品 ' + t.id)) ? String(t.id) : t.name;
-          row.appendChild(nm);
-          const cond = doc.createElement('span');
-          cond.className = 'mw-nm-watch-cond';
-          cond.textContent = itemCondSummary(t.id);
-          row.appendChild(cond);
-          row.title = itemRowTitle(t.id, t.name, !!t.manual);
-          watchList.appendChild(row);
-        });
-      }
     }
     const qInp = q('minQty');
     if (qInp) {
@@ -5862,7 +5876,9 @@
     }
 
     const tog = panel.querySelector('[data-act="toggle"]');
-    tog.textContent = state.enabled ? '暂停监控' : '开启监控';
+    setBtnLabel(tog, state.enabled ? 'pause' : 'play', state.enabled ? '暂停监控' : '开启监控');
+    tog.title = state.enabled ? '暂停监控：停止自动刷新与通知（保留已有状态）' : '开启监控：开始定时刷新并通知新上架';
+    tog.setAttribute('aria-label', state.enabled ? '暂停监控' : '开启监控');
     tog.classList.toggle('primary', !state.enabled);
     tog.classList.toggle('stop', state.enabled);
 
@@ -5971,7 +5987,7 @@
       '  </span>',
       '  <b class="mw-nm-title">新上架监控</b>',
       '  <span class="mw-nm-light mw-nm-led" role="status" aria-label="监控状态：未开启"></span>',
-      '  <button type="button" class="mw-nm-theme-btn" data-act="theme" title="换个面板颜色（方便和网站区分）" aria-label="换个面板颜色" aria-expanded="false"><i class="mw-nm-theme-dot" aria-hidden="true"></i>配色</button>',
+      '  <button type="button" class="mw-nm-theme-btn" data-act="theme" title="换个面板颜色（方便和网站区分）" aria-label="换个面板颜色" aria-expanded="false"><i class="mw-nm-theme-dot" aria-hidden="true"></i><span class="mw-nm-sr">配色</span></button>',
       '  <button type="button" class="mw-nm-snd" data-act="sound" title="通知提示音：开（点击静音）" aria-label="通知提示音已开启（点击静音）" aria-pressed="true">',
       '    <svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true"><path d="M2 5.8h2.4L7.6 3v10L4.4 10.2H2z" fill="currentColor"/><path class="mw-nm-snd-wave" d="M9.7 5.4c.8.8.8 4.4 0 5.2M11.5 3.8c1.9 1.9 1.9 6.5 0 8.4" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/><path class="mw-nm-snd-slash" d="M2.6 2.6l10.8 10.8" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>',
       '  </button>',
@@ -5980,26 +5996,26 @@
       '<div class="mw-nm-theme-pop" data-el="themePop" hidden>',
       '  <div class="mw-nm-theme-tt">面板颜色<em>选个跟网站不一样的</em></div>',
       '  <div class="mw-nm-swatches" data-el="swatches"></div>',
-      '  <div class="mw-nm-theme-custom"><label>自定义<input type="color" data-el="themeColor" value="#ffc65c" aria-label="自定义面板颜色"></label><button type="button" data-act="themeReset">恢复默认</button></div>',
+      '  <div class="mw-nm-theme-custom"><label>自定义<input type="color" data-el="themeColor" value="#ffc65c" aria-label="自定义面板颜色"></label><button type="button" class="mw-nm-btn mw-nm-icobtn" data-act="themeReset" title="恢复默认配色" aria-label="恢复默认配色">' + icoSvg('reset', 12) + '<span class="mw-nm-sr">恢复默认</span></button></div>',
       '</div>',
       '<div class="mw-nm-body">',
       '  <div class="mw-nm-msg" data-el="msg"></div>',
       '  <div class="mw-nm-locs" data-el="locs" hidden>',
-      '    <div class="mw-nm-locs-head"><b data-el="locsHead">新上架通知</b><span class="mw-nm-locs-acts"><button type="button" data-el="histBtn" data-act="openHistory" title="查看所有被推送过的新上架通知（点开看房间位置图）" hidden>推送历史（0）</button><button type="button" data-el="clearLocsBtn" data-act="clearLocs" title="清空最近的通知卡片（推送历史保留）">清空</button></span></div>',
+      '    <div class="mw-nm-locs-head"><b data-el="locsHead">新上架通知</b><span class="mw-nm-locs-acts"><button type="button" data-el="histBtn" data-act="openHistory" title="查看所有被推送过的新上架通知（点开看房间位置图）" aria-label="推送历史" hidden>' + icoSvg('history', 12) + '<span class="mw-nm-sr">推送历史（0）</span></button><button type="button" data-el="clearLocsBtn" data-act="clearLocs" title="清空最近的通知卡片（推送历史保留）" aria-label="清空最近的通知卡片">' + icoSvg('trash', 12) + '<span class="mw-nm-sr">清空</span></button></span></div>',
       '    <div class="mw-nm-locs-list" data-el="locsList"></div>',
       '  </div>',
       '  <div class="mw-nm-feed-empty" data-el="feedEmpty">还没有新上架通知。点击下方「开启监控」开始监控。</div>',
       '</div>',
       '<div class="mw-nm-btns">',
-      '  <button type="button" class="mw-nm-btn primary" data-act="toggle">开启监控</button>',
-      '  <button type="button" class="mw-nm-btn" data-act="check" hidden>立即检查</button>',
-      '  <button type="button" class="mw-nm-btn" data-act="test">测试通知</button>',
-      '  <button type="button" class="mw-nm-btn" data-act="openStats" data-el="statsBtn" title="查看已买到记录与成本统计">成本统计</button>',
-      '  <button type="button" class="mw-nm-btn" data-act="popout" data-el="popoutBtn" title="把监控面板弹到独立窗口（可拖到另一个屏幕常驻查看）；主页面不再占位置">独立窗口</button>',
-      '  <button type="button" class="mw-nm-btn mw-nm-setbtn" data-act="settings" title="打开设置：运行状态、检查间隔、数量下限、监控的标签页与逐物品条件" aria-expanded="false"><svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true"><path d="M6.8 1.5h2.4l.35 1.75c.36.13.7.31 1.02.52l1.66-.66 1.2 2.08-1.3 1.2c.04.38.04.75 0 1.12l1.3 1.2-1.2 2.08-1.66-.66c-.32.21-.66.39-1.02.52l-.35 1.75H6.8l-.35-1.75a4.9 4.9 0 0 1-1.02-.52l-1.66.66-1.2-2.08 1.3-1.2a5.3 5.3 0 0 1 0-1.12l-1.3-1.2 1.2-2.08 1.66.66c.32-.21.66-.39 1.02-.52L6.8 1.5Z" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round"/><circle cx="8" cy="7.9" r="1.9" fill="none" stroke="currentColor" stroke-width="1.2"/></svg>设置</button>',
+      '  <button type="button" class="mw-nm-btn primary mw-nm-icobtn" data-act="toggle" title="开启监控：开始定时刷新并通知新上架" aria-label="开启监控">' + icoSvg('play') + '<span class="mw-nm-sr">开启监控</span></button>',
+      '  <button type="button" class="mw-nm-btn mw-nm-icobtn" data-act="check" title="立即检查：马上查一轮当前监控的物品" aria-label="立即检查" hidden>' + icoSvg('refresh') + '<span class="mw-nm-sr">立即检查</span></button>',
+      '  <button type="button" class="mw-nm-btn mw-nm-icobtn" data-act="test" title="测试通知：发一条浏览器通知试试" aria-label="测试通知">' + icoSvg('bell') + '<span class="mw-nm-sr">测试通知</span></button>',
+      '  <button type="button" class="mw-nm-btn mw-nm-icobtn" data-act="openStats" data-el="statsBtn" title="查看已买到记录与成本统计" aria-label="成本统计">' + icoSvg('chart') + '<span class="mw-nm-sr">成本统计</span></button>',
+      '  <button type="button" class="mw-nm-btn mw-nm-icobtn" data-act="popout" data-el="popoutBtn" title="把监控面板弹到独立窗口（可拖到另一个屏幕常驻查看）；主页面不再占位置" aria-label="独立窗口">' + icoSvg('popout') + '<span class="mw-nm-sr">独立窗口</span></button>',
+      '  <button type="button" class="mw-nm-btn mw-nm-icobtn mw-nm-setbtn" data-act="settings" title="打开设置：运行状态、检查间隔、数量下限、监控的标签页与逐物品条件" aria-label="设置" aria-expanded="false">' + icoSvg('gear') + '<span class="mw-nm-sr">设置</span></button>',
       '</div>',
       '<div class="mw-nm-set" data-el="setPage" hidden>',
-      '  <div class="mw-nm-set-head"><b>设置</b><em>改好后点「保存」收起设置</em><button type="button" class="mw-nm-set-x" data-act="saveSettings" title="保存并收起设置（Esc）" aria-label="保存并关闭设置">×</button></div>',
+      '  <div class="mw-nm-set-head"><b>设置</b><em>改好后点「保存」收起设置</em><button type="button" class="mw-nm-set-x" data-act="saveSettings" title="保存并收起设置（Esc）" aria-label="保存并关闭设置">' + icoSvg('x', 12) + '<span class="mw-nm-sr">保存并关闭设置</span></button></div>',
       '  <div class="mw-nm-set-scroll">',
       '    <div class="mw-nm-set-grid">',
       '      <div class="mw-nm-set-left">',
@@ -6026,7 +6042,7 @@
       '          <div class="mw-nm-set-tt">手动添加物品</div>',
       '          <div class="mw-nm-add">',
       '            <input type="text" data-el="addId" placeholder="输入物品 ID，如 2000000" inputmode="numeric" autocomplete="off" spellcheck="false" aria-label="要添加监控的物品 ID">',
-      '            <button type="button" class="mw-nm-btn" data-act="addId" title="添加后即使没有打开这个物品的标签页也会一直监控">添加</button>',
+      '            <button type="button" class="mw-nm-btn mw-nm-icobtn" data-act="addId" title="添加后即使没有打开这个物品的标签页也会一直监控" aria-label="添加">' + icoSvg('plus') + '<span class="mw-nm-sr">添加</span></button>',
       '          </div>',
       '          <div class="mw-nm-manuals" data-el="ids" hidden></div>',
       '          <div class="mw-nm-set-tip">添加后即使没有打开这个物品的标签页也会一直监控；每行可单独设置价≤ / 量≥ / 升≥ / 攻≥。</div>',
@@ -6036,25 +6052,21 @@
       '          <div class="mw-nm-hist-stat" data-el="histStat">本地：暂无成交记录</div>',
       '          <div class="mw-nm-set-row"><span>Token</span><b class="mw-nm-hist-in"><input type="password" data-el="gistToken" value="" placeholder="github_pat_…（只勾 gist）" autocomplete="off" spellcheck="false" aria-label="GitHub 细粒度 Token（gist 权限）"></b></div>',
       '          <div class="mw-nm-set-row"><span>Gist ID</span><b class="mw-nm-hist-in"><input type="text" data-el="gistId" value="" placeholder="留空 = 新建时自动填" autocomplete="off" spellcheck="false" aria-label="Gist ID 或链接（可留空）"></b></div>',
-      '          <div class="mw-nm-gist-acts"><button type="button" class="mw-nm-btn" data-act="gistSync" title="拉取云端 Gist → 与本地合并 → 回写 Gist">立即同步</button><button type="button" class="mw-nm-btn" data-act="gistCreate" title="用上面的 Token 新建一个私有 Gist 并上传本地历史">新建 Gist</button><button type="button" class="mw-nm-btn" data-act="histExport" title="把本地成交历史下载成 JSON 文件">导出</button><a class="mw-nm-btn" data-el="histConsole" href="https://refanbanzhang.github.io/mesos-userscript/console/" target="_blank" rel="noopener" title="打开成交价图表控制台（新标签页；只读展示，不会修改数据）">图表</a><button type="button" class="mw-nm-btn" data-act="gistClear" title="清除本机保存的 Token 和 Gist ID（本地历史与云端 Gist 都不删）">断开</button></div>',
+      '          <div class="mw-nm-gist-acts"><button type="button" class="mw-nm-btn mw-nm-icobtn" data-act="gistSync" title="拉取云端 Gist → 与本地合并 → 回写 Gist" aria-label="立即同步">' + icoSvg('refresh') + '<span class="mw-nm-sr">立即同步</span></button><button type="button" class="mw-nm-btn mw-nm-icobtn" data-act="gistCreate" title="用上面的 Token 新建一个私有 Gist 并上传本地历史" aria-label="新建 Gist">' + icoSvg('plus') + '<span class="mw-nm-sr">新建 Gist</span></button><button type="button" class="mw-nm-btn mw-nm-icobtn" data-act="histExport" title="把本地成交历史下载成 JSON 文件" aria-label="导出">' + icoSvg('download') + '<span class="mw-nm-sr">导出</span></button><a class="mw-nm-btn mw-nm-icobtn" data-el="histConsole" href="https://refanbanzhang.github.io/mesos-userscript/console/" target="_blank" rel="noopener" title="打开成交价图表控制台（新标签页；只读展示，不会修改数据）" aria-label="图表">' + icoSvg('chart') + '<span class="mw-nm-sr">图表</span></a><button type="button" class="mw-nm-btn mw-nm-icobtn" data-act="gistClear" title="清除本机保存的 Token 和 Gist ID（本地历史与云端 Gist 都不删）" aria-label="断开">' + icoSvg('unlink') + '<span class="mw-nm-sr">断开</span></button></div>',
       '          <div class="mw-nm-set-tip mw-nm-gist-stat" data-el="gistStat">未连接：填 GitHub 细粒度 Token（只勾 gist 权限）→ 点「新建 Gist」；之后每 15 分钟自动同步一次。</div>',
       '          <div class="mw-nm-set-tip mw-nm-gist-stat" data-el="cfgStat">监控配置同步：连接 Gist 后自动同步（监控物品、逐物品条件、检查间隔、配色、提示音、买入价参数）；面板位置/大小、监控开关、推送历史和 Token 不同步。</div>',
       '        </section>',
       '      </div>',
       '      <div class="mw-nm-set-right">',
       '        <section class="mw-nm-set-card">',
-      '          <div class="mw-nm-set-tt"><span data-el="watchHead">监控的物品</span></div>',
-      '          <div class="mw-nm-watch-list" data-el="watchList"></div>',
-      '        </section>',
-      '        <section class="mw-nm-set-card">',
-      '          <div class="mw-nm-tabs-head"><span data-el="tabsHead">监控的标签页</span><span class="mw-nm-tabs-act"><button type="button" data-act="tabsAll">全选</button><button type="button" data-act="tabsNone">全不选</button></span></div>',
+      '          <div class="mw-nm-tabs-head"><span data-el="tabsHead">监控的标签页</span><span class="mw-nm-tabs-act"><button type="button" data-act="tabsAll" title="全选：勾选所有已打开的物品标签页" aria-label="全选所有标签页">' + icoSvg('checkAll', 12) + '<span class="mw-nm-sr">全选</span></button><button type="button" data-act="tabsNone" title="全不选：取消勾选所有标签页" aria-label="取消勾选所有标签页">' + icoSvg('clearAll', 12) + '<span class="mw-nm-sr">全不选</span></button></span></div>',
       '          <div class="mw-nm-tabs" data-el="tabs"></div>',
       '          <div class="mw-nm-set-tip">勾选要监控的标签页；每行价≤ / 量≥ / 升≥ / 攻≥ 只对该物品生效（价格留空 = 不限，数量留空 = 跟随全局）。</div>',
       '        </section>',
       '      </div>',
       '    </div>',
       '  </div>',
-      '  <div class="mw-nm-set-foot"><span class="mw-nm-set-hint">修改会实时生效并自动保存</span><button type="button" class="mw-nm-btn primary" data-act="saveSettings">保存</button></div>',
+      '  <div class="mw-nm-set-foot"><span class="mw-nm-set-hint">修改会实时生效并自动保存</span><button type="button" class="mw-nm-btn primary mw-nm-icobtn" data-act="saveSettings" title="保存并收起设置（Esc）" aria-label="保存">' + icoSvg('save') + '<span class="mw-nm-sr">保存</span></button></div>',
       '</div>',
       '<div class="mw-nm-resize" data-el="resize" title="拖动调整面板大小" aria-hidden="true"></div>',
     ].join('');
