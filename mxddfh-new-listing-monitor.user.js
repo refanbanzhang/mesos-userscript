@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         大富豪 新上架监控
 // @namespace    https://github.com/refanbanzhang/mesos-userscript
-// @version      0.3.0
+// @version      0.4.0
 // @description  在 mxddfh.com 物品页监控在售挂单：多物品单标签页抓取、多标签页共享清单与同步卡片，发现新上架响铃 + 浏览器通知，支持价格上限过滤
 // @match        https://mxddfh.com/item/*
 // @match        https://www.mxddfh.com/item/*
@@ -15,7 +15,8 @@
 (function () {
   'use strict';
 
-  const VERSION = '0.3.0';
+  const VERSION = '0.4.0';
+  const LS_THEME = 'mw-nm-theme-v1';   // 与 mesos 新上架监控相同的面板配色键
   const LS_SETTINGS = 'mdh-nm-settings-v1';
   const LS_HISTORY = 'mdh-nm-history-v1';
   const LS_SHARED = 'mdh-nm-shared-v1';      // 跨标签页共享的运行状态与通知卡片
@@ -181,6 +182,7 @@
     return {
       name: title,
       total,
+      icon: clean(ds.icon || ''),
       normal: clean(ds.normal || ''),
       low: clean(ds.low || ''),
       sold: clean(ds.sold || ''),
@@ -224,8 +226,8 @@
     s.sound = s.sound !== false;
     s.enabled = !!s.enabled;
     s.minimized = !!s.minimized;
-    s.geom = s.geom && Number.isFinite(s.geom.right) && Number.isFinite(s.geom.bottom)
-      ? { right: s.geom.right, bottom: s.geom.bottom } : null;
+    s.geom = s.geom && Number.isFinite(s.geom.left) && Number.isFinite(s.geom.top)
+      ? { left: s.geom.left, top: s.geom.top, width: s.geom.width || 760, height: s.geom.height || 0 } : null;
     s.items = Array.isArray(saved.items) ? normalizeItems(saved.items) : [];
     state.settings = s;
     state.pmaxNum = s.pmax ? parseMoney(s.pmax) : null;
@@ -401,6 +403,9 @@
       if (rec && rec.id !== TAB_ID && isLeaderFresh(rec)) state.isLeader = false;
     } else if (e.key === LS_STOP_ALARM) {
       if (alarm.active) stopAlarm();
+    } else if (e.key === LS_THEME) {
+      loadTheme();
+      applyTheme();
     }
   }
 
@@ -747,7 +752,7 @@
       const sh = readJSON(LS_SHARED, null);
       if (sh && sh.rev !== state.lastSharedRev) applyShared(sh, false);
     }
-    if (els) els.status.textContent = statusText();
+    tickStatusUI();
     // 只有主标签页跑自动轮询，其余标签页通过 localStorage 同步结果
     if (state.settings.enabled && state.isLeader && !state.checking && state.nextCheckAt && Date.now() >= state.nextCheckAt) {
       check();
@@ -891,114 +896,226 @@
 
   // ---------------------------------------------------------------- 面板
 
+  // ---------------------------------------------------------------- 界面（与 mesos 新上架监控同款视觉与交互）
+
   let els = null;
+  let fabEl = null;
+  let panelGeom = null;       // { left, top, width, height }；null = 默认右下角、自适应高度
+  let zoomRestore = null;     // 最大化前的 panelGeom
+  let themeColor = '#ffc65c';
+
+  const DEFAULT_THEME = '#ffc65c';
+  const THEME_PRESETS = [
+    { key: 'amber', name: '琥珀金（默认）', color: '#ffc65c' },
+    { key: 'sky', name: '天蓝', color: '#38bdf8' },
+    { key: 'green', name: '翠绿', color: '#34d399' },
+    { key: 'pink', name: '玫红', color: '#f472b6' },
+    { key: 'violet', name: '紫罗兰', color: '#a78bfa' },
+    { key: 'orange', name: '亮橙', color: '#fb923c' },
+  ];
+
+  const UI_ICONS = {
+    reset: '<path d="M3.2 8a4.8 4.8 0 1 0 1.5-3.5"/><path d="M3 2.8v2.6h2.6"/>',
+    history: '<path d="M3 8a5 5 0 1 0 1.5-3.6"/><path d="M3 2.9v2.6h2.6"/><path d="M8 5.2V8l1.9 1.1"/>',
+    trash: '<path d="M3 4.5h10"/><path d="M6.2 4.5V3.2h3.6v1.3"/><path d="M4.3 4.5l.6 7.2h6.2l.6-7.2"/><path d="M6.8 7v2.7M9.2 7v2.7"/>',
+    play: '<path d="M5 3.2v9.6l7.2-4.8z" fill="currentColor" stroke="none"/>',
+    pause: '<rect x="4.2" y="3.2" width="2.6" height="9.6" rx=".6" fill="currentColor" stroke="none"/><rect x="9.2" y="3.2" width="2.6" height="9.6" rx=".6" fill="currentColor" stroke="none"/>',
+    refresh: '<path d="M13 8a5 5 0 1 1-1.5-3.6"/><path d="M13 2.9v2.6h-2.6"/>',
+    bell: '<path d="M8 2.2a3.6 3.6 0 0 0-3.6 3.6c0 3-1.2 3.7-1.2 3.7h9.6s-1.2-.7-1.2-3.7A3.6 3.6 0 0 0 8 2.2Z"/><path d="M6.6 12.2a1.5 1.5 0 0 0 2.8 0"/>',
+    gear: '<path d="M6.8 1.5h2.4l.35 1.75c.36.13.7.31 1.02.52l1.66-.66 1.2 2.08-1.3 1.2c.04.38.04.75 0 1.12l1.3 1.2-1.2 2.08-1.66-.66c-.32.21-.66.39-1.02.52l-.35 1.75H6.8l-.35-1.75a4.9 4.9 0 0 1-1.02-.52l-1.66.66-1.2-2.08 1.3-1.2a5.3 5.3 0 0 1 0-1.12l-1.3-1.2 1.2-2.08 1.66.66c.32-.21.66-.39 1.02-.52L6.8 1.5Z"/><circle cx="8" cy="7.9" r="1.9"/>',
+    plus: '<path d="M8 3v10M3 8h10"/>',
+    save: '<path d="M3.2 8.4 6.4 11.6 12.8 5.2"/>',
+    x: '<path d="M4 4l8 8M12 4l-8 8"/>',
+    external: '<path d="M9 3h4v4"/><path d="M13 3 7.5 8.5"/><path d="M11.5 9.5V12a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V5.5a1 1 0 0 1 1-1h2.5"/>',
+    checkAll: '<rect x="2.5" y="2.5" width="11" height="11" rx="2"/><path d="M5.2 8.2 7.2 10.2 11 6.4"/>',
+  };
+
+  const SOUND_SVG = '<svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true"><path d="M2 5.8h2.4L7.6 3v10L4.4 10.2H2z" fill="currentColor"/><path class="mw-nm-snd-wave" d="M9.7 5.4c.8.8.8 4.4 0 5.2M11.5 3.8c1.9 1.9 1.9 6.5 0 8.4" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/><path class="mw-nm-snd-slash" d="M2.6 2.6l10.8 10.8" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>';
+
+  function icoSvg(name, size) {
+    const px = size || 14;
+    return '<svg class="mw-nm-ico" viewBox="0 0 16 16" width="' + px + '" height="' + px + '" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' + (UI_ICONS[name] || '') + '</svg>';
+  }
 
   const CSS = `
-#mdh-nm-panel, #mdh-nm-panel * { box-sizing: border-box; }
-#mdh-nm-panel {
-  position: fixed; z-index: 2147483000; right: 16px; bottom: 16px;
-  width: 372px; max-width: calc(100vw - 24px); max-height: min(78vh, 760px);
-  display: flex; flex-direction: column;
-  background: #0b1428; color: #e8eefa;
-  border: 1px solid rgba(38,56,90,.95); border-radius: 16px;
-  box-shadow: 0 18px 48px rgba(0,0,0,.55), inset 0 1px rgba(255,255,255,.04);
-  font: 13px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
-  overflow: hidden; text-align: left;
-}
-#mdh-nm-panel.is-min { width: auto; max-width: 300px; }
-#mdh-nm-panel.is-min .mdh-body, #mdh-nm-panel.is-min .mdh-foot { display: none; }
-#mdh-nm-panel.is-drag { user-select: none; }
-#mdh-nm-panel .mdh-head {
-  display: flex; align-items: center; gap: 8px; padding: 10px 10px 10px 12px;
-  background: linear-gradient(180deg, #101c36, #0c1730);
-  border-bottom: 1px solid rgba(38,56,90,.8);
-  cursor: grab; user-select: none; touch-action: none;
-}
-#mdh-nm-panel.is-drag .mdh-head { cursor: grabbing; }
-#mdh-nm-panel.is-min .mdh-head { border-bottom: 0; cursor: pointer; }
-#mdh-nm-panel .mdh-dot { width: 8px; height: 8px; border-radius: 50%; background: #3a4b6e; flex: 0 0 auto; }
-#mdh-nm-panel .mdh-dot.is-on { background: #4cde80; box-shadow: 0 0 8px rgba(76,222,128,.7); }
-#mdh-nm-panel .mdh-dot.is-warn { background: #ffb454; box-shadow: 0 0 8px rgba(255,180,84,.7); }
-#mdh-nm-panel .mdh-title { min-width: 0; flex: 1; display: flex; flex-direction: column; line-height: 1.25; }
-#mdh-nm-panel .mdh-title b { font-size: 13px; font-weight: 700; color: #e8eefa; white-space: nowrap; }
-#mdh-nm-panel .mdh-title span { font-size: 11px; color: #8090b2; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-#mdh-nm-panel .mdh-ico {
-  flex: 0 0 auto; width: 26px; height: 26px; padding: 0; margin: 0;
-  display: inline-flex; align-items: center; justify-content: center;
-  background: transparent; color: #a8b6d2; border: 1px solid rgba(38,56,90,.95); border-radius: 999px;
-  font: 12px/1 inherit; cursor: pointer;
-}
-#mdh-nm-panel .mdh-ico:hover { color: #ffc44a; border-color: rgba(255,196,74,.6); }
-#mdh-nm-panel .mdh-body { padding: 10px 12px; overflow: auto; flex: 1 1 auto; min-height: 0; }
-#mdh-nm-panel .mdh-status { font-size: 12px; color: #a8b6d2; }
-#mdh-nm-panel .mdh-status.is-err { color: #f87171; }
-#mdh-nm-panel .mdh-meta { font-size: 11px; color: #8090b2; margin-top: 3px; }
-#mdh-nm-panel .mdh-msg { font-size: 12px; color: #ffc44a; margin-top: 5px; word-break: break-word; }
-#mdh-nm-panel .mdh-cards { display: flex; flex-direction: column; gap: 8px; margin-top: 9px; }
-#mdh-nm-panel .mdh-card {
-  background: #0f1a33; border: 1px solid rgba(38,56,90,.9); border-radius: 12px;
-  padding: 9px 10px; cursor: pointer; transition: border-color .15s, background .15s;
-}
-#mdh-nm-panel .mdh-card:hover { border-color: rgba(255,196,74,.65); background: #12203d; }
-#mdh-nm-panel .mdh-card-top { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
-#mdh-nm-panel .mdh-price { font: 700 17px/1.2 SF Mono, Menlo, Consolas, ui-monospace, monospace; color: #ffc44a; }
-#mdh-nm-panel .mdh-tag { font-size: 11px; padding: 1px 6px; border-radius: 999px; border: 1px solid transparent; white-space: nowrap; }
-#mdh-nm-panel .mdh-tag.mdh-ok { color: #4cde80; background: rgba(76,222,128,.12); border-color: rgba(76,222,128,.35); }
-#mdh-nm-panel .mdh-tag.mdh-warn { color: #ffb454; background: rgba(255,180,84,.12); border-color: rgba(255,180,84,.35); }
-#mdh-nm-panel .mdh-tag.mdh-unk { color: #a8b6d2; background: rgba(168,182,210,.1); border-color: rgba(168,182,210,.3); }
-#mdh-nm-panel .mdh-ago { margin-left: auto; font-size: 11px; color: #8090b2; white-space: nowrap; }
-#mdh-nm-panel .mdh-card-mid { display: flex; align-items: baseline; gap: 8px; margin-top: 5px; flex-wrap: wrap; }
-#mdh-nm-panel .mdh-seller { font-weight: 700; color: #e8eefa; word-break: break-all; }
-#mdh-nm-panel .mdh-store { font-size: 12px; color: #a8b6d2; word-break: break-all; }
-#mdh-nm-panel .mdh-loc { font-size: 12px; color: #a8b6d2; margin-top: 2px; }
-#mdh-nm-panel .mdh-card-time { font-size: 11px; color: #8090b2; margin-top: 3px; }
-#mdh-nm-panel .mdh-empty { padding: 18px 6px 8px; text-align: center; font-size: 12px; color: #8090b2; }
-#mdh-nm-panel .mdh-foot {
-  display: flex; gap: 6px; padding: 9px 10px; flex-wrap: wrap;
-  border-top: 1px solid rgba(38,56,90,.8); background: rgba(9,16,33,.6);
-}
-#mdh-nm-panel .mdh-btn {
-  flex: 1 1 auto; padding: 7px 8px; border-radius: 10px; border: 1px solid rgba(38,56,90,.95);
-  background: #0f1a33; color: #e8eefa; font: 12px/1.2 inherit; cursor: pointer; white-space: nowrap;
-}
-#mdh-nm-panel .mdh-btn:hover { border-color: rgba(255,196,74,.6); color: #ffc44a; }
-#mdh-nm-panel .mdh-btn:disabled { opacity: .55; cursor: default; }
-#mdh-nm-panel .mdh-btn.mdh-primary { background: #ffc44a; color: #08101e; border-color: transparent; font-weight: 700; }
-#mdh-nm-panel .mdh-btn.mdh-primary:hover { filter: brightness(1.06); color: #08101e; }
-#mdh-nm-panel .mdh-hist-head { display: flex; align-items: center; gap: 8px; font-size: 12px; color: #a8b6d2; }
-#mdh-nm-panel .mdh-hist-head .mdh-btn { flex: 0 0 auto; padding: 4px 8px; }
-#mdh-nm-panel .mdh-row { display: flex; flex-direction: column; gap: 4px; margin-bottom: 10px; }
-#mdh-nm-panel .mdh-label { font-size: 12px; color: #cbd6ea; }
-#mdh-nm-panel .mdh-hint { font-size: 11px; color: #8090b2; }
-#mdh-nm-panel .mdh-field {
-  width: 100%; background: #081226; border: 1px solid rgba(38,56,90,.95); color: #e8eefa;
-  border-radius: 8px; padding: 6px 8px; font: 13px/1.3 inherit; outline: none;
-}
-#mdh-nm-panel .mdh-field:focus { border-color: #ffc44a; }
-#mdh-nm-panel .mdh-check { display: flex; align-items: center; gap: 6px; font-size: 12px; color: #cbd6ea; margin-bottom: 8px; cursor: pointer; }
-#mdh-nm-panel .mdh-set-foot { display: flex; gap: 6px; margin-top: 4px; }
-#mdh-nm-panel .mdh-set-msg { font-size: 12px; color: #f87171; min-height: 16px; margin-top: 4px; }
-#mdh-nm-panel .mdh-items { display: flex; flex-direction: column; gap: 6px; }
-#mdh-nm-panel .mdh-item {
-  display: flex; align-items: center; gap: 6px; background: #0f1a33;
-  border: 1px solid rgba(38,56,90,.9); border-radius: 10px; padding: 5px 7px;
-}
-#mdh-nm-panel .mdh-item-main { min-width: 0; flex: 1; display: flex; flex-direction: column; line-height: 1.25; }
-#mdh-nm-panel .mdh-item-name { font-size: 12px; color: #e8eefa; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-#mdh-nm-panel .mdh-item-sub { font-size: 11px; color: #8090b2; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-#mdh-nm-panel .mdh-item-pmax { width: 88px; flex: 0 0 auto; padding: 4px 6px; font-size: 12px; }
-#mdh-nm-panel .mdh-item-x {
-  flex: 0 0 auto; width: 22px; height: 22px; padding: 0; display: inline-flex; align-items: center; justify-content: center;
-  border-radius: 999px; border: 1px solid rgba(38,56,90,.95); background: transparent; color: #8090b2; font: 13px/1 inherit; cursor: pointer;
-}
-#mdh-nm-panel .mdh-item-x:hover { color: #f87171; border-color: rgba(248,113,113,.6); }
-#mdh-nm-panel .mdh-add { display: flex; gap: 6px; }
-#mdh-nm-panel .mdh-add .mdh-field { flex: 1; min-width: 0; }
-#mdh-nm-panel .mdh-add .mdh-btn { flex: 0 0 auto; padding: 6px 12px; }
-#mdh-nm-panel .mdh-card-item { font-size: 11px; color: #ffc44a; margin-top: 4px; word-break: break-all; }
+:root{--mw-nm-acc:#ffc65c;--mw-nm-acc-rgb:255,198,92;--mw-nm-acc-ink:rgb(255,233,193);--mw-nm-acc-ink-rgb:255,233,193;--mw-nm-acc-on:#14100a;--mw-nm-acc-hi:rgb(255,211,128);--mw-nm-bg-rgb:65,58,45}
+#mdh-nm-panel,#mdh-nm-fab{font-family:-apple-system,BlinkMacSystemFont,"SF Pro Text","SF Pro Display","PingFang SC","Helvetica Neue",Arial,sans-serif;-webkit-font-smoothing:antialiased;letter-spacing:0;text-align:left}
+#mdh-nm-panel *,#mdh-nm-fab *{box-sizing:border-box}
+#mdh-nm-panel ::-webkit-scrollbar{width:9px;height:9px}
+#mdh-nm-panel ::-webkit-scrollbar-track{background:transparent}
+#mdh-nm-panel ::-webkit-scrollbar-thumb{background:rgba(255,255,255,.2);border-radius:5px;border:2px solid transparent;background-clip:content-box}
+#mdh-nm-panel ::-webkit-scrollbar-thumb:hover{background:rgba(255,255,255,.34);background-clip:content-box;border:2px solid transparent}
+#mdh-nm-panel{position:fixed;right:16px;bottom:16px;z-index:99999;box-sizing:border-box;display:flex;flex-direction:column;width:760px;height:min(560px,calc(100vh - 24px));max-width:calc(100vw - 12px);max-height:calc(100vh - 12px);overflow:hidden;border-radius:12px;color:#f5f5f7;background:rgb(var(--mw-nm-bg-rgb));border:1px solid rgba(var(--mw-nm-acc-rgb),.42);box-shadow:0 0 0 .5px rgba(0,0,0,.55),0 24px 56px rgba(0,0,0,.52),0 6px 18px rgba(0,0,0,.32),inset 0 1px 0 rgba(255,255,255,.1);font-size:13px;line-height:1.5}
+#mdh-nm-panel[data-min="1"]{display:none!important}
+#mdh-nm-panel[data-closed="1"]{display:none!important}
+#mdh-nm-panel.mw-nm-dragging{user-select:none;-webkit-user-select:none}
+#mdh-nm-panel .mw-nm-head{position:relative;display:flex;align-items:center;gap:8px;flex:0 0 auto;height:40px;padding:0 12px;margin-bottom:0;border-bottom:1px solid rgba(0,0,0,.35);box-shadow:inset 0 -1px 0 rgba(255,255,255,.07);background:linear-gradient(180deg,rgba(255,255,255,.085),rgba(255,255,255,.025));cursor:move;user-select:none;-webkit-user-select:none;touch-action:none}
+#mdh-nm-panel .mw-nm-lights{display:flex;align-items:center;gap:8px;flex:0 0 auto;position:relative;z-index:2}
+#mdh-nm-panel .mw-nm-light{appearance:none;-webkit-appearance:none;display:flex;align-items:center;justify-content:center;width:12px;height:12px;flex:0 0 12px;padding:0;border:0;border-radius:50%;font:700 9px/1 -apple-system,BlinkMacSystemFont,sans-serif;color:rgba(0,0,0,0);cursor:pointer;box-shadow:inset 0 0 0 .5px rgba(0,0,0,.28),inset 0 1px .5px rgba(255,255,255,.22)}
+#mdh-nm-panel button.mw-nm-light:hover{filter:brightness(1.08)}
+#mdh-nm-panel button.mw-nm-light:active{filter:brightness(.88)}
+#mdh-nm-panel .mw-nm-lights:hover .mw-nm-close::after{content:"×";color:rgba(90,20,16,.85)}
+#mdh-nm-panel .mw-nm-lights:hover .mw-nm-min::after{content:"−";color:rgba(110,70,0,.85)}
+#mdh-nm-panel .mw-nm-lights:hover .mw-nm-zoom::after{content:"+";color:rgba(10,80,20,.85)}
+#mdh-nm-panel .mw-nm-close{background:#ff5f57}
+#mdh-nm-panel .mw-nm-min{background:#febc2e}
+#mdh-nm-panel .mw-nm-zoom{background:#28c840}
+#mdh-nm-panel .mw-nm-title{position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);max-width:calc(100% - 236px);overflow:hidden;text-overflow:ellipsis;font-weight:600;font-size:13px;letter-spacing:-.01em;color:rgba(255,255,255,.92);white-space:nowrap;pointer-events:none}
+#mdh-nm-panel .mw-nm-led{background:#6e6e73;cursor:default;flex:0 0 12px;margin-left:auto}
+#mdh-nm-panel[data-on="1"] .mw-nm-led{background:#28c840;box-shadow:inset 0 0 0 .5px rgba(0,0,0,.28),inset 0 1px .5px rgba(255,255,255,.22),0 0 0 2px rgba(40,200,64,.2)}
+#mdh-nm-panel[data-on="1"][data-err="1"] .mw-nm-led{background:#ff9f0a;box-shadow:inset 0 0 0 .5px rgba(0,0,0,.28),inset 0 1px .5px rgba(255,255,255,.22),0 0 0 2px rgba(255,159,10,.22)}
+#mdh-nm-panel .mw-nm-sub{position:relative;z-index:2;margin-left:0;font-size:11px;font-weight:600;color:rgba(255,255,255,.6);background:rgba(255,255,255,.09);border:1px solid rgba(255,255,255,.07);border-radius:5px;padding:1px 6px;font-variant-numeric:tabular-nums;line-height:1.5}
+#mdh-nm-panel .mw-nm-theme-btn{appearance:none;-webkit-appearance:none;position:relative;z-index:2;display:inline-flex;align-items:center;justify-content:center;gap:0;width:24px;height:22px;padding:0;border:1px solid rgba(255,255,255,.07);border-radius:5px;background:rgba(255,255,255,.09);color:rgba(255,255,255,.78);font:600 11px/1 -apple-system,BlinkMacSystemFont,sans-serif;cursor:pointer;white-space:nowrap}
+#mdh-nm-panel .mw-nm-theme-btn:hover{background:rgba(255,255,255,.15);color:#fff}
+#mdh-nm-panel .mw-nm-theme-dot{display:inline-block;width:11px;height:11px;border-radius:50%;background:var(--mw-nm-acc);box-shadow:inset 0 0 0 .5px rgba(0,0,0,.3),0 0 0 1px rgba(255,255,255,.1)}
+#mdh-nm-panel .mw-nm-snd{appearance:none;-webkit-appearance:none;position:relative;z-index:2;display:inline-flex;align-items:center;justify-content:center;width:24px;height:22px;padding:0;border:1px solid rgba(255,255,255,.07);border-radius:5px;background:rgba(255,255,255,.09);color:rgba(255,255,255,.78);cursor:pointer}
+#mdh-nm-panel .mw-nm-snd:hover{background:rgba(255,255,255,.15);color:#fff}
+#mdh-nm-panel .mw-nm-snd svg{display:block}
+#mdh-nm-panel .mw-nm-snd .mw-nm-snd-slash{display:none}
+#mdh-nm-panel .mw-nm-snd.off{color:rgba(255,255,255,.4)}
+#mdh-nm-panel .mw-nm-snd.off .mw-nm-snd-wave{display:none}
+#mdh-nm-panel .mw-nm-snd.off .mw-nm-snd-slash{display:inline}
+#mdh-nm-panel .mw-nm-snd.ringing{color:var(--mw-nm-acc-ink);border-color:rgba(var(--mw-nm-acc-rgb),.75);background:rgba(var(--mw-nm-acc-rgb),.2);animation:mw-nm-ring-pulse .9s ease-in-out infinite}
+@keyframes mw-nm-ring-pulse{0%,100%{box-shadow:0 0 0 0 rgba(var(--mw-nm-acc-rgb),.55)}50%{box-shadow:0 0 0 5px rgba(var(--mw-nm-acc-rgb),0)}}
+#mdh-nm-panel .mw-nm-theme-pop{position:absolute;top:44px;right:10px;z-index:30;width:236px;padding:12px 12px 10px;border-radius:10px;background:rgb(var(--mw-nm-bg-rgb));border:1px solid rgba(255,255,255,.14);box-shadow:0 0 0 .5px rgba(0,0,0,.5),0 16px 40px rgba(0,0,0,.5),inset 0 1px 0 rgba(255,255,255,.08)}
+#mdh-nm-panel .mw-nm-theme-pop[hidden]{display:none!important}
+#mdh-nm-panel .mw-nm-theme-tt{display:flex;align-items:baseline;justify-content:space-between;gap:8px;margin-bottom:10px;font-size:12.5px;font-weight:600;color:rgba(255,255,255,.92)}
+#mdh-nm-panel .mw-nm-theme-tt em{font-style:normal;font-weight:400;font-size:10.5px;color:rgba(235,235,245,.5)}
+#mdh-nm-panel .mw-nm-swatches{display:grid;grid-template-columns:repeat(6,1fr);gap:8px;margin-bottom:11px;justify-items:center}
+#mdh-nm-panel .mw-nm-swatch{appearance:none;-webkit-appearance:none;width:26px;height:26px;min-width:0;padding:0;border-radius:50%;border:0;cursor:pointer;box-shadow:inset 0 0 0 1px rgba(255,255,255,.24),0 1px 2px rgba(0,0,0,.35)}
+#mdh-nm-panel .mw-nm-swatch:hover{filter:brightness(1.12)}
+#mdh-nm-panel .mw-nm-swatch.on{box-shadow:0 0 0 2px rgb(var(--mw-nm-bg-rgb)),0 0 0 4px #fff,inset 0 0 0 1px rgba(255,255,255,.24)}
+#mdh-nm-panel .mw-nm-theme-custom{display:flex;align-items:center;justify-content:space-between;gap:8px;padding-top:9px;border-top:1px solid rgba(255,255,255,.08)}
+#mdh-nm-panel .mw-nm-theme-custom label{display:flex;align-items:center;gap:6px;font-size:11.5px;color:rgba(235,235,245,.7);cursor:pointer}
+#mdh-nm-panel .mw-nm-theme-custom input[type="color"]{appearance:none;-webkit-appearance:none;width:28px;height:22px;padding:0;border:1px solid rgba(255,255,255,.2);border-radius:5px;background:transparent;cursor:pointer}
+#mdh-nm-panel .mw-nm-theme-custom input[type="color"]::-webkit-color-swatch-wrapper{padding:0}
+#mdh-nm-panel .mw-nm-theme-custom input[type="color"]::-webkit-color-swatch{border:0;border-radius:4px}
+#mdh-nm-panel .mw-nm-theme-custom button{appearance:none;-webkit-appearance:none;height:22px;border:1px solid rgba(255,255,255,.14);background:rgba(255,255,255,.1);color:rgba(255,255,255,.86);font:500 11px/1 -apple-system,BlinkMacSystemFont,sans-serif;padding:0 8px;border-radius:5px;cursor:pointer;display:inline-flex;align-items:center;justify-content:center}
+#mdh-nm-panel .mw-nm-body{flex:1 1 auto;min-height:0;overflow:auto;padding:12px 14px 12px;display:flex;flex-direction:column;gap:10px}
+#mdh-nm-panel:not([data-geom]) .mw-nm-body{min-height:220px}
+#mdh-nm-panel .mw-nm-msg{font-size:12.5px;line-height:1.55;color:rgba(235,235,245,.82);background:rgba(255,255,255,.05);border:1px solid rgba(255,255,255,.07);border-left:3px solid rgba(var(--mw-nm-acc-rgb),.6);border-radius:8px;padding:8px 10px;max-height:132px;overflow:auto;word-break:break-word}
+#mdh-nm-panel .mw-nm-msg:empty{display:none}
+#mdh-nm-panel .mw-nm-btns{display:flex;align-items:center;gap:8px;flex-wrap:wrap;flex:0 0 auto;padding:10px 14px 12px;border-top:1px solid rgba(255,255,255,.08);background:linear-gradient(180deg,rgba(255,255,255,.025),rgba(0,0,0,.06))}
+#mdh-nm-panel .mw-nm-btn{appearance:none;-webkit-appearance:none;display:inline-flex;align-items:center;justify-content:center;height:28px;border:1px solid rgba(255,255,255,.13);background:rgba(255,255,255,.1);box-shadow:0 1px 1px rgba(0,0,0,.18),inset 0 1px 0 rgba(255,255,255,.08);color:rgba(255,255,255,.92);font:500 13px/1 -apple-system,BlinkMacSystemFont,"SF Pro Text","PingFang SC",sans-serif;padding:0 12px;border-radius:6px;cursor:pointer;white-space:nowrap;text-decoration:none}
+#mdh-nm-panel .mw-nm-btn:hover{background:rgba(255,255,255,.15)}
+#mdh-nm-panel .mw-nm-btn:active{background:rgba(255,255,255,.07)}
+#mdh-nm-panel .mw-nm-btn:disabled{opacity:.45;cursor:default}
+#mdh-nm-panel .mw-nm-sr{position:absolute!important;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap;border:0}
+#mdh-nm-panel .mw-nm-ico,#mdh-nm-fab .mw-nm-ico{display:block;flex:0 0 auto;pointer-events:none}
+#mdh-nm-panel .mw-nm-btn.mw-nm-icobtn{width:30px;height:28px;padding:0;flex:0 0 auto}
+#mdh-nm-panel .mw-nm-btn.primary{background:linear-gradient(180deg,var(--mw-nm-acc-hi),var(--mw-nm-acc));color:var(--mw-nm-acc-on);border-color:rgba(var(--mw-nm-acc-rgb),.6);font-weight:600;box-shadow:0 1px 2px rgba(0,0,0,.22),inset 0 1px 0 rgba(255,255,255,.22)}
+#mdh-nm-panel .mw-nm-btn.primary:hover{filter:brightness(1.06);background:linear-gradient(180deg,var(--mw-nm-acc-hi),var(--mw-nm-acc))}
+#mdh-nm-panel .mw-nm-btn.stop{background:rgba(255,69,58,.16);color:#ff6961;border-color:rgba(255,69,58,.38);box-shadow:none}
+#mdh-nm-panel .mw-nm-btn.stop:hover{background:rgba(255,69,58,.24)}
+#mdh-nm-panel .mw-nm-btns .mw-nm-btn.primary,#mdh-nm-panel .mw-nm-btns .mw-nm-btn.stop{flex:0 0 auto;min-width:0;width:34px;padding:0;margin-right:auto}
+#mdh-nm-panel .mw-nm-set{position:absolute;left:0;right:0;top:40px;bottom:0;z-index:18;display:flex;flex-direction:column;background:rgb(var(--mw-nm-bg-rgb));border-radius:0 0 12px 12px}
+#mdh-nm-panel .mw-nm-set[hidden]{display:none!important}
+#mdh-nm-panel .mw-nm-set-head{display:flex;align-items:center;gap:8px;flex:0 0 auto;padding:12px 16px 9px}
+#mdh-nm-panel .mw-nm-set-head > b{font-size:14px;font-weight:600;letter-spacing:-.01em;color:#fff}
+#mdh-nm-panel .mw-nm-set-head > em{font-style:normal;font-size:11px;color:rgba(235,235,245,.48)}
+#mdh-nm-panel .mw-nm-set-x{appearance:none;-webkit-appearance:none;margin-left:auto;display:inline-flex;align-items:center;justify-content:center;width:24px;height:24px;padding:0;border:0;border-radius:50%;background:rgba(255,255,255,.12);color:rgba(255,255,255,.82);font:500 16px/1 -apple-system,BlinkMacSystemFont,sans-serif;cursor:pointer}
+#mdh-nm-panel .mw-nm-set-x:hover{background:rgba(255,255,255,.2);color:#fff}
+#mdh-nm-panel .mw-nm-set-scroll{flex:1 1 auto;min-height:0;overflow:auto;padding:2px 16px 14px}
+#mdh-nm-panel .mw-nm-set-grid{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.25fr);gap:12px;align-items:start}
+#mdh-nm-panel[data-cols="1"] .mw-nm-set-grid{grid-template-columns:minmax(0,1fr)}
+#mdh-nm-panel .mw-nm-set-left,#mdh-nm-panel .mw-nm-set-right{display:flex;flex-direction:column;gap:12px;min-width:0}
+#mdh-nm-panel .mw-nm-set-card{padding:10px 12px 11px;border-radius:10px;background:rgba(255,255,255,.05);border:1px solid rgba(255,255,255,.07);min-width:0}
+#mdh-nm-panel .mw-nm-set-tt{display:flex;align-items:center;justify-content:space-between;gap:8px;margin:0 0 8px;font-size:11.5px;font-weight:600;letter-spacing:.01em;color:rgba(235,235,245,.58)}
+#mdh-nm-panel .mw-nm-grid{display:grid;grid-template-columns:82px minmax(0,1fr);row-gap:0;column-gap:10px;padding:2px 10px;background:transparent;font-size:12.5px}
+#mdh-nm-panel .mw-nm-grid > *{min-height:27px;display:flex;align-items:center;box-shadow:inset 0 -1px 0 rgba(255,255,255,.06)}
+#mdh-nm-panel .mw-nm-grid > :nth-last-child(-n+2){box-shadow:none}
+#mdh-nm-panel .mw-nm-grid span{color:rgba(235,235,245,.56);font-size:12.5px}
+#mdh-nm-panel .mw-nm-grid b{font-weight:500;color:rgba(255,255,255,.92);min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#mdh-nm-panel .mw-nm-ok-text{color:#30d158!important}
+#mdh-nm-panel .mw-nm-bad-text{color:#ff453a!important}
+#mdh-nm-panel .mw-nm-set-row{display:flex;align-items:center;justify-content:space-between;gap:10px;min-height:34px;box-shadow:inset 0 -1px 0 rgba(255,255,255,.06)}
+#mdh-nm-panel .mw-nm-set-row:last-of-type{box-shadow:none}
+#mdh-nm-panel .mw-nm-set-row > span{font-size:12.5px;color:rgba(235,235,245,.64)}
+#mdh-nm-panel .mw-nm-int{display:inline-flex;align-items:center;gap:5px}
+#mdh-nm-panel .mw-nm-int input{width:86px;height:26px;padding:0 8px;border-radius:6px;border:1px solid rgba(255,255,255,.12);background:rgba(0,0,0,.22);box-shadow:inset 0 1px 2px rgba(0,0,0,.22);color:#f5f5f7;font:600 12.5px/1 -apple-system,BlinkMacSystemFont,"PingFang SC",sans-serif;text-align:right;outline:none}
+#mdh-nm-panel .mw-nm-int input:focus{border-color:rgba(var(--mw-nm-acc-rgb),.8);box-shadow:0 0 0 3px rgba(var(--mw-nm-acc-rgb),.28)}
+#mdh-nm-panel .mw-nm-int i{font-style:normal;color:rgba(235,235,245,.55);font-weight:500;font-size:11.5px}
+#mdh-nm-panel input[type="checkbox"]{width:14px;height:14px;margin:0;accent-color:var(--mw-nm-acc);cursor:pointer}
+#mdh-nm-panel .mw-nm-set-tip{margin-top:8px;font-size:10.5px;line-height:1.5;color:rgba(235,235,245,.42)}
+#mdh-nm-panel .mw-nm-set-foot{display:flex;align-items:center;justify-content:flex-end;gap:10px;flex:0 0 auto;padding:10px 16px 14px;border-top:1px solid rgba(255,255,255,.08);background:rgb(var(--mw-nm-bg-rgb))}
+#mdh-nm-panel .mw-nm-set-hint{margin-right:auto;font-size:11px;color:rgba(235,235,245,.42);min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#mdh-nm-panel [data-el="setMsg"]:not(:empty){color:#ff6961}
+#mdh-nm-panel [data-el="setMsg"]:empty::before{content:"改好后点右下角 ✓ 或按 Esc 保存（Esc 保存并收起）";color:rgba(235,235,245,.42)}
+#mdh-nm-panel .mw-nm-set-foot .mw-nm-btn.primary{flex:0 0 auto;min-width:0;width:32px;height:30px;padding:0}
+#mdh-nm-panel .mw-nm-tabs-head{display:flex;align-items:center;justify-content:space-between;gap:6px;margin:0 0 8px;padding:0 2px;color:rgba(235,235,245,.52);font-size:11.5px;font-weight:600}
+#mdh-nm-panel .mw-nm-tabs{display:flex;flex-direction:column;gap:5px}
+#mdh-nm-panel .mw-nm-perrow{padding:6px 8px;border-radius:8px;border:1px solid rgba(255,255,255,.07);background:rgba(255,255,255,.05);font-size:12.5px;line-height:1.35;color:#f5f5f7}
+#mdh-nm-panel .mw-nm-perrow:hover{background:rgba(255,255,255,.075);border-color:rgba(255,255,255,.12)}
+#mdh-nm-panel .mw-nm-tabrow{background:rgba(var(--mw-nm-acc-rgb),.06);border-color:rgba(var(--mw-nm-acc-rgb),.2)}
+#mdh-nm-panel .mw-nm-tabmain{display:flex;align-items:center;gap:6px;width:100%;min-width:0}
+#mdh-nm-panel .mw-nm-pername{flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#mdh-nm-panel .mw-nm-tabid{font-size:10.5px;color:rgba(235,235,245,.42);flex:0 0 auto}
+#mdh-nm-panel .mw-nm-tabcur{font-style:normal;font-size:10px;font-weight:600;color:var(--mw-nm-acc);background:rgba(var(--mw-nm-acc-rgb),.14);border:1px solid rgba(var(--mw-nm-acc-rgb),.3);border-radius:5px;padding:0 5px;flex:0 0 auto}
+#mdh-nm-panel .mw-nm-itemfilter{display:flex;align-items:center;gap:6px;min-width:0;margin-top:5px;padding-left:2px}
+#mdh-nm-panel .mw-nm-itemfilter i{font-style:normal;color:rgba(235,235,245,.5);flex:0 0 auto;font-size:10.5px;line-height:1}
+#mdh-nm-panel .mw-nm-itemfilter input{flex:1 1 auto;width:0;min-width:0;max-width:180px;height:22px;padding:0 6px;border-radius:5px;border:1px solid rgba(255,255,255,.1);background:rgba(0,0,0,.22);color:#f5f5f7;font:600 11px/1 -apple-system,BlinkMacSystemFont,sans-serif;text-align:right;outline:none;box-shadow:inset 0 1px 1px rgba(0,0,0,.16)}
+#mdh-nm-panel .mw-nm-itemfilter input::placeholder{color:rgba(235,235,245,.3);font-weight:400}
+#mdh-nm-panel .mw-nm-itemfilter input.own{border-color:rgba(var(--mw-nm-acc-rgb),.55);background:rgba(var(--mw-nm-acc-rgb),.13);color:var(--mw-nm-acc-ink);box-shadow:none}
+#mdh-nm-panel .mw-nm-itemfilter input:focus{border-color:rgba(var(--mw-nm-acc-rgb),.85);box-shadow:0 0 0 2.5px rgba(var(--mw-nm-acc-rgb),.28)}
+#mdh-nm-panel .mw-nm-rm{appearance:none;-webkit-appearance:none;display:flex;align-items:center;justify-content:center;width:18px;height:18px;border:0;background:transparent;color:rgba(235,235,245,.48);font:500 14px/1 -apple-system,BlinkMacSystemFont,sans-serif;cursor:pointer;padding:0;border-radius:50%;flex:0 0 auto}
+#mdh-nm-panel .mw-nm-rm:hover{color:#fff;background:rgba(255,255,255,.16)}
+#mdh-nm-panel .mw-nm-add{display:flex;gap:6px;margin:0 0 6px}
+#mdh-nm-panel .mw-nm-add input{flex:1 1 auto;min-width:0;height:28px;padding:0 9px;border-radius:6px;border:1px solid rgba(255,255,255,.12);background:rgba(0,0,0,.22);box-shadow:inset 0 1px 2px rgba(0,0,0,.22);color:#f5f5f7;font:400 12.5px/1 -apple-system,BlinkMacSystemFont,"PingFang SC",sans-serif;outline:none}
+#mdh-nm-panel .mw-nm-add input::placeholder{color:rgba(235,235,245,.38)}
+#mdh-nm-panel .mw-nm-add input:focus{border-color:rgba(var(--mw-nm-acc-rgb),.8);box-shadow:0 0 0 3px rgba(var(--mw-nm-acc-rgb),.28)}
+#mdh-nm-panel .mw-nm-add .mw-nm-btn{width:30px;height:28px;padding:0;flex:0 0 auto}
+#mdh-nm-panel .mw-nm-locs{margin:0}
+#mdh-nm-panel .mw-nm-locs[hidden]{display:none!important}
+#mdh-nm-panel .mw-nm-locs-head{display:flex;align-items:center;justify-content:space-between;gap:8px;margin:0 0 7px;padding:0 2px;color:rgba(235,235,245,.52);font-size:11.5px;font-weight:600}
+#mdh-nm-panel .mw-nm-locs-head b{font-weight:600;color:rgba(235,235,245,.52)}
+#mdh-nm-panel .mw-nm-locs-head button{appearance:none;-webkit-appearance:none;display:inline-flex;align-items:center;justify-content:center;width:24px;height:22px;border:1px solid rgba(255,255,255,.13);background:rgba(255,255,255,.1);color:rgba(255,255,255,.84);font:500 11px/1 -apple-system,sans-serif;padding:0;border-radius:5px;cursor:pointer}
+#mdh-nm-panel .mw-nm-locs-head button:hover{background:rgba(255,255,255,.16);color:#fff}
+#mdh-nm-panel .mw-nm-locs-list{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,340px),1fr));gap:8px;align-items:start}
+#mdh-nm-panel .mw-nm-feed-empty{display:flex;align-items:center;justify-content:center;min-height:110px;padding:16px 14px;border:1px dashed rgba(255,255,255,.14);border-radius:10px;background:rgba(255,255,255,.03);color:rgba(235,235,245,.56);font-size:12.5px;line-height:1.6;text-align:center}
+#mdh-nm-panel .mw-nm-feed-empty[hidden]{display:none!important}
+#mdh-nm-panel .mw-nm-loccard-wrap{display:flex;flex-direction:column;gap:4px;min-width:0}
+#mdh-nm-panel .mw-nm-loccard{appearance:none;-webkit-appearance:none;display:flex;align-items:center;gap:9px;width:100%;padding:7px;border-radius:8px;border:1px solid rgba(255,255,255,.08);background:rgba(255,255,255,.05);color:#f5f5f7;font:inherit;text-align:left;cursor:pointer}
+#mdh-nm-panel .mw-nm-loccard:hover{border-color:rgba(var(--mw-nm-acc-rgb),.55);background:rgba(var(--mw-nm-acc-rgb),.08)}
+#mdh-nm-panel .mw-nm-locinfo{display:flex;flex-direction:column;justify-content:center;gap:2px;min-width:0;flex:1 1 auto}
+#mdh-nm-panel .mw-nm-locseller{font-weight:600;font-size:12.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:#fff}
+#mdh-nm-panel .mw-nm-locitem{font-size:11.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:var(--mw-nm-acc-ink);font-weight:600}
+#mdh-nm-panel .mw-nm-locwhere{font-size:11.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:rgba(235,235,245,.62)}
+#mdh-nm-panel .mw-nm-marks{display:flex;align-items:center;flex-wrap:wrap;gap:4px;min-width:0;padding:0 2px}
+#mdh-nm-panel .mw-nm-markbtn{appearance:none;-webkit-appearance:none;display:inline-flex;align-items:center;justify-content:center;height:21px;padding:0 8px;border-radius:5px;border:1px solid rgba(255,255,255,.14);background:rgba(255,255,255,.09);color:rgba(255,255,255,.88);font:600 10.5px/1 -apple-system,BlinkMacSystemFont,"PingFang SC",sans-serif;cursor:pointer;white-space:nowrap;text-decoration:none}
+#mdh-nm-panel .mw-nm-markbtn:hover{background:rgba(255,255,255,.16);color:#fff;text-decoration:none}
+#mdh-nm-panel .mw-nm-markbtn.ghost{background:transparent;border-color:rgba(255,255,255,.12);color:rgba(235,235,245,.62)}
+#mdh-nm-panel .mw-nm-mark-lbl{font-size:10.5px;color:rgba(235,235,245,.5);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0;margin-left:auto}
+
+/* mxddfh 特有的小部件（配色变量全部跟 mesos 主题走） */
+#mdh-nm-panel .mdh-statusbar{display:flex;flex-direction:column;gap:2px;padding:0 2px;font-size:11.5px;line-height:1.45;min-width:0}
+#mdh-nm-panel .mdh-statusbar [data-el="status"]{color:rgba(235,235,245,.78);font-weight:500}
+#mdh-nm-panel .mdh-statusbar [data-el="status"].is-err{color:#ff9f0a}
+#mdh-nm-panel .mdh-statusbar [data-el="meta"]{color:rgba(235,235,245,.5);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#mdh-nm-panel .mdh-thumb{position:relative;width:68px;height:68px;flex:0 0 68px;border-radius:7px;background:rgba(var(--mw-nm-acc-rgb),.12);border:1px solid rgba(var(--mw-nm-acc-rgb),.2);display:flex;align-items:center;justify-content:center;overflow:hidden}
+#mdh-nm-panel .mdh-thumb img{width:46px;height:46px;object-fit:contain;image-rendering:pixelated;position:relative;z-index:1}
+#mdh-nm-panel .mdh-thumb-fb{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;font-size:26px;opacity:.75}
+#mdh-nm-panel .mdh-l1{display:flex;align-items:center;gap:6px;min-width:0}
+#mdh-nm-panel .mdh-l1 .mw-nm-locseller{min-width:0;flex:0 1 auto}
+#mdh-nm-panel .mdh-tag{display:inline-flex;align-items:center;height:17px;padding:0 5px;border-radius:4px;font-size:10px;font-weight:600;flex:0 0 auto;white-space:nowrap}
+#mdh-nm-panel .mdh-tag.mdh-ok{color:#6fe39a;background:rgba(48,209,88,.13);border:1px solid rgba(48,209,88,.32)}
+#mdh-nm-panel .mdh-tag.mdh-warn{color:#ffcf70;background:rgba(255,159,10,.12);border:1px solid rgba(255,159,10,.3)}
+#mdh-nm-panel .mdh-tag.mdh-unk{color:rgba(235,235,245,.6);background:rgba(255,255,255,.07);border:1px solid rgba(255,255,255,.12)}
+#mdh-nm-panel .mdh-price-inline{font-weight:700;color:var(--mw-nm-acc-ink)}
+#mdh-nm-panel .mdh-l4{font-size:10.5px;color:rgba(235,235,245,.45);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+#mdh-nm-panel .mdh-hist-list{display:flex;flex-direction:column;gap:8px}
+#mdh-nm-fab{position:fixed;right:16px;bottom:16px;z-index:99999;display:flex;align-items:center;gap:7px;height:34px;padding:0 12px;border-radius:999px;border:1px solid rgba(var(--mw-nm-acc-rgb),.42);background:rgb(var(--mw-nm-bg-rgb));color:#f5f5f7;font:600 12px/1 -apple-system,BlinkMacSystemFont,"PingFang SC",sans-serif;cursor:pointer;box-shadow:0 10px 28px rgba(0,0,0,.45),inset 0 1px 0 rgba(255,255,255,.1)}
+#mdh-nm-fab[hidden]{display:none!important}
+#mdh-nm-fab[data-on="1"]{border-color:rgba(48,209,88,.4)}
+#mdh-nm-fab .mw-nm-fab-ico{font-size:13px;line-height:1}
+#mdh-nm-fab .mw-nm-fab-badge{font-style:normal;font-weight:700;font-size:11px;line-height:1;background:var(--mw-nm-acc);color:var(--mw-nm-acc-on);border-radius:999px;padding:2px 6px}
+#mdh-nm-fab .mw-nm-fab-badge[hidden]{display:none!important}
+#mdh-nm-panel .mw-nm-resize{position:absolute;right:0;bottom:0;width:22px;height:22px;z-index:25;cursor:nwse-resize;touch-action:none}
+#mdh-nm-panel .mw-nm-resize::before,#mdh-nm-panel .mw-nm-resize::after{content:"";position:absolute;right:6px;bottom:6px;border-right:1.5px solid rgba(255,255,255,.36);border-bottom:1.5px solid rgba(255,255,255,.36);border-radius:0 0 2px 0}
+#mdh-nm-panel .mw-nm-resize::before{width:10px;height:10px}
+#mdh-nm-panel .mw-nm-resize::after{width:4px;height:4px}
 @keyframes mdh-flash {
   0%, 100% { box-shadow: inset 0 0 0 2px transparent; }
-  20%, 60% { box-shadow: inset 0 0 0 2px #ffc44a; background: rgba(255,196,74,.08); border-radius: 8px; }
+  20%, 60% { box-shadow: inset 0 0 0 2px var(--mw-nm-acc, #ffc65c); background: rgba(var(--mw-nm-acc-rgb, 255,198,92), .1); border-radius: 8px; }
 }
 .mdh-flash { animation: mdh-flash 1.6s ease-in-out 2; }
 `;
@@ -1018,6 +1135,7 @@
         if (v == null || v === false) continue;
         if (k === 'class') el.className = v;
         else if (k === 'text') el.textContent = v;
+        else if (k === 'html') el.innerHTML = v;
         else if (k === 'dataset') Object.assign(el.dataset, v);
         else if (k.startsWith('on') && typeof v === 'function') el.addEventListener(k.slice(2).toLowerCase(), v);
         else if (v === true) el.setAttribute(k, '');
@@ -1031,90 +1149,432 @@
     return el;
   }
 
+  function btnIcon(elKey, icon, label, title, cls) {
+    const b = h('button', { type: 'button', class: cls || 'mw-nm-btn mw-nm-icobtn', title: title || label, 'data-el': elKey }, h('span', { class: 'mw-nm-sr', text: label }));
+    b.querySelector('.mw-nm-sr').before(...Array.from(h('span', { html: icoSvg(icon) }).childNodes));
+    return b;
+  }
+
+  // ---------------------------------------------------------------- 主题配色（与 mesos 相同的算法与存储键）
+
+  function parseHexColor(raw) {
+    let s = String(raw == null ? '' : raw).trim().toLowerCase();
+    if (!s) return null;
+    if (s.charAt(0) !== '#') s = '#' + s;
+    if (/^#[0-9a-f]{3}$/.test(s)) s = '#' + s.charAt(1) + s.charAt(1) + s.charAt(2) + s.charAt(2) + s.charAt(3) + s.charAt(3);
+    if (!/^#[0-9a-f]{6}$/.test(s)) return null;
+    return { hex: s, r: parseInt(s.slice(1, 3), 16), g: parseInt(s.slice(3, 5), 16), b: parseInt(s.slice(5, 7), 16) };
+  }
+
+  function mixRgb(a, b, t) {
+    return [0, 1, 2].map(function (i) { return Math.round(a[i] + (b[i] - a[i]) * t); });
+  }
+
+  function applyTheme() {
+    const p = parseHexColor(themeColor) || parseHexColor(DEFAULT_THEME);
+    const ink = mixRgb([p.r, p.g, p.b], [255, 255, 255], 0.62);
+    const hi = mixRgb([p.r, p.g, p.b], [255, 255, 255], 0.22);
+    const bg = mixRgb([11, 18, 32], [p.r, p.g, p.b], 0.22);
+    const lin = function (c) { c = c / 255; return c <= 0.03928 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4); };
+    const lum = 0.2126 * lin(p.r) + 0.7152 * lin(p.g) + 0.0722 * lin(p.b);
+    const on = lum > 0.28 ? '#14100a' : '#ffffff';
+    const root = document.documentElement;
+    if (!root) return;
+    const set = (k, v) => root.style.setProperty(k, v);
+    set('--mw-nm-acc', p.hex);
+    set('--mw-nm-acc-rgb', [p.r, p.g, p.b].join(','));
+    set('--mw-nm-acc-ink', 'rgb(' + ink.join(',') + ')');
+    set('--mw-nm-acc-ink-rgb', ink.join(','));
+    set('--mw-nm-acc-on', on);
+    set('--mw-nm-acc-hi', 'rgb(' + hi.join(',') + ')');
+    set('--mw-nm-bg-rgb', bg.join(','));
+    syncThemeUI();
+  }
+
+  function loadTheme() {
+    themeColor = DEFAULT_THEME;
+    try {
+      const raw = localStorage.getItem(LS_THEME);
+      if (raw) {
+        const parsed = parseHexColor(raw);
+        if (parsed) themeColor = parsed.hex;
+      }
+    } catch (e) { /* ignore */ }
+  }
+
+  function setTheme(raw) {
+    const s = String(raw == null ? '' : raw).trim().toLowerCase();
+    let hex;
+    if (s === '' || s === 'default' || s === 'reset') hex = DEFAULT_THEME;
+    else {
+      const preset = THEME_PRESETS.find((t) => t.key === s || t.color.toLowerCase() === s);
+      const parsed = parseHexColor(preset ? preset.color : s);
+      if (!parsed) return false;
+      hex = parsed.hex;
+    }
+    themeColor = hex;
+    try {
+      if (themeColor === DEFAULT_THEME) localStorage.removeItem(LS_THEME);
+      else localStorage.setItem(LS_THEME, themeColor);
+    } catch (e) { /* ignore */ }
+    applyTheme();
+    return true;
+  }
+
+  function syncThemeUI() {
+    if (!els || !els.panel) return;
+    els.panel.querySelectorAll('.mw-nm-swatch').forEach((b) => {
+      b.classList.toggle('on', String(b.getAttribute('data-color') || '').toLowerCase() === themeColor);
+    });
+    if (els.themeColor && document.activeElement !== els.themeColor && els.themeColor.value !== themeColor) els.themeColor.value = themeColor;
+  }
+
+  function setThemePop(open) {
+    if (!els || !els.themePop) return;
+    const next = open == null ? !!els.themePop.hidden : !!open;
+    els.themePop.hidden = !next;
+    if (els.btnTheme) els.btnTheme.setAttribute('aria-expanded', next ? 'true' : 'false');
+    if (next) syncThemeUI();
+  }
+
+  function buildThemeSwatches() {
+    const box = els.swatches;
+    if (!box) return;
+    box.textContent = '';
+    THEME_PRESETS.forEach((t) => {
+      box.appendChild(h('button', {
+        type: 'button', class: 'mw-nm-swatch', title: t.name, 'aria-label': '面板颜色：' + t.name,
+        dataset: { color: t.color, key: t.key }, style: 'background:' + t.color,
+        onClick: (e) => { e.stopPropagation(); setTheme(t.key); setThemePop(false); },
+      }));
+    });
+  }
+
+  // ---------------------------------------------------------------- 面板位置与尺寸（与 mesos 一致的 {left,top,width,height} 模型）
+
+  function viewSize() {
+    return { w: Math.max(1, innerWidth || 1024), h: Math.max(1, innerHeight || 768) };
+  }
+
+  function clampGeom(g) {
+    const v = viewSize();
+    const m = 6;
+    const minW = Math.min(420, v.w - m * 4);
+    const minH = Math.min(240, v.h - m * 4);
+    const maxW = Math.max(minW, v.w - m * 2);
+    const maxH = Math.max(minH, v.h - m * 2);
+    const width = Math.max(minW, Math.min(Math.round(Number(g.width) || 760), maxW));
+    const height = Math.max(minH, Math.min(Math.round(Number(g.height) || 420) || minH, maxH));
+    const left = Math.max(m, Math.min(Math.round(Number(g.left) || 0), Math.max(m, v.w - width - m)));
+    const top = Math.max(m, Math.min(Math.round(Number(g.top) || 0), Math.max(m, v.h - height - m)));
+    return { left, top, width, height };
+  }
+
+  function panelEffectiveWidth() {
+    const v = viewSize();
+    const w = panelGeom ? panelGeom.width : Math.min(760, v.w - 32);
+    return Math.max(320, Math.min(w, v.w - 12));
+  }
+
+  function applyPanelCols() {
+    if (els && els.panel) els.panel.setAttribute('data-cols', panelEffectiveWidth() >= 680 ? '2' : '1');
+  }
+
+  function applyGeom() {
+    if (!els || !els.panel) return;
+    const p = els.panel;
+    if (state.zoomed) {
+      const v = viewSize();
+      panelGeom = clampGeom({ left: 8, top: 8, width: v.w - 16, height: v.h - 16 });
+    } else if (panelGeom) {
+      panelGeom = clampGeom(panelGeom);
+    }
+    if (panelGeom) {
+      p.style.left = panelGeom.left + 'px';
+      p.style.top = panelGeom.top + 'px';
+      p.style.right = 'auto';
+      p.style.bottom = 'auto';
+      p.style.width = panelGeom.width + 'px';
+      p.style.height = panelGeom.height + 'px';
+      p.setAttribute('data-geom', '1');
+    } else {
+      p.style.left = '';
+      p.style.top = '';
+      p.style.right = '';
+      p.style.bottom = '';
+      p.style.width = '';
+      p.style.height = '';
+      p.removeAttribute('data-geom');
+    }
+    applyPanelCols();
+  }
+
+  function saveGeom() {
+    state.settings.geom = panelGeom ? Object.assign({}, panelGeom) : null;
+    persistSettings();
+  }
+
+  function toggleZoom() {
+    if (state.zoomed) {
+      state.zoomed = false;
+      panelGeom = zoomRestore;
+      zoomRestore = null;
+    } else {
+      zoomRestore = panelGeom ? Object.assign({}, panelGeom) : null;
+      state.zoomed = true;
+    }
+    applyGeom();
+    render();
+    return state.zoomed;
+  }
+
+  function setMinimized(v) {
+    setThemePop(false);
+    state.settings.minimized = !!v;
+    persistSettings();
+    render();
+  }
+
+  function closePanel() {
+    setThemePop(false);
+    els.setPage.hidden = true;
+    els.histPage.hidden = true;
+    state.closed = true;
+    render();
+  }
+
+  // ---------------------------------------------------------------- 面板构建
+
   function buildPanel() {
-    const panel = h('div', { id: 'mdh-nm-panel', 'data-el': 'panel' });
+    const lights = h('span', { class: 'mw-nm-lights' },
+      h('button', { type: 'button', class: 'mw-nm-light mw-nm-close', 'data-el': 'btnClose', title: '关闭面板（本次页面内隐藏，点右下角胶囊恢复）' }),
+      h('button', { type: 'button', class: 'mw-nm-light mw-nm-min', 'data-el': 'btnMin', title: '最小化（收起到右下角小胶囊）' }),
+      h('button', { type: 'button', class: 'mw-nm-light mw-nm-zoom', 'data-el': 'btnZoom', title: '最大化 / 还原（双击标题栏也可以）' })
+    );
 
-    const head = h('div', { class: 'mdh-head', 'data-el': 'head' },
-      h('span', { class: 'mdh-dot', 'data-el': 'dot' }),
-      h('div', { class: 'mdh-title' },
-        h('b', { text: '新上架监控' }),
-        h('span', { 'data-el': 'itemName', text: '' })
+    const head = h('div', { class: 'mw-nm-head', 'data-el': 'head', title: '按住拖动可移动面板；双击标题栏最大化 / 还原' },
+      lights,
+      h('b', { class: 'mw-nm-title', 'data-el': 'itemName', text: '新上架监控' }),
+      h('span', { class: 'mw-nm-light mw-nm-led', role: 'status', 'data-el': 'dot' }),
+      h('button', { type: 'button', class: 'mw-nm-theme-btn', 'data-el': 'btnTheme', title: '换个面板颜色', 'aria-expanded': 'false' }, h('i', { class: 'mw-nm-theme-dot' })),
+      h('button', { type: 'button', class: 'mw-nm-snd', 'data-el': 'btnMute', title: '通知提示音：开（点击静音）', html: SOUND_SVG }),
+      h('span', { class: 'mw-nm-sub', 'data-el': 'intervalPill', text: '30s' })
+    );
+
+    const themePop = h('div', { class: 'mw-nm-theme-pop', 'data-el': 'themePop', hidden: true },
+      h('div', { class: 'mw-nm-theme-tt' }, h('span', { text: '面板颜色' }), h('em', { text: '与 mesos 监控同款配色' })),
+      h('div', { class: 'mw-nm-swatches', 'data-el': 'swatches' }),
+      h('div', { class: 'mw-nm-theme-custom' },
+        h('label', { text: '自定义' }, h('input', { type: 'color', 'data-el': 'themeColor', value: '#ffc65c' })),
+        h('button', { type: 'button', 'data-el': 'btnThemeReset', title: '恢复默认配色', html: icoSvg('reset', 12) })
+      )
+    );
+
+    const statusbar = h('div', { class: 'mdh-statusbar' },
+      h('span', { 'data-el': 'status' }),
+      h('span', { 'data-el': 'meta' })
+    );
+    const msg = h('div', { class: 'mw-nm-msg', 'data-el': 'msg' });
+
+    const btnClearCards = h('button', { type: 'button', 'data-el': 'btnClearCards', title: '清空最近的通知卡片（推送历史保留）' });
+    btnClearCards.innerHTML = icoSvg('trash', 12);
+
+    const cards = h('div', { class: 'mw-nm-locs-list', 'data-el': 'cards' });
+    const locs = h('div', { class: 'mw-nm-locs', 'data-el': 'locs', hidden: true },
+      h('div', { class: 'mw-nm-locs-head' },
+        h('b', { 'data-el': 'locsHead', text: '新上架通知' }),
+        btnClearCards
       ),
-      h('button', { class: 'mdh-ico', 'data-el': 'btnMute', type: 'button', title: '提示音开关' }, '🔊'),
-      h('button', { class: 'mdh-ico', 'data-el': 'btnSettings', type: 'button', title: '设置' }, '⚙'),
-      h('button', { class: 'mdh-ico', 'data-el': 'btnMin', type: 'button', title: '最小化' }, '—')
+      cards
+    );
+    const empty = h('div', { class: 'mw-nm-feed-empty', 'data-el': 'empty', text: '还没有新上架通知。点击左下角「▶」开启监控开始监控；点右下角齿轮添加更多物品。' });
+
+    const body = h('div', { class: 'mw-nm-body' }, statusbar, msg, locs, empty);
+
+    const btns = h('div', { class: 'mw-nm-btns' },
+      btnIcon('btnToggle', 'play', '开启监控', '开启监控：开始定时刷新并通知新上架', 'mw-nm-btn primary mw-nm-icobtn'),
+      btnIcon('btnCheck', 'refresh', '立即检查', '立即检查：马上查一轮所有监控物品'),
+      btnIcon('btnTest', 'bell', '测试通知', '测试通知：发一条浏览器通知试试'),
+      btnIcon('btnHist', 'history', '历史', '推送历史：查看所有被推送过的新上架通知'),
+      btnIcon('btnSettings', 'gear', '设置', '设置：运行状态、检查间隔、价格上限与监控物品', 'mw-nm-btn mw-nm-icobtn mw-nm-setbtn')
     );
 
-    const mainPage = h('div', { class: 'mdh-body', 'data-el': 'mainPage' },
-      h('div', { class: 'mdh-status', 'data-el': 'status' }),
-      h('div', { class: 'mdh-meta', 'data-el': 'meta' }),
-      h('div', { class: 'mdh-msg', 'data-el': 'msg', hidden: true }),
-      h('div', { class: 'mdh-cards', 'data-el': 'cards' }),
-      h('div', { class: 'mdh-empty', 'data-el': 'empty', text: '还没有新上架。开启监控后，有新挂单会在这里提示。' })
-    );
+    const stRow = (label, key) => h('span', { text: label });
+    const gridPair = (label, key) => [h('span', { text: label }), h('b', { 'data-el': key, text: '—' })];
 
-    const histPage = h('div', { class: 'mdh-body', 'data-el': 'histPage', hidden: true },
-      h('div', { class: 'mdh-hist-head' },
-        h('span', { text: '推送历史' }),
-        h('span', { 'data-el': 'histCount' }),
-        h('button', { class: 'mdh-btn', 'data-el': 'btnHistBack', type: 'button', text: '返回' }),
-        h('button', { class: 'mdh-btn', 'data-el': 'btnClearHist', type: 'button', text: '清空' })
+    const setPage = h('div', { class: 'mw-nm-set', 'data-el': 'setPage', hidden: true },
+      h('div', { class: 'mw-nm-set-head' },
+        h('b', { text: '设置' }),
+        h('em', { text: '改好后点「✓」收起设置' }),
+        h('button', { type: 'button', class: 'mw-nm-set-x', 'data-el': 'setClose', title: '关闭设置（不保存本次未保存修改）' }, '×')
       ),
-      h('div', { class: 'mdh-cards', 'data-el': 'histCards' })
+      h('div', { class: 'mw-nm-set-scroll' },
+        h('div', { class: 'mw-nm-set-grid' },
+          h('div', { class: 'mw-nm-set-left' },
+            h('section', { class: 'mw-nm-set-card' },
+              h('div', { class: 'mw-nm-set-tt' }, h('span', { text: '运行状态' })),
+              h('div', { class: 'mw-nm-grid' },
+                gridPair('状态', 'state'),
+                gridPair('抓取标签页', 'role'),
+                gridPair('当前页在售', 'count'),
+                gridPair('新上架累计', 'found'),
+                gridPair('上次检查', 'last'),
+                gridPair('下次检查', 'next'),
+                gridPair('检查间隔', 'intSum'),
+                gridPair('监控物品', 'items')
+              )
+            ),
+            h('section', { class: 'mw-nm-set-card' },
+              h('div', { class: 'mw-nm-set-tt' }, h('span', { text: '检查频率与提醒' })),
+              h('div', { class: 'mw-nm-set-row' },
+                h('span', { text: '检查间隔' }),
+                h('b', { class: 'mw-nm-int' }, h('input', { type: 'number', 'data-el': 'setInterval', min: 10, max: 3600, step: 1, value: 30 }), h('i', { text: '秒' }))
+              ),
+              h('div', { class: 'mw-nm-set-row' },
+                h('span', { text: '全局价格上限' }),
+                h('b', { class: 'mw-nm-int' }, h('input', { type: 'text', 'data-el': 'setPmax', value: '', placeholder: '不限' }), h('i', { text: '金币' }))
+              ),
+              h('div', { class: 'mw-nm-set-row' },
+                h('span', { text: '只提醒「确认还在」' }),
+                h('input', { type: 'checkbox', 'data-el': 'setOnlyConfirmed' })
+              ),
+              h('div', { class: 'mw-nm-set-row' },
+                h('span', { text: '浏览器桌面通知' }),
+                h('input', { type: 'checkbox', 'data-el': 'setNotify' })
+              ),
+              h('div', { class: 'mw-nm-set-tip', text: '价格上限支持 16000 / 16k / 1.6万，留空 = 不限。10–3600 秒；站点每天 1,500 次刷新额度（物品页自动刷新也算），物品多时把间隔调大些。' })
+            ),
+            h('section', { class: 'mw-nm-set-card' },
+              h('div', { class: 'mw-nm-set-tt' }, h('span', { text: '手动添加物品' })),
+              h('div', { class: 'mw-nm-add' },
+                h('input', { type: 'text', 'data-el': 'addItemInput', placeholder: '物品 ID 或链接，如 69 或 /item/69', autocomplete: 'off', spellcheck: 'false' }),
+                h('button', { type: 'button', class: 'mw-nm-btn mw-nm-icobtn', 'data-el': 'btnAddItem', title: '添加物品' })
+              ),
+              h('div', { class: 'mw-nm-set-tip', 'data-el': 'itemMsg' }),
+              h('div', { class: 'mw-nm-set-tip', text: '所有标签页共用这份清单；打开物品页也会自动把该物品加进清单。' })
+            )
+          ),
+          h('div', { class: 'mw-nm-set-right' },
+            h('section', { class: 'mw-nm-set-card' },
+              h('div', { class: 'mw-nm-tabs-head' }, h('span', { 'data-el': 'itemsHead', text: '监控的物品' }), h('span', { text: '单独价≤ 留空跟随全局' })),
+              h('div', { class: 'mw-nm-tabs', 'data-el': 'itemList' }),
+              h('div', { class: 'mw-nm-set-tip', text: '点 × 移除物品（移除当前页物品也可以）；每行「价≤」只对该物品生效（留空 = 跟随全局价格上限）。改动在所有标签页同步。' })
+            )
+          )
+        )
+      ),
+      h('div', { class: 'mw-nm-set-foot' },
+        h('span', { class: 'mw-nm-set-hint' }, h('span', { 'data-el': 'setMsg' })),
+        h('button', { type: 'button', class: 'mw-nm-btn primary mw-nm-icobtn', 'data-el': 'setSave', title: '保存并收起设置（Esc）' })
+      )
     );
 
-    const setPage = h('div', { class: 'mdh-body', 'data-el': 'setPage', hidden: true },
-      h('div', { class: 'mdh-row' },
-        h('label', { class: 'mdh-label', text: '监控的物品' }),
-        h('div', { class: 'mdh-items', 'data-el': 'itemList' }),
-        h('div', { class: 'mdh-add' },
-          h('input', { class: 'mdh-field', 'data-el': 'addItemInput', type: 'text', placeholder: '物品 ID 或链接，如 69 或 /item/69' }),
-          h('button', { class: 'mdh-btn', 'data-el': 'btnAddItem', type: 'button', text: '添加' })
+    const histPage = h('div', { class: 'mw-nm-set', 'data-el': 'histPage', hidden: true },
+      h('div', { class: 'mw-nm-set-head' },
+        h('b', { text: '推送历史' }),
+        h('span', { 'data-el': 'histCount', text: '', style: 'font-size:11px;color:rgba(235,235,245,.5)' }),
+        h('button', { type: 'button', class: 'mw-nm-set-x', 'data-el': 'btnHistBack', title: '返回主面板', style: 'margin-left:auto' }, '×')
+      ),
+      h('div', { class: 'mw-nm-set-scroll' },
+        h('div', { class: 'mw-nm-locs-head', style: 'margin-bottom:8px' },
+          h('b', { text: '被通知过的新上架（点卡片定位）' }),
+          h('button', { type: 'button', 'data-el': 'btnClearHist', title: '清空推送历史', style: 'width:auto;padding:0 8px' }, '清空')
         ),
-        h('span', { class: 'mdh-hint', text: '所有标签页共用这份清单，卡片与状态实时同步（只由一个标签页负责定时抓取，不重复消耗刷新次数）。打开物品页会自动加入该物品；点 × 移除后不再监控。每多一个物品每轮多拉一次页面（站点今日共 1,500 次）。' }),
-        h('div', { class: 'mdh-set-msg', 'data-el': 'itemMsg' })
-      ),
-      h('div', { class: 'mdh-row' },
-        h('label', { class: 'mdh-label', text: '检查间隔（秒）' }),
-        h('input', { class: 'mdh-field', 'data-el': 'setInterval', type: 'number', min: '10', max: '3600', step: '1' }),
-        h('span', { class: 'mdh-hint', text: '10–3600 秒。站点每天刷新次数有限（1,500 次），间隔别设太短。' })
-      ),
-      h('div', { class: 'mdh-row' },
-        h('label', { class: 'mdh-label', text: '价格上限' }),
-        h('input', { class: 'mdh-field', 'data-el': 'setPmax', type: 'text', placeholder: '不限（支持 16000 / 16k / 1.6万）' }),
-        h('span', { class: 'mdh-hint', text: '只通知单价不高于上限的新上架；留空 = 不限。' })
-      ),
-      h('label', { class: 'mdh-check' },
-        h('input', { 'data-el': 'setOnlyConfirmed', type: 'checkbox' }),
-        h('span', { text: '只提醒「确认还在」的挂单（跳过「可能已被买走」）' })
-      ),
-      h('label', { class: 'mdh-check' },
-        h('input', { 'data-el': 'setNotify', type: 'checkbox' }),
-        h('span', { text: '弹浏览器桌面通知' })
-      ),
-      h('div', { class: 'mdh-set-foot' },
-        h('button', { class: 'mdh-btn mdh-primary', 'data-el': 'setSave', type: 'button', text: '保存' }),
-        h('button', { class: 'mdh-btn', 'data-el': 'setClose', type: 'button', text: '收起' })
-      ),
-      h('div', { class: 'mdh-set-msg', 'data-el': 'setMsg' })
+        h('div', { class: 'mdh-hist-list', 'data-el': 'histCards' })
+      )
     );
 
-    const foot = h('div', { class: 'mdh-foot', 'data-el': 'foot' },
-      h('button', { class: 'mdh-btn mdh-primary', 'data-el': 'btnToggle', type: 'button', text: '▶ 开启监控' }),
-      h('button', { class: 'mdh-btn', 'data-el': 'btnCheck', type: 'button', text: '立即检查' }),
-      h('button', { class: 'mdh-btn', 'data-el': 'btnTest', type: 'button', text: '测试通知' }),
-      h('button', { class: 'mdh-btn', 'data-el': 'btnHist', type: 'button', text: '历史' })
+    const panel = h('div', { id: 'mdh-nm-panel', 'data-el': 'panel', 'data-min': '0', 'data-closed': '0', 'data-on': '0', 'data-cols': '2' },
+      head, themePop, body, btns, setPage, histPage, h('div', { class: 'mw-nm-resize', 'data-el': 'resize', title: '拖动调整面板大小' })
     );
 
-    panel.append(head, mainPage, histPage, setPage, foot);
     (document.body || document.documentElement).appendChild(panel);
 
-    els = { panel, head, mainPage, histPage, setPage, foot };
-    panel.querySelectorAll('[data-el]').forEach((n) => { els[n.dataset.el] = n; });
-    els.cardList = els.cards;
+    fabEl = h('button', { type: 'button', id: 'mdh-nm-fab', 'data-on': '0', title: '展开新上架监控面板', hidden: true },
+      h('span', { class: 'mw-nm-fab-ico', text: '🔔' }),
+      h('span', { 'data-el': 'fabTxt', text: '新上架监控' }),
+      h('i', { class: 'mw-nm-fab-badge', 'data-el': 'fabBadge', hidden: true })
+    );
+    document.body.appendChild(fabEl);
+
+    // 收集 els 引用
+    els = { panel };
+    panel.querySelectorAll('[data-el]').forEach((node) => {
+      const key = node.getAttribute('data-el');
+      if (!els[key]) els[key] = node;
+    });
+    Object.assign(els, {
+      stState: els.state, stRole: els.role, stCount: els.count, stFound: els.found,
+      stLast: els.last, stNext: els.next, stIntSum: els.intSum, stItems: els.items,
+    });
+
+    // 填充图标按钮内容（icoSvg + sr 文本）
+    const fillIco = (node, icon, label) => {
+      if (!node) return;
+      node.innerHTML = icoSvg(icon) + '<span class="mw-nm-sr">' + label + '</span>';
+    };
+    fillIco(els.btnToggle, 'play', '开启监控');
+    fillIco(els.btnCheck, 'refresh', '立即检查');
+    fillIco(els.btnTest, 'bell', '测试通知');
+    fillIco(els.btnHist, 'history', '推送历史');
+    fillIco(els.btnSettings, 'gear', '设置');
+    fillIco(els.btnAddItem, 'plus', '添加');
+    fillIco(els.setSave, 'save', '保存');
+
+    // 修正状态表格引用顺序（gridPair 已生成 b[data-el]）
+    buildThemeSwatches();
+
+    // 初始几何
+    panelGeom = state.settings.geom ? Object.assign({}, state.settings.geom) : null;
+    state.closed = false;
+    state.zoomed = false;
+    loadTheme();
+    applyTheme();
+    applyGeom();
 
     bindEvents();
-    applyGeom();
+  }
+
+  // ---------------------------------------------------------------- 事件绑定
+
+  function attachPanelDrag() {
+    const el = els.panel;
+    const head = els.head;
+    const grip = els.resize;
+    const onDown = (ev, mode) => {
+      if (ev.button != null && ev.button !== 0) return;
+      if (mode === 'move' && ev.target && ev.target.closest && ev.target.closest('button,input,a,select,textarea')) return;
+      ev.preventDefault();
+      const r = el.getBoundingClientRect();
+      const start = { mx: ev.clientX, my: ev.clientY, left: r.left, top: r.top, width: r.width, height: r.height };
+      const doc = document;
+      el.classList.add('mw-nm-dragging');
+      if (state.zoomed) { state.zoomed = false; zoomRestore = null; }
+      const onMove = (e) => {
+        const dx = e.clientX - start.mx;
+        const dy = e.clientY - start.my;
+        panelGeom = mode === 'move'
+          ? clampGeom({ left: start.left + dx, top: start.top + dy, width: start.width, height: start.height })
+          : clampGeom({ left: start.left, top: start.top, width: start.width + dx, height: start.height + dy });
+        applyGeom();
+      };
+      const onUp = () => {
+        doc.removeEventListener('pointermove', onMove);
+        doc.removeEventListener('pointerup', onUp);
+        doc.removeEventListener('pointercancel', onUp);
+        el.classList.remove('mw-nm-dragging');
+        saveGeom();
+      };
+      doc.addEventListener('pointermove', onMove);
+      doc.addEventListener('pointerup', onUp);
+      doc.addEventListener('pointercancel', onUp);
+    };
+    head.addEventListener('pointerdown', (ev) => onDown(ev, 'move'));
+    head.addEventListener('dblclick', (ev) => {
+      if (ev.target && ev.target.closest && ev.target.closest('button,input,a,select,textarea')) return;
+      toggleZoom();
+    });
+    if (grip) grip.addEventListener('pointerdown', (ev) => onDown(ev, 'resize'));
   }
 
   function bindEvents() {
@@ -1133,11 +1593,25 @@
       render();
     });
 
+    els.btnTheme.addEventListener('click', (e) => { e.stopPropagation(); setThemePop(); });
+    els.btnThemeReset.addEventListener('click', (e) => { e.stopPropagation(); setTheme(null); setThemePop(false); });
+    els.themeColor.addEventListener('input', () => setTheme(els.themeColor.value));
+    els.themePop.addEventListener('click', (e) => e.stopPropagation());
+
     els.btnSettings.addEventListener('click', () => {
       if (!els.setPage.hidden) closeSettings();
       else openSettings();
     });
-    els.btnMin.addEventListener('click', () => setMinimized(!state.settings.minimized));
+    els.btnMin.addEventListener('click', () => setMinimized(true));
+    els.btnClose.addEventListener('click', () => closePanel());
+    els.btnZoom.addEventListener('click', () => toggleZoom());
+    if (fabEl) fabEl.addEventListener('click', () => { state.closed = false; setMinimized(false); });
+
+    els.btnClearCards.addEventListener('click', () => {
+      state.cards = [];
+      publishShared();
+      render();
+    });
 
     els.setSave.addEventListener('click', () => saveSettingsForm());
     els.setClose.addEventListener('click', () => closeSettings());
@@ -1145,6 +1619,15 @@
     els.btnAddItem.addEventListener('click', () => addDraftItem());
     els.addItemInput.addEventListener('keydown', (e) => {
       if (e.key === 'Enter') { e.preventDefault(); addDraftItem(); }
+    });
+    els.itemList.addEventListener('input', (e) => {
+      const inp = e.target.closest('[data-item-pmax]');
+      if (!inp || !state.draftItems) return;
+      const it = state.draftItems.find((x) => x.id === inp.dataset.itemPmax);
+      if (it) {
+        it.pmax = String(inp.value || '').trim();
+        inp.classList.toggle('own', !!it.pmax);
+      }
     });
     els.itemList.addEventListener('click', (e) => {
       const b = e.target.closest('[data-item-remove]');
@@ -1168,83 +1651,31 @@
       render();
     });
 
-    // 点标题栏（最小化状态）展开
-    els.head.addEventListener('click', (e) => {
-      if (e.target.closest('button')) return;
-      if (state.settings.minimized) setMinimized(false);
-    });
-
-    // 点击页面任意处 / 按键 停止响铃
-    const stop = () => { if (alarm.active) { stopAlarm(); writeJSON(LS_STOP_ALARM, { ts: Date.now() }); } };
-    document.addEventListener('pointerdown', stop, true);
+    const stop = () => {
+      if (alarm.active) {
+        stopAlarm();
+        writeJSON(LS_STOP_ALARM, { ts: Date.now() });
+        render();
+      }
+    };
+    document.addEventListener('pointerdown', (e) => {
+      if (!e.target.closest('#mdh-nm-panel [data-el="themePop"]') && !e.target.closest('#mdh-nm-panel [data-el="btnTheme"]')) setThemePop(false);
+      stop();
+    }, true);
     document.addEventListener('keydown', stop, true);
 
-    // 拖动
-    let drag = null;
-    els.head.addEventListener('pointerdown', (e) => {
-      if (e.target.closest('button')) return;
-      if (state.settings.minimized) return;
-      const r = els.panel.getBoundingClientRect();
-      drag = { id: e.pointerId, dx: e.clientX - r.left, dy: e.clientY - r.top, w: r.width };
-      try { els.head.setPointerCapture(e.pointerId); } catch (err) { /* ignore */ }
-      els.panel.classList.add('is-drag');
-      e.preventDefault();
-    });
-    els.head.addEventListener('pointermove', (e) => {
-      if (!drag || e.pointerId !== drag.id) return;
-      const left = Math.max(4, Math.min(e.clientX - drag.dx, innerWidth - Math.min(drag.w, 120) - 4));
-      const top = Math.max(4, Math.min(e.clientY - drag.dy, innerHeight - 44));
-      els.panel.style.left = `${left}px`;
-      els.panel.style.top = `${top}px`;
-      els.panel.style.right = 'auto';
-      els.panel.style.bottom = 'auto';
-    });
-    const endDrag = (e) => {
-      if (!drag || e.pointerId !== drag.id) return;
-      drag = null;
-      els.panel.classList.remove('is-drag');
-      const r = els.panel.getBoundingClientRect();
-      els.panel.style.left = '';
-      els.panel.style.top = '';
-      state.settings.geom = {
-        right: Math.max(4, Math.round(innerWidth - r.right)),
-        bottom: Math.max(4, Math.round(innerHeight - r.bottom)),
-      };
-      persistSettings();
-      applyGeom();
-    };
-    els.head.addEventListener('pointerup', endDrag);
-    els.head.addEventListener('pointercancel', endDrag);
-
     window.addEventListener('resize', () => applyGeom());
+    attachPanelDrag();
 
-    // Esc 关闭设置 / 历史页
     document.addEventListener('keydown', (e) => {
       if (e.key !== 'Escape') return;
-      if (!els.setPage.hidden) closeSettings();
-      else if (!els.histPage.hidden) closeHistory();
+      if (els.themePop && !els.themePop.hidden) { setThemePop(false); return; }
+      if (!els.histPage.hidden) closeHistory();
+      else if (!els.setPage.hidden) saveSettingsForm();
     });
   }
 
-  function applyGeom() {
-    if (!els) return;
-    const g = state.settings.geom;
-    if (g) {
-      const right = Math.max(4, Math.min(g.right, Math.max(4, innerWidth - 120)));
-      const bottom = Math.max(4, Math.min(g.bottom, Math.max(4, innerHeight - 44)));
-      els.panel.style.right = `${right}px`;
-      els.panel.style.bottom = `${bottom}px`;
-    } else {
-      els.panel.style.right = '';
-      els.panel.style.bottom = '';
-    }
-  }
-
-  function setMinimized(v) {
-    state.settings.minimized = !!v;
-    persistSettings();
-    render();
-  }
+  // ---------------------------------------------------------------- 设置页物品列表
 
   function renderItemRows() {
     if (!els || !els.itemList) return;
@@ -1252,13 +1683,18 @@
     list.textContent = '';
     for (const it of state.draftItems || []) {
       const isCur = it.id === state.itemId;
-      list.appendChild(h('div', { class: 'mdh-item', dataset: { item: it.id } },
-        h('div', { class: 'mdh-item-main' },
-          h('span', { class: 'mdh-item-name', text: it.name || ('物品 #' + it.id) }),
-          h('span', { class: 'mdh-item-sub', text: '#' + it.id + (isCur ? ' · 当前页' : '') })
+      const pmaxInp = h('input', {
+        type: 'text', class: 'mw-nm-itemfilter-inp mdh-item-pmax' + (it.pmax ? ' own' : ''),
+        placeholder: '跟随全局', value: it.pmax || '', dataset: { itemPmax: it.id },
+      });
+      list.appendChild(h('div', { class: 'mw-nm-perrow mw-nm-tabrow mdh-item', dataset: { item: it.id } },
+        h('div', { class: 'mw-nm-tabmain' },
+          h('span', { class: 'mw-nm-pername mdh-item-name', text: it.name || ('物品 #' + it.id) }),
+          h('span', { class: 'mw-nm-tabid mdh-item-sub', text: '#' + it.id }),
+          isCur ? h('i', { class: 'mw-nm-tabcur', text: '当前页' }) : null,
+          h('button', { type: 'button', class: 'mw-nm-rm mdh-item-x', title: '移除', dataset: { itemRemove: it.id } }, '×')
         ),
-        h('input', { class: 'mdh-field mdh-item-pmax', type: 'text', placeholder: '价≤ 跟随全局', value: it.pmax || '', dataset: { itemPmax: it.id } }),
-        h('button', { class: 'mdh-item-x', type: 'button', title: '移除', dataset: { itemRemove: it.id } }, '×')
+        h('div', { class: 'mw-nm-itemfilter' }, h('i', { text: '价≤' }), pmaxInp)
       ));
     }
   }
@@ -1281,11 +1717,12 @@
       els.itemMsg.textContent = id === state.itemId ? '当前页的物品已在列表里' : `物品 #${id} 已在列表里`;
       return;
     }
-    const it = { id, name: '', pmax: '' };
+    const known = state.monitors.find((m) => m.id === id);
+    const it = { id, name: known && known.name || (id === state.itemId ? state.itemName : '') || '', pmax: '' };
     state.draftItems.push(it);
     els.addItemInput.value = '';
     renderItemRows();
-    // 拉一次物品页拿名字（不建立基线）
+    const inputEl = els.itemList.querySelector(`[data-item-pmax="${id}"]`);
     fetchItemHtml(id).then((doc) => {
       const rows = parseListingsFromDoc(doc);
       const meta = parseMeta(doc, rows);
@@ -1297,6 +1734,8 @@
   }
 
   function openSettings() {
+    setThemePop(false);
+    els.histPage.hidden = true;
     els.setInterval.value = String(state.settings.interval);
     els.setPmax.value = state.settings.pmax || '';
     els.setOnlyConfirmed.checked = !!state.settings.onlyConfirmed;
@@ -1307,29 +1746,29 @@
     state.draftItems = state.settings.items.map((x) => Object.assign({}, x));
     renderItemRows();
     els.setPage.hidden = false;
-    els.mainPage.hidden = true;
-    els.histPage.hidden = true;
-    els.btnSettings.title = '收起设置';
+    els.btnSettings.setAttribute('aria-expanded', 'true');
+    applyPanelCols();
+    render();
   }
 
   function closeSettings() {
     els.setPage.hidden = true;
-    els.mainPage.hidden = false;
-    els.btnSettings.title = '设置';
+    els.btnSettings.setAttribute('aria-expanded', 'false');
     state.draftItems = null;
     render();
   }
 
   function openHistory() {
-    els.histPage.hidden = false;
-    els.mainPage.hidden = true;
+    setThemePop(false);
     els.setPage.hidden = true;
+    state.draftItems = null;
+    els.btnSettings.setAttribute('aria-expanded', 'false');
+    els.histPage.hidden = false;
     render();
   }
 
   function closeHistory() {
     els.histPage.hidden = true;
-    els.mainPage.hidden = false;
     render();
   }
 
@@ -1379,7 +1818,7 @@
   function statusText() {
     const multi = state.monitors.length > 1 ? `${state.monitors.length} 个物品 · ` : '';
     if (!state.settings.enabled) {
-      return state.lastCheckAt ? `未开启 · ${multi}上次检查 ${fmtTime(state.lastCheckAt)}` : '未开启 · 点底部「开启监控」';
+      return state.lastCheckAt ? `未开启 · ${multi}上次检查 ${fmtTime(state.lastCheckAt)}` : '未开启 · 点左下角 ▶ 开启监控';
     }
     if (state.checking || state.remoteChecking) return `监控中 · ${multi}正在检查…`;
     if (state.lastError) return `监控中 · ${multi}检查失败：${state.lastError}`;
@@ -1392,35 +1831,79 @@
     const cur = curMonitor();
     const meta = cur.meta || {};
     const parts = [];
-    if (cur.total) parts.push(`在售 ${cur.total} 条`);
+    if (cur.total) parts.push(`当前页在售 ${cur.total} 条`);
     if (meta.low) parts.push(`最低在售 ${meta.low}`);
     if (meta.normal) parts.push(`行情 ${meta.normal}`);
     if (meta.sold) parts.push(`24h 成交 ${meta.sold}`);
     return parts.join(' · ');
   }
 
+  function tickStatusUI() {
+    if (!els) return;
+    els.status.textContent = statusText();
+    if (els.stNext) {
+      if (!state.settings.enabled) els.stNext.textContent = '—';
+      else if (state.checking || state.remoteChecking) els.stNext.textContent = '检查中…';
+      else if (!state.nextCheckAt) els.stNext.textContent = '—';
+      else els.stNext.textContent = Math.max(0, Math.ceil((state.nextCheckAt - Date.now()) / 1000)) + ' 秒后';
+    }
+    if (els.stLast) els.stLast.textContent = state.lastCheckAt ? fmtTime(state.lastCheckAt) : '—';
+    if (els.btnMute) els.btnMute.classList.toggle('ringing', !!alarm.active);
+  }
+
+  function itemIconFor(n) {
+    const m = state.monitors.find((x) => x.id === String(n.itemId || ''));
+    if (m && m.meta && m.meta.icon) return m.meta.icon;
+    if (!n.itemId || n.itemId === state.itemId) return state.domMeta.icon || '';
+    return '';
+  }
+
   function cardEl(n, isHist) {
     const tagCls = n.status === 'confirmed' ? 'mdh-ok' : n.status === 'stale' ? 'mdh-warn' : 'mdh-unk';
     const tagText = n.status === 'confirmed' ? '确认还在' : n.status === 'stale' ? '可能已被买走' : '状态未知';
-    const when = isHist
-      ? `推送 ${fmtDateTime(n.foundAt)}`
-      : `发现 ${fmtTime(n.foundAt)}`;
-    const el = h('div', { class: 'mdh-card', dataset: { key: n.key || '' } },
-      h('div', { class: 'mdh-card-top' },
-        h('span', { class: 'mdh-price', text: fmtMoney(n.price) }),
-        h('span', { class: `mdh-tag ${tagCls}`, text: tagText }),
-        n.listedAgo ? h('span', { class: 'mdh-ago', text: `上架 ${n.listedAgo}` }) : null
-      ),
-      (n.itemName && (state.monitors.length > 1 || isHist)) ? h('div', { class: 'mdh-card-item', text: n.itemName }) : null,
-      h('div', { class: 'mdh-card-mid' },
-        h('span', { class: 'mdh-seller', text: n.seller || '未知卖家' }),
-        n.store ? h('span', { class: 'mdh-store', text: n.store }) : null
-      ),
-      h('div', { class: 'mdh-loc', text: n.location || '位置未知' }),
-      h('div', { class: 'mdh-card-time', text: when })
+    const iconUrl = itemIconFor(n);
+    const thumb = h('span', { class: 'mdh-thumb' }, h('span', { class: 'mdh-thumb-fb', text: '📜' }));
+    if (iconUrl) {
+      const img = h('img', { src: iconUrl, alt: '', loading: 'lazy' });
+      img.addEventListener('error', () => { img.remove(); });
+      thumb.appendChild(img);
+    }
+
+    const itemLine = (n.itemName ? n.itemName + ' · ' : '') + fmtMoney(n.price);
+    const whereLine = [n.location || '位置未知', n.listedAgo ? '上架 ' + n.listedAgo : ''].filter(Boolean).join(' · ');
+    const subLine = [
+      n.store ? '店名 ' + n.store : '',
+      (isHist ? '推送 ' + fmtDateTime(n.foundAt) : '发现 ' + fmtTime(n.foundAt)),
+    ].filter(Boolean).join(' · ');
+
+    const cardBody = h('div', { class: 'mw-nm-loccard' },
+      thumb,
+      h('span', { class: 'mw-nm-locinfo' },
+        h('span', { class: 'mdh-l1' },
+          h('b', { class: 'mw-nm-locseller', text: n.seller || '未知卖家' }),
+          h('span', { class: 'mdh-tag ' + tagCls, text: tagText })
+        ),
+        h('span', { class: 'mw-nm-locitem mdh-card-item', text: itemLine, title: itemLine }),
+        h('span', { class: 'mw-nm-locwhere', text: whereLine, title: whereLine }),
+        h('span', { class: 'mdh-l4', text: subLine })
+      )
     );
-    el.addEventListener('click', () => { stopAlarm(); locateListing(n); });
-    return el;
+
+    const wrap = h('div', { class: 'mw-nm-loccard-wrap mdh-card', dataset: { key: n.key || '', item: n.itemId || '' } },
+      cardBody,
+      h('div', { class: 'mw-nm-marks' },
+        h('button', { type: 'button', class: 'mw-nm-markbtn', dataset: { cardAct: 'loc' }, title: '在页面中定位这条挂单', text: '定位' }),
+        n.sellerUrl ? h('a', { class: 'mw-nm-markbtn ghost', href: n.sellerUrl, target: '_blank', rel: 'noopener', title: '在新标签页打开卖家主页', text: '卖家页 ↗' }) : null,
+        h('span', { class: 'mw-nm-mark-lbl', text: n.statusText || n.itemName || '' })
+      )
+    );
+    wrap.addEventListener('click', (e) => {
+      if (e.target.closest('a')) { e.stopPropagation(); return; }
+      e.preventDefault();
+      stopAlarm();
+      locateListing(n);
+    });
+    return wrap;
   }
 
   function renderCards(container, list, isHist) {
@@ -1429,35 +1912,85 @@
     for (const n of list) container.appendChild(cardEl(n, isHist));
   }
 
+  function updateSettingsStatus() {
+    if (!els.stState) return;
+    const s = state.settings;
+    els.stState.textContent = s.enabled ? (state.lastError ? '监控中（有错误）' : '监控中 · ' + state.monitors.length + ' 个') : '未开启';
+    els.stState.className = s.enabled ? (state.lastError ? 'mw-nm-bad-text' : 'mw-nm-ok-text') : '';
+    els.stRole.textContent = !s.enabled ? '—' : state.isLeader ? '本标签页负责抓取' : '同步其他标签页结果';
+    const cur = curMonitor();
+    els.stCount.textContent = (cur.total || 0) + ' 条';
+    els.stFound.textContent = state.history.length + ' 条';
+    els.stLast.textContent = state.lastCheckAt ? fmtTime(state.lastCheckAt) : '—';
+    els.stIntSum.textContent = s.interval + ' 秒';
+    els.stItems.textContent = state.monitors.length
+      ? `${state.monitors.length} 个 · ${state.monitors.slice(0, 3).map((m) => m.name || ('#' + m.id)).join('、')}${state.monitors.length > 3 ? ' 等' : ''}`
+      : '0 个';
+    const ih = els.panel.querySelector('[data-el="itemsHead"]');
+    if (ih) ih.textContent = `监控的物品（${state.settings.items.length}）`;
+    tickStatusUI();
+  }
+
   function render() {
     if (!els) return;
     const s = state.settings;
+    const hasErr = !!(state.lastError || state.monitors.some((m) => m.lastError));
     els.panel.classList.toggle('is-min', !!s.minimized);
-    els.dot.className = `mdh-dot${s.enabled ? (state.lastError ? ' is-warn' : ' is-on') : ''}`;
-    const titleText = state.monitors.length === 0 ? '未设置监控物品'
-      : state.monitors.length === 1 ? (state.monitors[0].name || '物品 #' + state.monitors[0].id)
-      : `共 ${state.monitors.length} 个物品`;
-    els.itemName.textContent = titleText;
-    els.itemName.title = state.monitors.map((m) => `${m.name || '物品'} (#${m.id})`).join('、') || titleText;
-    els.btnMute.textContent = s.sound ? '🔊' : '🔇';
+    els.panel.setAttribute('data-min', s.minimized ? '1' : '0');
+    els.panel.setAttribute('data-closed', state.closed ? '1' : '0');
+    els.panel.setAttribute('data-on', s.enabled ? '1' : '0');
+    els.panel.setAttribute('data-err', hasErr ? '1' : '0');
+
+    els.itemName.textContent = '新上架监控';
+    els.itemName.title = state.monitors.length
+      ? state.monitors.map((m) => `${m.name || '物品'} (#${m.id})`).join('、')
+      : '新上架监控';
+    els.panel.querySelector('[data-el="intervalPill"]').textContent = `${s.interval}s`;
+    els.btnMute.classList.toggle('off', !s.sound);
+    els.btnMute.classList.toggle('ringing', !!alarm.active);
     els.btnMute.title = s.sound ? '提示音：开（点击静音）' : '提示音：关（点击开启）';
-    els.btnMin.textContent = s.minimized ? '▢' : '—';
-    els.btnMin.title = s.minimized ? '展开面板' : '最小化';
-    els.btnToggle.textContent = s.enabled ? '⏸ 暂停监控' : '▶ 开启监控';
-    els.btnToggle.classList.toggle('mdh-primary', !s.enabled);
+    els.dot.title = statusText();
+
+    if (fabEl) {
+      fabEl.hidden = !(s.minimized || state.closed);
+      fabEl.setAttribute('data-on', s.enabled ? '1' : '0');
+      const badge = fabEl.querySelector('[data-el="fabBadge"]');
+      if (badge) {
+        badge.hidden = !(state.cards.length > 0);
+        badge.textContent = String(state.cards.length);
+      }
+    }
+
+    const setIcoBtn = (btn, icon, label) => {
+      if (!btn) return;
+      const want = icon + '|' + label;
+      if (btn.dataset.sig === want) return;
+      btn.dataset.sig = want;
+      btn.innerHTML = icoSvg(icon) + '<span class="mw-nm-sr">' + label + '</span>';
+    };
+    setIcoBtn(els.btnToggle, s.enabled ? 'pause' : 'play', s.enabled ? '暂停监控' : '开启监控');
+    els.btnToggle.classList.toggle('primary', !s.enabled);
+    els.btnToggle.classList.toggle('stop', !!s.enabled);
+    els.btnToggle.title = s.enabled ? '暂停监控' : '开启监控';
     els.btnCheck.disabled = state.checking;
-    els.btnCheck.textContent = state.checking ? '检查中…' : '立即检查';
-    els.status.textContent = statusText();
+    els.btnCheck.title = state.checking ? '检查中…' : '立即检查';
+
+    tickStatusUI();
     els.status.classList.toggle('is-err', !!state.lastError);
     els.meta.textContent = metaText();
     els.meta.hidden = !els.meta.textContent;
     els.msg.textContent = state.msg || '';
     els.msg.hidden = !state.msg;
+
+    els.locs.hidden = state.cards.length === 0;
+    els.locsHead.textContent = `新上架通知（${state.cards.length}）`;
     renderCards(els.cards, state.cards, false);
     els.empty.hidden = state.cards.length > 0;
+
     renderCards(els.histCards, state.history, true);
-    els.histCount.textContent = state.history.length ? `（${state.history.length}）` : '';
-    els.btnHist.textContent = state.history.length ? `历史 ${state.history.length}` : '历史';
+    els.histCount.textContent = state.history.length ? `（${state.history.length} 条）` : '（暂无）';
+    els.btnHist.title = state.history.length ? `推送历史（${state.history.length} 条）` : '推送历史（空）';
+    updateSettingsStatus();
   }
 
   // ---------------------------------------------------------------- 启动
@@ -1540,6 +2073,9 @@
       enable: () => enableMonitor(),
       disable: () => disableMonitor(),
       test: () => testNotify(),
+      setTheme: (c) => setTheme(c),
+      getTheme: () => themeColor,
+      openPanel: () => { state.closed = false; setMinimized(false); },
       openSettings,
       closeSettings,
       openHistory,
