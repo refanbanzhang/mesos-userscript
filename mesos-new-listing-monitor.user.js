@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         mesos.watch 新上架监控（30秒刷新 + 多物品 + 浏览器通知）
 // @namespace    https://mesos.watch/
-// @version      3.19.0
+// @version      3.20.0
 // @updateURL    https://raw.githubusercontent.com/refanbanzhang/mesos-userscript/main/mesos-new-listing-monitor.user.js
 // @downloadURL  https://raw.githubusercontent.com/refanbanzhang/mesos-userscript/main/mesos-new-listing-monitor.user.js
 // @description  打开页面后直接在右下角显示监控面板（默认不开启，点「开启监控」开始）；面板可拖动标题栏移动、拖动右下角调整大小并自动记住位置和大小。定时刷新在售列表保持“出现”最新在前；自己勾选要监控哪些物品标签页，也可手动添加物品 ID；每个物品独立设置价格上限（留空 = 不限）、数量下限、装备可升级次数下限和攻击力下限（只通知单价低于该物品上限、数量不少于下限、剩余可升级次数与攻击力均不少于要求的新上架）；发现新上架时发送浏览器通知（通知正文带物品名、可升级次数与攻击力），点击通知或面板里的「新上架位置」可看原站房间小地图和红点定位，并有「推送历史」查看所有被推送过的新上架位置图；检查间隔可自定义。
@@ -25,7 +25,7 @@
   window.__mwNewMonitorLoaded = true;
   // 运行标记：在控制台输入 document.documentElement.dataset.mwNm 可确认脚本是否真的执行了
   try { document.documentElement.setAttribute('data-mw-nm', '1'); } catch (e) { /* ignore */ }
-  const VERSION = '3.19.0';
+  const VERSION = '3.20.0';
 
   // ======================= 配置 =======================
   const CFG = {
@@ -742,15 +742,19 @@
   // 在原站挂单表格 #tbl（.tbl.v2.lst，装备挂单）里、价格列后面插入一列「每攻」：
   //   每点攻击价格 = 挂单价格 ÷ 攻击力（例：280k ÷ 75 ≈ 3.73k/攻）；
   //   颜色按当前页所有可见行的对数值从低到高映射：最便宜绿色 → 黄色 → 最贵红色；
-  //   攻击力或价格缺失的行显示「—」。
+  //   攻击力或价格缺失的行显示「—」；
+  //   点「每攻」表头可按每攻排序：站点原顺序 → 便宜在前（↑）→ 贵在前（↓）→ 站点原顺序，
+  //   缺值行始终排最后；点站点自己的排序按钮时交还给站点排序。
   // 站点每次重绘表格（innerHTML 整块替换）或窗口缩放改写 --cols 后会自动补回；
   // 非装备物品（表格里没有 .c-watk 攻击力列）或走势图/卖家视图不处理。
   const PA_COL_W = '58px';
   const PA_HEAD_LABEL = '每攻';
-  const PA_HEAD_TITLE = '每点攻击价格 = 价格 ÷ 攻击力（越便宜越绿，越贵越红）';
+  const PA_HEAD_TITLE = '每点攻击价格 = 价格 ÷ 攻击力（越便宜越绿，越贵越红）；点击按每攻排序（当前页）';
   let paTableTimer = null;
   let paTblObs = null;
   let paObsTbl = null;
+  let paSort = null; // null = 站点原顺序；'asc' = 每攻从便宜到贵（↑）；'desc' = 从贵到便宜（↓）
+  let paBaseOrder = []; // 站点最近一次重绘时的行顺序（用于取消每攻排序后还原）
 
   // 把 --cols 的轨道列表按顶层空白切开（minmax(140px,1fr) 这类带括号的算一个轨道）
   function tokenizeCols(raw) {
@@ -852,6 +856,9 @@
     const hasAtk = rows.some(function (tr) { return !!tr.querySelector('.c-watk, .c-atk, [data-atk]'); });
     if (!isList || !head || !priceTh || !rows.length || !hasAtk) return;
 
+    // 站点刚重绘过（行里还没有我们的单元格）：记下站点原始顺序，取消每攻排序时按它还原
+    if (!rows[0].querySelector('.mw-nm-peratk')) paBaseOrder = rows.slice();
+
     // 先算出所有行的每点攻击价格，再按对数值归一化（同一批可见行里越便宜越绿、越贵越红）
     const vals = rows.map(function (tr) {
       const pa = readRowPriceAtk(tr);
@@ -864,16 +871,18 @@
     const lnMin = logs.length ? Math.min.apply(null, logs) : 0;
     const lnMax = logs.length ? Math.max.apply(null, logs) : 0;
 
-    // 表头：价格列按钮后面插入「每攻」列标题
+    // 表头：价格列按钮后面插入「每攻」列标题（按钮，可点击切换排序）
     let th = head.querySelector('.mw-nm-peratk-th');
     if (!th) {
-      th = document.createElement('span');
+      th = document.createElement('button');
+      th.type = 'button';
       th.className = 'r mw-nm-peratk-th';
       th.setAttribute('data-mw-nm-peratk', '1');
-      th.title = PA_HEAD_TITLE;
-      th.textContent = PA_HEAD_LABEL;
       priceTh.insertAdjacentElement('afterend', th);
     }
+    th.title = PA_HEAD_TITLE;
+    th.setAttribute('aria-label', PA_HEAD_TITLE);
+    syncPerAtkHeader(th);
 
     // 每行：价格单元格后面插入「每攻」单元格并着色
     for (let i = 0; i < rows.length; i++) {
@@ -912,7 +921,71 @@
       }
     }
 
+    applyPerAtkSort(tbl, rows, vals);
     ensurePerAtkCols(tbl, head, th);
+  }
+
+  // 表头箭头与高亮：站点排序按钮同款 <em class="sa">↑/↓</em>，未排序时 <em class="sa off">↕</em>
+  function syncPerAtkHeader(th) {
+    if (!th) return;
+    const key = paSort || '';
+    if (th.getAttribute('data-pa-sort') === key && th.querySelector('.sa')) return;
+    th.setAttribute('data-pa-sort', key);
+    th.classList.toggle('on', !!paSort);
+    th.textContent = PA_HEAD_LABEL;
+    const em = document.createElement('em');
+    em.className = 'sa' + (paSort ? '' : ' off');
+    em.textContent = paSort === 'asc' ? '↑' : (paSort === 'desc' ? '↓' : '↕');
+    th.appendChild(em);
+  }
+
+  // 按每攻重排当前页的行（缺值行始终排最后）；paSort 为空时还原站点原始顺序（paBaseOrder）。
+  // 顺序没变时不碰 DOM，避免触发观察器循环。只移动行节点、不改 data-i，站点行上的点击
+  // （打开店铺 / 看详情）仍对应原挂单。
+  function applyPerAtkSort(tbl, rows, vals) {
+    let desired;
+    if (paSort) {
+      const dir = paSort === 'desc' ? -1 : 1;
+      const perOf = new Map();
+      for (let i = 0; i < rows.length; i++) perOf.set(rows[i], vals[i].per);
+      desired = rows.slice().sort(function (a, b) {
+        const va = perOf.get(a);
+        const vb = perOf.get(b);
+        if (va == null && vb == null) return 0;
+        if (va == null) return 1;
+        if (vb == null) return -1;
+        return (va - vb) * dir;
+      });
+    } else {
+      if (!paBaseOrder.length) return;
+      const present = new Set(rows);
+      desired = paBaseOrder.filter(function (tr) { return present.has(tr); });
+      for (let i = 0; i < rows.length; i++) {
+        if (desired.indexOf(rows[i]) < 0) desired.push(rows[i]);
+      }
+    }
+    let same = desired.length === rows.length;
+    if (same) {
+      for (let i = 0; i < rows.length; i++) {
+        if (rows[i] !== desired[i]) { same = false; break; }
+      }
+    }
+    if (same) return;
+    for (let i = 0; i < desired.length; i++) tbl.appendChild(desired[i]);
+  }
+
+  // 点「每攻」表头切换排序：原顺序 → 便宜在前 → 贵在前 → 原顺序；
+  // 点站点自己的排序按钮（[data-sort]）时清除每攻排序，让站点排序生效。
+  function onPerAtkTableClick(ev) {
+    const t = ev.target;
+    if (!t || !t.closest) return;
+    if (t.closest('.mw-nm-peratk-th')) {
+      ev.preventDefault();
+      paSort = paSort === null ? 'asc' : (paSort === 'asc' ? 'desc' : null);
+      enhancePerAtkTable();
+      return;
+    }
+    if (t.closest('.tr.th [data-sort]') && paSort) paSort = null;
   }
 
   function schedulePerAtkTable() {
@@ -928,6 +1001,7 @@
       paTblObs = new MutationObserver(function () { schedulePerAtkTable(); });
     }
     try { paTblObs.observe(tbl, { childList: true, subtree: true, attributes: true, attributeFilter: ['style'] }); } catch (e) { /* ignore */ }
+    try { tbl.addEventListener('click', onPerAtkTableClick); } catch (e) { /* ignore */ }
   }
 
   // ======================= 最近成交：合适的买入价 =======================
@@ -6944,5 +7018,6 @@
     enhancePerAtk: enhancePerAtkTable,
     perAtkRows: readPerAtkRows,
     fmtPerAtk: fmtPerAtk,
+    perAtkSort: function () { return paSort; },
   };
 })();
