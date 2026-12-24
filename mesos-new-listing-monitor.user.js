@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         mesos.watch 新上架监控（30秒刷新 + 多物品 + 浏览器通知）
 // @namespace    https://mesos.watch/
-// @version      3.42.0
+// @version      3.43.0
 // @updateURL    https://raw.githubusercontent.com/refanbanzhang/mesos-userscript/main/mesos-new-listing-monitor.user.js
 // @downloadURL  https://raw.githubusercontent.com/refanbanzhang/mesos-userscript/main/mesos-new-listing-monitor.user.js
 // @description  打开页面后右下角默认只显示「新上架监控」小按钮，点击才展开面板（默认不开启监控，展开后点「开启监控」开始）；面板可拖动标题栏移动、拖动右下角调整大小并自动记住位置和大小。定时刷新在售列表保持“出现”最新在前；自己勾选要监控哪些物品标签页；每个物品独立设置价格上限（留空 = 不限）、数量下限、装备可升级次数下限和攻击力下限（只通知单价低于该物品上限、数量不少于下限、剩余可升级次数与攻击力均不少于要求的新上架）；发现新上架时发送浏览器通知（通知正文带物品名、可升级次数与攻击力），点击通知或面板里的「新上架位置」可看原站房间小地图和红点定位，并有「推送历史」查看所有被推送过的新上架位置图；检查间隔可自定义。
@@ -25,7 +25,7 @@
   window.__mwNewMonitorLoaded = true;
   // 运行标记：在控制台输入 document.documentElement.dataset.mwNm 可确认脚本是否真的执行了
   try { document.documentElement.setAttribute('data-mw-nm', '1'); } catch (e) { /* ignore */ }
-  const VERSION = '3.42.0';
+  const VERSION = '3.43.0';
 
   // ======================= 配置 =======================
   const CFG = {
@@ -1424,43 +1424,89 @@
     return String(r % 1 ? r.toFixed(1).replace(/\.0$/, '') : r);
   }
 
-  // 计算「最近成交」列表单价的中位数：传 listEl (+ rowSel) 按指定列表算；
-  // 不传时读当前可见且属于当前物品的「最近成交」列表（侧栏 #sdsList 优先，其次详情 #psList）。
-  // 返回 { median, n, min, max, src:'dom', itemId }；无有效成交返回 null。
-  function recentSaleMedian(listEl, rowSel) {
-    let list = listEl || null;
-    let rSel = rowSel || null;
+  // 「中位价」只统计近 3 天成交（更早的旧成交对当前行情没有参考价值）
+  const MEDIAN_DAYS = 3;
+
+  function medianSummary(prices, src, itemId) {
+    if (!prices || !prices.length) return null;
+    const sorted = prices.slice().sort(function (a, b) { return a - b; });
+    return {
+      median: plainMedian(sorted),
+      n: sorted.length,
+      min: sorted[0],
+      max: sorted[sorted.length - 1],
+      days: MEDIAN_DAYS,
+      src: src,
+      itemId: String(itemId || ''),
+    };
+  }
+
+  // 计算近 3 天成交单价的中位数。数据源与高峰/低买/高卖徽章一致，零额外请求按优先级回退：
+  //   1) LIVE.sales 逐笔精确成交时间（src:'api'）→ 2) 本地归档 15 分钟桶（src:'buckets'）→ 3) 可见「最近成交」列表按 m 分钟前过滤（src:'dom'）。
+  // 返回 { median, n, min, max, days:3, src:'api'|'buckets'|'dom', itemId }；近 3 天无有效成交返回 null。
+  function recentSaleMedian(listEl, rowSel, itemId) {
+    const id = itemId != null ? String(itemId) : (getItemId() ? String(getItemId()) : '');
+    const now = Date.now();
+    const maxAgeMs = MEDIAN_DAYS * 86400000;
+    if (id) {
+      try {
+        const api = phLiveSales(id);
+        if (api && api.rows && api.rows.length) {
+          const prices = [];
+          for (const x of api.rows) {
+            const t = x.t * 1000;
+            if (now - t <= maxAgeMs && t - now <= 5 * 60000) prices.push(x.p);
+          }
+          const r = medianSummary(prices, 'api', id);
+          if (r) return r;
+        }
+      } catch (e) { /* ignore */ }
+      try {
+        if (typeof phData !== 'undefined' && phData) {
+          const store = phData.get(id);
+          if (store && store.size) {
+            const prices = [];
+            for (const b of store.values()) {
+              if (!b || Number(b.res) !== PEAK_BUCKET_MS || !b.p) continue;
+              const ts = Number(b.ts);
+              if (!isFinite(ts) || now - ts > maxAgeMs || ts - now > 5 * 60000) continue;
+              for (const k in b.p) {
+                const pr = Number(k), cnt = Number(b.p[k]);
+                if (!isFinite(pr) || pr <= 0 || !isFinite(cnt) || cnt <= 0) continue;
+                for (let j = 0; j < cnt; j++) prices.push(pr);
+              }
+            }
+            const r = medianSummary(prices, 'buckets', id);
+            if (r) return r;
+          }
+        }
+      } catch (e) { /* ignore */ }
+    }
+    let list = listEl || null, rSel = rowSel || null;
     if (!list) {
-      const dom = phDomSalesList(getItemId());
+      const dom = phDomSalesList(id || null);
       if (!dom) return null;
       list = dom.listEl;
       rSel = dom.rowSel;
     }
-    const prices = recentSalePrices(list, rSel || '.sd-s, .ps-r');
-    if (!prices.length) return null;
-    const sorted = prices.slice().sort(function (a, b) { return a - b; });
-    return {
-      median: plainMedian(prices),
-      n: sorted.length,
-      min: sorted[0],
-      max: sorted[sorted.length - 1],
-      src: 'dom',
-      itemId: String(getItemId() || ''),
-    };
+    const rows = readSaleRows(list, rSel || '.sd-s, .ps-r');
+    const prices = [];
+    for (const x of rows) {
+      if (x.m * 60000 + 30000 <= maxAgeMs) prices.push(x.p);
+    }
+    return medianSummary(prices, 'dom', id);
   }
 
   function updateMedianBadgeIn(head, list, rowSel, id) {
     if (!head) return;
     let badge = document.getElementById(id);
-    const okList = list && phElVisible(head) && phElVisible(list);
-    const prices = okList ? recentSalePrices(list, rowSel) : [];
-    if (!prices.length) {
+    const okList = list && phElVisible(head) && phElVisible(list) && !!list.querySelector(rowSel);
+    const info = okList ? recentSaleMedian(list, rowSel) : null;
+    if (!info) {
       if (badge && badge.parentNode) badge.parentNode.removeChild(badge);
       return;
     }
-    const sorted = prices.slice().sort(function (a, b) { return a - b; });
-    const med = (sorted.length & 1) ? sorted[sorted.length >> 1] : (sorted[(sorted.length >> 1) - 1] + sorted[sorted.length >> 1]) / 2;
-    const n = sorted.length, min = sorted[0], max = sorted[n - 1];
+    const med = info.median, n = info.n, min = info.min, max = info.max;
     if (!badge) {
       badge = document.createElement('div');
       badge.className = 'mw-nm-med';
@@ -1468,13 +1514,17 @@
       badge.setAttribute('data-mw-nm-med', '1');
     }
     if (badge.parentNode !== head) head.appendChild(badge);
-    const sig = med + '|' + n + '|' + min + '|' + max;
+    const srcLabel = info.src === 'api' ? '接口内存逐笔成交' : (info.src === 'buckets' ? '本地归档 15 分钟桶' : '当前最近成交列表');
+    const sig = [med, n, min, max, info.days, info.src, info.itemId].join('|');
     if (badge.getAttribute('data-med-sig') !== sig) {
       badge.setAttribute('data-med-sig', sig);
       badge.setAttribute('data-med-n', String(n));
+      badge.setAttribute('data-med-days', String(info.days));
+      badge.setAttribute('data-med-src', info.src);
       badge.innerHTML = '<span class="mw-nm-med-k">中位价</span><b class="mw-nm-med-v">' + fmtMedianText(med) + '</b><span class="mw-nm-med-n">' + n + '笔</span>';
-      badge.title = '最近成交中位价：' + Math.round(med).toLocaleString('en-US')
-        + '\n按当前页面「最近成交」列表 ' + n + ' 笔成交单价计算（普通中位数，未加权）'
+      badge.title = '近 3 天成交中位价：' + Math.round(med).toLocaleString('en-US')
+        + '\n只统计最近 ' + info.days + ' 天内的 ' + n + ' 笔成交单价（普通中位数，未加权；超过 3 天的旧成交不计入）'
+        + '\n数据来源：' + srcLabel
         + '\n单价最低 ' + Math.round(min).toLocaleString('en-US') + ' / 最高 ' + Math.round(max).toLocaleString('en-US');
     }
   }
