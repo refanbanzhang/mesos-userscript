@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         mesos.watch 新上架监控（30秒刷新 + 多物品 + 浏览器通知）
 // @namespace    https://mesos.watch/
-// @version      3.34.1
+// @version      3.35.0
 // @updateURL    https://raw.githubusercontent.com/refanbanzhang/mesos-userscript/main/mesos-new-listing-monitor.user.js
 // @downloadURL  https://raw.githubusercontent.com/refanbanzhang/mesos-userscript/main/mesos-new-listing-monitor.user.js
 // @description  打开页面后直接在右下角显示监控面板（默认不开启，点「开启监控」开始）；面板可拖动标题栏移动、拖动右下角调整大小并自动记住位置和大小。定时刷新在售列表保持“出现”最新在前；自己勾选要监控哪些物品标签页，也可手动添加物品 ID；每个物品独立设置价格上限（留空 = 不限）、数量下限、装备可升级次数下限和攻击力下限（只通知单价低于该物品上限、数量不少于下限、剩余可升级次数与攻击力均不少于要求的新上架）；发现新上架时发送浏览器通知（通知正文带物品名、可升级次数与攻击力），点击通知或面板里的「新上架位置」可看原站房间小地图和红点定位，并有「推送历史」查看所有被推送过的新上架位置图；检查间隔可自定义。
@@ -25,7 +25,7 @@
   window.__mwNewMonitorLoaded = true;
   // 运行标记：在控制台输入 document.documentElement.dataset.mwNm 可确认脚本是否真的执行了
   try { document.documentElement.setAttribute('data-mw-nm', '1'); } catch (e) { /* ignore */ }
-  const VERSION = '3.34.1';
+  const VERSION = '3.35.0';
 
   // ======================= 配置 =======================
   const CFG = {
@@ -1463,7 +1463,154 @@
     }
   }
 
-  // 侧栏 .hp-h 与物品详情 #pSales .ch 标题右侧各显示本列表的中位价徽章（只处理可见列表）
+  // ---- 「最近成交」标题旁：成交量最多的时段（高峰时段徽章） ----
+  const PEAK_DAYS = 7;
+  const PEAK_BUCKET_MS = 900000; // 15 分钟桶与整点对齐，不会跨小时
+
+  // 纯函数：按本地小时汇总成交笔数，找出单小时峰值与最佳 2/3/4 小时连续窗口（环形 24h，同笔数取起始小时较早者）。
+  // points 元素可为数字时间戳(ms)或 { t: ms, n: 笔数 }；默认统计近 days=7 天（未来 >5 分钟的异常时间忽略）。
+  function calcPeakSalesHours(points, opts) {
+    const o = opts || {};
+    const days = Number(o.days) > 0 ? Number(o.days) : PEAK_DAYS;
+    const now = Number(o.nowMs) > 0 ? Number(o.nowMs) : Date.now();
+    const maxAgeMs = days * 86400000;
+    const byHour = new Array(24).fill(0);
+    let total = 0;
+    const list = Array.isArray(points) ? points : [];
+    for (let i = 0; i < list.length; i++) {
+      const p = list[i];
+      const t = typeof p === 'number' ? p : (p && Number(p.t));
+      const n = (p && typeof p === 'object' && p.n != null) ? Number(p.n) : 1;
+      if (!isFinite(t) || t <= 0 || !isFinite(n) || n <= 0) continue;
+      if (now - t > maxAgeMs || t - now > 5 * 60000) continue;
+      const h = new Date(t).getHours();
+      byHour[h] += n;
+      total += n;
+    }
+    if (!total) return null;
+    function bestWin(len) {
+      let bestS = 0, bestN = -1;
+      for (let s = 0; s < 24; s++) {
+        let sum = 0;
+        for (let k = 0; k < len; k++) sum += byHour[(s + k) % 24];
+        if (sum > bestN) { bestN = sum; bestS = s; }
+      }
+      return { start: bestS, n: bestN };
+    }
+    let peakHour = 0;
+    for (let h = 1; h < 24; h++) if (byHour[h] > byHour[peakHour]) peakHour = h;
+    const w2 = bestWin(2), w3 = bestWin(3), w4 = bestWin(4);
+    return {
+      days: days, total: total, hours: byHour,
+      peakHour: peakHour, peakHourN: byHour[peakHour],
+      win2Start: w2.start, win2N: w2.n,
+      win3Start: w3.start, win3N: w3.n,
+      win4Start: w4.start, win4N: w4.n,
+    };
+  }
+
+  // 解析当前物品的成交量高峰时段：优先 LIVE.sales 近 7 天逐笔精确时间（零额外请求），
+  // 其次本地归档 15 分钟桶（近 7 天），最后回退可见「最近成交」DOM 列表（按 m 分钟前估算）。
+  // 返回 { ...calcPeakSalesHours, src:'api'|'buckets'|'dom', itemId } 或 null。
+  function recentSalePeak(listEl, rowSel, itemId) {
+    const id = itemId != null ? String(itemId) : (getItemId() ? String(getItemId()) : '');
+    const now = Date.now();
+    if (id) {
+      try {
+        const api = phLiveSales(id);
+        if (api && api.rows && api.rows.length) {
+          const r = calcPeakSalesHours(api.rows.map(function (x) { return { t: x.t * 1000, n: 1 }; }), { days: PEAK_DAYS, nowMs: now });
+          if (r) return Object.assign(r, { src: 'api', itemId: id });
+        }
+      } catch (e) { /* ignore */ }
+      try {
+        if (typeof phData !== 'undefined' && phData) {
+          const store = phData.get(id);
+          if (store && store.size) {
+            const pts = [];
+            for (const b of store.values()) {
+              if (b && Number(b.res) === PEAK_BUCKET_MS && Number(b.n) > 0) pts.push({ t: Number(b.ts), n: Number(b.n) });
+            }
+            const r = calcPeakSalesHours(pts, { days: PEAK_DAYS, nowMs: now });
+            if (r) return Object.assign(r, { src: 'buckets', itemId: id });
+          }
+        }
+      } catch (e) { /* ignore */ }
+    }
+    let list = listEl || null, rSel = rowSel || null;
+    if (!list) {
+      const dom = phDomSalesList(id || null);
+      if (!dom) return null;
+      list = dom.listEl;
+      rSel = dom.rowSel;
+    }
+    const rows = readSaleRows(list, rSel || '.sd-s, .ps-r');
+    if (!rows.length) return null;
+    const r = calcPeakSalesHours(rows.map(function (x) { return { t: now - x.m * 60000 - 30000, n: 1 }; }), { days: PEAK_DAYS, nowMs: now });
+    if (!r) return null;
+    return Object.assign(r, { src: 'dom', itemId: id });
+  }
+
+  function padHour2(h) { return (h < 10 ? '0' : '') + h; }
+
+  function updatePeakBadgeIn(head, list, rowSel, id) {
+    if (!head) return;
+    let badge = document.getElementById(id);
+    const okList = list && phElVisible(head) && phElVisible(list) && !!list.querySelector(rowSel);
+    const info = okList ? recentSalePeak(list, rowSel) : null;
+    if (!info) {
+      if (badge && badge.parentNode) badge.parentNode.removeChild(badge);
+      return;
+    }
+    if (!badge) {
+      badge = document.createElement('div');
+      badge.className = 'mw-nm-peak';
+      badge.id = id;
+      badge.setAttribute('data-mw-nm-peak', '1');
+    }
+    if (badge.parentNode !== head) head.appendChild(badge);
+    const w3s = info.win3Start, w3e = (w3s + 3) % 24;
+    const w2e = (info.win2Start + 2) % 24, pe = (info.peakHour + 1) % 24;
+    const srcLabel = info.src === 'api' ? '接口内存逐笔成交' : (info.src === 'buckets' ? '本地归档 15 分钟桶' : '当前最近成交列表');
+    const sig = [info.win3Start, info.win3N, info.peakHour, info.peakHourN, info.win2Start, info.win2N, info.total, info.src, info.itemId].join('|');
+    if (badge.getAttribute('data-peak-sig') !== sig) {
+      badge.setAttribute('data-peak-sig', sig);
+      badge.setAttribute('data-peak-hour', String(info.peakHour));
+      badge.setAttribute('data-peak-win3', w3s + '-' + w3e);
+      badge.setAttribute('data-peak-src', info.src);
+      badge.innerHTML = '<span class="mw-nm-peak-k">高峰</span><b class="mw-nm-peak-v">' + w3s + '–' + w3e + '点</b>';
+      badge.title = '成交量最多的时段（近 ' + info.days + ' 天 · ' + srcLabel + '，共 ' + info.total.toLocaleString('en-US') + ' 笔）'
+        + '\n最佳 3 小时：' + padHour2(w3s) + ':00–' + padHour2(w3e) + ':00（' + info.win3N.toLocaleString('en-US') + ' 笔，占 ' + (info.win3N / info.total * 100).toFixed(1) + '%）'
+        + '\n单小时最多：' + padHour2(info.peakHour) + ':00–' + padHour2(pe) + ':00（' + info.peakHourN.toLocaleString('en-US') + ' 笔，占 ' + (info.peakHourN / info.total * 100).toFixed(1) + '%）'
+        + '\n最佳 2 小时：' + padHour2(info.win2Start) + ':00–' + padHour2(w2e) + ':00（' + info.win2N.toLocaleString('en-US') + ' 笔，占 ' + (info.win2N / info.total * 100).toFixed(1) + '%）'
+        + '\n口径：按成交笔数统计（非成交件数），按本机时区小时汇总';
+    }
+  }
+
+  function updateRecentPeakBadges() {
+    const mkSide = document.getElementById('mkSide');
+    if (mkSide && phElVisible(mkSide) && mkSide.getAttribute('data-mode') !== 'items') {
+      const sideSec = mkSide.querySelector('.sd-sales');
+      if (sideSec && phElVisible(sideSec)) {
+        updatePeakBadgeIn(sideSec.querySelector('.hp-h'), sideSec.querySelector('#sdsList') || sideSec.querySelector('.hl'), '.sd-s', 'mw-nm-peak-side');
+      } else {
+        const stale = document.getElementById('mw-nm-peak-side');
+        if (stale && stale.parentNode) stale.parentNode.removeChild(stale);
+      }
+    } else {
+      const staleSide = document.getElementById('mw-nm-peak-side');
+      if (staleSide && staleSide.parentNode) staleSide.parentNode.removeChild(staleSide);
+    }
+    const pSales = document.getElementById('pSales');
+    if (pSales && phElVisible(pSales)) {
+      updatePeakBadgeIn(pSales.querySelector('.ch'), pSales.querySelector('#psList') || pSales.querySelector('.ps-list'), '.ps-r', 'mw-nm-peak-detail');
+    } else {
+      const staleDetail = document.getElementById('mw-nm-peak-detail');
+      if (staleDetail && staleDetail.parentNode) staleDetail.parentNode.removeChild(staleDetail);
+    }
+  }
+
+  // 侧栏 .hp-h 与物品详情 #pSales .ch 标题右侧各显示本列表的中位价徽章与高峰时段徽章（只处理可见列表）
   function updateRecentMedianBadges() {
     const mkSide = document.getElementById('mkSide');
     if (mkSide && phElVisible(mkSide) && mkSide.getAttribute('data-mode') !== 'items') {
@@ -1485,6 +1632,7 @@
       const staleDetail = document.getElementById('mw-nm-med-detail');
       if (staleDetail && staleDetail.parentNode) staleDetail.parentNode.removeChild(staleDetail);
     }
+    try { updateRecentPeakBadges(); } catch (e) { /* ignore */ }
   }
 
   // 「最近成交」标题右侧旧的买入价徽章已移除（残留 .mw-nm-buy 会被清理）；
@@ -5776,12 +5924,17 @@
       '#tbl .tr.mw-nm-new{background:linear-gradient(90deg,rgba(var(--mw-nm-acc-rgb),.16),rgba(var(--mw-nm-acc-rgb),0) 72%)!important;box-shadow:inset 3px 0 0 var(--mw-nm-acc)}',
       // 「最近成交」标题右侧中位价徽章（侧栏 .hp-h + 详情 #pSales .ch）
       '.mw-nm-med{display:inline-flex;align-items:baseline;gap:5px;padding:4px 10px;border-radius:999px;background:rgba(16,185,129,.1);box-shadow:inset 0 0 0 1px rgba(16,185,129,.3);color:inherit;line-height:1.2;white-space:nowrap;font:12px/1.2 -apple-system,BlinkMacSystemFont,"SF Pro Text","PingFang SC",sans-serif;cursor:default;user-select:none;font-variant-numeric:tabular-nums;flex:0 0 auto}',
-      '.hp-h > .mw-nm-med{grid-column:2;grid-row:1 / span 2;justify-self:end;align-self:center}',
+      '.hp-h > .mw-nm-med{grid-column:2;grid-row:1;justify-self:end;align-self:end}',
       '#pSales .ch > .mw-nm-med{margin-left:auto}',
       '.mw-nm-med .mw-nm-med-k{font-size:11px;font-weight:600;opacity:.75}',
       '.mw-nm-med .mw-nm-med-v{font:800 14px/1.2 -apple-system,BlinkMacSystemFont,"SF Pro Text","PingFang SC",sans-serif;color:#10b981;font-variant-numeric:tabular-nums}',
       '.mw-nm-med .mw-nm-med-n{font-size:10.5px;opacity:.6;font-variant-numeric:tabular-nums}',
-      '@media(max-width:560px){.mw-nm-med{padding:3px 8px;gap:4px}.mw-nm-med .mw-nm-med-v{font-size:13px}}',
+      '.mw-nm-peak{display:inline-flex;align-items:baseline;gap:5px;padding:3px 9px;border-radius:999px;background:rgba(59,130,246,.12);box-shadow:inset 0 0 0 1px rgba(59,130,246,.3);color:inherit;line-height:1.2;white-space:nowrap;font:12px/1.2 -apple-system,BlinkMacSystemFont,"SF Pro Text","PingFang SC",sans-serif;cursor:default;user-select:none;font-variant-numeric:tabular-nums;flex:0 0 auto}',
+      '.hp-h > .mw-nm-peak{grid-column:2;grid-row:2;justify-self:end;align-self:start;margin-top:4px}',
+      '#pSales .ch > .mw-nm-peak{margin-left:6px}',
+      '.mw-nm-peak .mw-nm-peak-k{font-size:11px;font-weight:600;opacity:.75}',
+      '.mw-nm-peak .mw-nm-peak-v{font:800 13px/1.2 -apple-system,BlinkMacSystemFont,"SF Pro Text","PingFang SC",sans-serif;color:#3b82f6;font-variant-numeric:tabular-nums}',
+      '@media(max-width:560px){.mw-nm-med{padding:3px 8px;gap:4px}.mw-nm-med .mw-nm-med-v{font-size:13px}.mw-nm-peak{padding:3px 7px;gap:4px}.mw-nm-peak .mw-nm-peak-v{font-size:12.5px}}',
       // ======================= macOS 15 外观（浅色默认 / 深色） =======================
       // 浅色 / 深色共用 token：挂在面板、收起胶囊、位置弹窗上，由 data-appearance="light|dark" 切换
       '#mw-nm-panel,#mw-nm-fab,#mw-nm-locpop{--mw-nm-txt:#1d1d1f;--mw-nm-sec:rgba(60,60,67,.72);--mw-nm-ter:rgba(60,60,67,.47);--mw-nm-hair:rgba(0,0,0,.09);--mw-nm-fill:rgba(0,0,0,.05);--mw-nm-fill2:rgba(0,0,0,.09);--mw-nm-card:#ffffff;--mw-nm-card-bd:rgba(0,0,0,.06);--mw-nm-card-sh:0 1px 3px rgba(0,0,0,.07),inset 0 .5px 0 rgba(255,255,255,.82);--mw-nm-foot:rgba(255,255,255,.34);--mw-nm-sheet:#f7f7fa;--mw-nm-input:#ffffff;--mw-nm-input-bd:rgba(0,0,0,.1);--mw-nm-btn-bg:#ffffff;--mw-nm-btn-bg-h:#f4f4f6;--mw-nm-btn-sh:0 .5px 1px rgba(0,0,0,.06);--mw-nm-pop:#fafafc;--mw-nm-pop-bd:rgba(0,0,0,.1);--mw-nm-ok:#1a7f3c;--mw-nm-bad:#c0392f;--mw-nm-btntx:#3a3a3c;--mw-nm-panel-bg:#f5f5f7;--mw-nm-panel-bd:rgba(0,0,0,.12);--mw-nm-panel-sh:0 0 0 .5px rgba(0,0,0,.14),0 26px 64px rgba(40,30,20,.26),0 6px 18px rgba(40,30,20,.12),inset 0 .5px 0 rgba(255,255,255,.7);--mw-nm-frost:url("data:image/svg+xml,%3Csvg xmlns=%27http://www.w3.org/2000/svg%27 width=%27120%27 height=%27120%27%3E%3Cfilter id=%27n%27%3E%3CfeTurbulence type=%27fractalNoise%27 baseFrequency=%27.9%27 numOctaves=%272%27 stitchTiles=%27stitch%27/%3E%3CfeColorMatrix type=%27saturate%27 values=%270%27/%3E%3C/filter%3E%3Crect width=%27100%25%27 height=%27100%25%27 filter=%27url(%23n)%27 opacity=%27.14%27/%3E%3C/svg%3E")}',
@@ -7514,6 +7667,9 @@
     plainMedian: plainMedian,
     recentSaleMedian: recentSaleMedian,
     updateRecentMedianBadges: updateRecentMedianBadges,
+    calcPeakSalesHours: calcPeakSalesHours,
+    recentSalePeak: recentSalePeak,
+    updateRecentPeakBadges: updateRecentPeakBadges,
     updateBuyPriceUI: updateBuyPriceUI,
     buyConfig: getBuyConfig,
     setBuyConfig: setBuyConfig,
