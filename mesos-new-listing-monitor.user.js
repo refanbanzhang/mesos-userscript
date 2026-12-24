@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         mesos.watch 新上架监控（30秒刷新 + 多物品 + 浏览器通知）
 // @namespace    https://mesos.watch/
-// @version      3.34.0
+// @version      3.34.1
 // @updateURL    https://raw.githubusercontent.com/refanbanzhang/mesos-userscript/main/mesos-new-listing-monitor.user.js
 // @downloadURL  https://raw.githubusercontent.com/refanbanzhang/mesos-userscript/main/mesos-new-listing-monitor.user.js
 // @description  打开页面后直接在右下角显示监控面板（默认不开启，点「开启监控」开始）；面板可拖动标题栏移动、拖动右下角调整大小并自动记住位置和大小。定时刷新在售列表保持“出现”最新在前；自己勾选要监控哪些物品标签页，也可手动添加物品 ID；每个物品独立设置价格上限（留空 = 不限）、数量下限、装备可升级次数下限和攻击力下限（只通知单价低于该物品上限、数量不少于下限、剩余可升级次数与攻击力均不少于要求的新上架）；发现新上架时发送浏览器通知（通知正文带物品名、可升级次数与攻击力），点击通知或面板里的「新上架位置」可看原站房间小地图和红点定位，并有「推送历史」查看所有被推送过的新上架位置图；检查间隔可自定义。
@@ -25,7 +25,7 @@
   window.__mwNewMonitorLoaded = true;
   // 运行标记：在控制台输入 document.documentElement.dataset.mwNm 可确认脚本是否真的执行了
   try { document.documentElement.setAttribute('data-mw-nm', '1'); } catch (e) { /* ignore */ }
-  const VERSION = '3.34.0';
+  const VERSION = '3.34.1';
 
   // ======================= 配置 =======================
   const CFG = {
@@ -761,6 +761,8 @@
   let hotAtkCalcVal = null;
   let hotAtkFilterAtk = null;     // 横条点击胶囊筛选下方在售表格的目标攻击力（精确匹配，null = 不筛选）
   let hotAtkFilterItemId = '';    // 筛选所属物品；切换物品时自动清除
+  let hotAtkFilterKey = '';       // 原站筛选字段名（watk / matk）
+  let hotAtkFilterNative = false; // 是否写入了原站 MK.f + renderSheet（原生服务端筛选）
 
   function getHotAtkDays() {
     if (hotAtkDaysCache == null) {
@@ -836,10 +838,10 @@
     for (const tr of hidden) tr.classList.remove('mw-ha-hide');
   }
 
-  // 从挂单表格行读取攻击力数值（优先 .c-watk / [data-atk] 等，再回退到 b.mn 或行内文本中的数字）
+  // 从挂单表格行读取攻击力数值（优先 .c-watk / .c-matk / [data-atk] 等，再回退到 b.mn 或行内文本中的数字）
   function hotAtkFromRow(tr) {
     if (!tr || !tr.querySelector) return null;
-    const el = tr.querySelector('.c-watk, .c-atk, [data-atk], [data-watk], [data-matk]');
+    const el = tr.querySelector('.c-watk, .c-matk, .c-atk, [data-atk], [data-watk], [data-matk]');
     if (!el) return null;
     const ds = el.dataset || {};
     let raw = (ds.atk != null && ds.atk !== '') ? ds.atk
@@ -855,9 +857,62 @@
     return raw !== '' && isFinite(n) && n > 0 ? n : null;
   }
 
-  // 给下方挂单表格应用精确攻击力筛选：不匹配的行加 .mw-ha-hide（不删 DOM，不影响 readRows/基线）
+  // 原站原生筛选环境：market.js 顶层 MK.f / renderSheet / ifsSet 在页面全局词法作用域中，可从注入脚本直接访问
+  function hotAtkNativeEnv() {
+    try {
+      if (typeof MK === 'undefined' || !MK || typeof MK !== 'object' || !MK.f || typeof renderSheet !== 'function') return null;
+      return {
+        MK: MK,
+        set: (typeof ifsSet === 'function') ? ifsSet : function (k, v) { if (v == null) delete MK.f[k]; else MK.f[k] = v; },
+        render: renderSheet
+      };
+    } catch (e) { return null; }
+  }
+
+  // 攻击力筛选字段：魔杖/法杖（子类 137/138）走 matk，其余物理武器走 watk；未知时按该档成交的 st 多数决
+  function hotAtkStatKeyFor(itemId, atk) {
+    try {
+      if (window.MW && MW.items && typeof MW.items.fixedStat === 'function') {
+        const fs = MW.items.fixedStat(Math.floor(Number(itemId) / 10000));
+        if (fs === 'matk' || fs === 'watk') return fs;
+      }
+    } catch (e) { /* ignore */ }
+    try {
+      const L = (typeof LIVE !== 'undefined' && LIVE) || window.LIVE;
+      const s = L && L.sales && itemId ? L.sales[itemId] : null;
+      const rows = s && Array.isArray(s.rows) ? s.rows : [];
+      let w = 0, m = 0;
+      for (const r of rows) {
+        if (!r || !r.st || Number(r.p) <= 0 || atkFromStats(r.st) !== atk) continue;
+        if (Number(r.st.matk) > Number(r.st.watk || 0)) m++; else w++;
+      }
+      if (m > w) return 'matk';
+    } catch (e) { /* ignore */ }
+    return 'watk';
+  }
+
+  function nativePairMatches(cur, atk) {
+    return Array.isArray(cur) && cur.length >= 2 && Number(cur[0]) === Number(atk) && Number(cur[1]) === Number(atk);
+  }
+
+  // 清除由本横条写入的原站精确筛选（只删仍等于我们写入值的那一项，不覆盖用户手动改的其他筛选）
+  function clearNativeHotAtkFilter(renderAfter) {
+    if (!hotAtkFilterNative) return;
+    const env = hotAtkNativeEnv();
+    if (env && hotAtkFilterKey && hotAtkFilterAtk != null && nativePairMatches(env.MK.f[hotAtkFilterKey], hotAtkFilterAtk)) {
+      env.set(hotAtkFilterKey, null);
+      env.MK.page = 0;
+      if (renderAfter) { try { env.render(); } catch (e) { /* ignore */ } }
+    }
+  }
+
+  // 给下方挂单表格应用精确攻击力筛选（仅 DOM 回退用；原生模式由站点 MK.f/renderSheet 服务端筛选）
   function applyHotAtkRowFilter(tbl, itemId) {
     if (!tbl) return { active: false, matched: 0, total: 0 };
+    if (hotAtkFilterNative) {
+      clearHotAtkRowClasses(tbl);
+      return { active: hotAtkFilterAtk != null && hotAtkFilterItemId === itemId, matched: 0, total: 0 };
+    }
     const canFilter = hotAtkFilterAtk != null && hotAtkFilterItemId === itemId && listTabActive();
     if (!canFilter) {
       clearHotAtkRowClasses(tbl);
@@ -873,18 +928,45 @@
     return { active: true, matched: matched, total: trs.length };
   }
 
+  function resetHotAtkFilterVars() {
+    hotAtkFilterAtk = null;
+    hotAtkFilterItemId = '';
+    hotAtkFilterKey = '';
+    hotAtkFilterNative = false;
+  }
+
   function getHotAtkFilter() {
-    return { atk: hotAtkFilterAtk, itemId: hotAtkFilterItemId };
+    return { atk: hotAtkFilterAtk, itemId: hotAtkFilterItemId, key: hotAtkFilterKey, native: hotAtkFilterNative };
   }
 
   function setHotAtkFilter(atk) {
     const n = Number(atk);
     if (atk == null || atk === '' || !isFinite(n) || !(n > 0)) {
-      hotAtkFilterAtk = null;
+      clearNativeHotAtkFilter(true);
+      resetHotAtkFilterVars();
       clearHotAtkRowClasses(document.getElementById('tbl'));
     } else {
-      hotAtkFilterAtk = n;
-      hotAtkFilterItemId = String(getItemId() || '');
+      const itemId = String(getItemId() || '');
+      const env = hotAtkNativeEnv();
+      if (env) {
+        const key = hotAtkStatKeyFor(itemId, n);
+        if (hotAtkFilterNative && hotAtkFilterKey && hotAtkFilterKey !== key) clearNativeHotAtkFilter(false);
+        env.set(key, [n, n]);
+        // 原站 FILT.v（走势档位点选）会在 filtParams 里把 min/max 向 FILT.v 收缩，导致精确档位被改写成其他区间，这里清掉
+        try { if (typeof FILT !== 'undefined' && FILT && FILT.v != null) FILT.v = null; } catch (e) { /* ignore */ }
+        env.MK.page = 0;
+        try { if (typeof TAB !== 'undefined' && TAB !== 'list') TAB = 'list'; } catch (e) { /* ignore */ }
+        hotAtkFilterAtk = n;
+        hotAtkFilterItemId = itemId;
+        hotAtkFilterKey = key;
+        hotAtkFilterNative = true;
+        try { env.render(); } catch (e) { /* ignore */ }
+      } else {
+        hotAtkFilterAtk = n;
+        hotAtkFilterItemId = itemId;
+        hotAtkFilterKey = '';
+        hotAtkFilterNative = false;
+      }
     }
     try { enhanceHotAtkBar(); } catch (e) { /* ignore */ }
     return hotAtkFilterAtk;
@@ -942,11 +1024,18 @@
     try { visible = phElVisible(tbl); } catch (e) { visible = true; }
     const L = (typeof LIVE !== 'undefined' && LIVE) || window.LIVE;
     const itemId = String(getItemId() || '');
-    // 切换物品时自动取消上一个物品的攻击力筛选并还原行显示
+    // 切换物品时自动取消上一个物品的攻击力筛选（含原生 MK.f）并还原行显示
     if (hotAtkFilterItemId && hotAtkFilterItemId !== itemId) {
-      hotAtkFilterAtk = null;
-      hotAtkFilterItemId = '';
+      clearNativeHotAtkFilter(true);
+      resetHotAtkFilterVars();
       clearHotAtkRowClasses(tbl);
+    } else if (hotAtkFilterNative && hotAtkFilterAtk != null) {
+      // 双向同步：用户点了原站原生筛选标签上的 × 或手动改了范围时，横条高亮/提示同步取消
+      const env = hotAtkNativeEnv();
+      if (!env || !nativePairMatches(env.MK.f[hotAtkFilterKey], hotAtkFilterAtk)) {
+        resetHotAtkFilterVars();
+        clearHotAtkRowClasses(tbl);
+      }
     }
     const s = (L && L.sales && itemId) ? L.sales[itemId] : null;
     const rows = (s && Array.isArray(s.rows)) ? s.rows : null;
@@ -957,7 +1046,8 @@
       if (atkFromStats(rows[i] && rows[i].st) != null) { anyAtk = true; break; }
     }
     if (!anyAtk) {
-      hotAtkFilterAtk = null;
+      clearNativeHotAtkFilter(false);
+      resetHotAtkFilterVars();
       clearHotAtkRowClasses(tbl);
       removeHotAtkBar();
       return;
@@ -1027,7 +1117,9 @@
     }
     const fselBtn = bar.querySelector('.ha-fsel');
     if (fselBtn && activeFilter != null) {
-      fselBtn.textContent = '仅看 ' + activeFilter + '攻（' + filterInfo.matched + ' 件）✕';
+      fselBtn.textContent = hotAtkFilterNative
+        ? ('仅看 ' + activeFilter + '攻 ✕')
+        : ('仅看 ' + activeFilter + '攻（' + filterInfo.matched + ' 件）✕');
     }
 
     // 容器悬停显示完整排行榜（如悬停在子 chip 上则由子 chip 自己的 title 覆盖显示单档详情）
