@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         mesos.watch 新上架监控（30秒刷新 + 多物品 + 浏览器通知）
 // @namespace    https://mesos.watch/
-// @version      3.37.1
+// @version      3.38.0
 // @updateURL    https://raw.githubusercontent.com/refanbanzhang/mesos-userscript/main/mesos-new-listing-monitor.user.js
 // @downloadURL  https://raw.githubusercontent.com/refanbanzhang/mesos-userscript/main/mesos-new-listing-monitor.user.js
 // @description  打开页面后右下角默认只显示「新上架监控」小按钮，点击才展开面板（默认不开启监控，展开后点「开启监控」开始）；面板可拖动标题栏移动、拖动右下角调整大小并自动记住位置和大小。定时刷新在售列表保持“出现”最新在前；自己勾选要监控哪些物品标签页，也可手动添加物品 ID；每个物品独立设置价格上限（留空 = 不限）、数量下限、装备可升级次数下限和攻击力下限（只通知单价低于该物品上限、数量不少于下限、剩余可升级次数与攻击力均不少于要求的新上架）；发现新上架时发送浏览器通知（通知正文带物品名、可升级次数与攻击力），点击通知或面板里的「新上架位置」可看原站房间小地图和红点定位，并有「推送历史」查看所有被推送过的新上架位置图；检查间隔可自定义。
@@ -25,7 +25,7 @@
   window.__mwNewMonitorLoaded = true;
   // 运行标记：在控制台输入 document.documentElement.dataset.mwNm 可确认脚本是否真的执行了
   try { document.documentElement.setAttribute('data-mw-nm', '1'); } catch (e) { /* ignore */ }
-  const VERSION = '3.37.1';
+  const VERSION = '3.38.0';
 
   // ======================= 配置 =======================
   const CFG = {
@@ -61,7 +61,6 @@
   const LS_INT = 'mw-nm-int-v1';
   const LS_IDS = 'mw-nm-ids-v1';
   const LS_TABSEL = 'mw-nm-tabsel-v1'; // 每个标签页的勾选状态
-  const LS_MINQTY = 'mw-nm-minqty-v1'; // 全局数量下限（只通知数量不少于它的挂单）
   const LS_ITEMFILTER = 'mw-nm-itemfilter-v1'; // 单个物品独立条件：价格上限 / 数量下限
   const LS_GEOM = 'mw-nm-geom-v3';      // 面板位置和大小 { left, top, width, height }（v3：三栏工作台默认宽度 960）
   const LS_GEOM_OLD = 'mw-nm-geom-v2';  // 上一版几何记录（v2：两栏默认 800，升级时迁移一次）
@@ -95,8 +94,7 @@
     tabSel: new Map(),           // Map<itemId, boolean>：用户对每个标签页的勾选（没有记录时用 tabDefault）
     tabDefault: true,            // 未记录的标签页默认是否监控；用户手动勾选过后新标签默认不自动监控
     openTabsSig: '',             // 当前打开的标签页列表签名（用于刷新勾选列表）
-    minQty: null,                // 全局数量下限：只通知数量（总个数）不少于它的挂单；null = 不限
-    itemFilters: new Map(),      // Map<itemId, {p?: number, q?: number|null, s?: number, a?: number}>：p = 该物品自己的价格上限（缺省 = 不限），q = 数量下限（缺省 = 跟随全局，null = 不限），s = 装备剩余可升级次数下限（缺省 = 不限），a = 装备攻击力下限（缺省 = 不限）
+    itemFilters: new Map(),      // Map<itemId, {p?: number, q?: number|null, s?: number, a?: number}>：p = 该物品自己的价格上限（缺省 = 不限），q = 数量下限（缺省 = 默认 1，null = 不限），s = 装备剩余可升级次数下限（缺省 = 不限），a = 装备攻击力下限（缺省 = 不限）
     intervalSec: Math.round(CFG.intervalMs / 1000), // 检查间隔（秒），面板可改
     manualIds: [],               // 手动添加的物品 ID 列表（不依赖标签页，始终监控）
     itemNames: new Map(),        // Map<itemId, name>：从接口/站点数据里拿到的物品名缓存
@@ -190,7 +188,7 @@
   }
 
   // 取某个物品实际生效的通知条件：价格上限只看该物品自己的设置（缺省 = 不限）；
-  // 数量下限没单独设置时跟随全局；可升级次数、攻击力只看该物品自己的设置（缺省 = 不限，仅对装备生效）
+  // 数量下限没单独设置时默认 1（填「不限」= null 不限数量）；可升级次数、攻击力只看该物品自己的设置（缺省 = 不限，仅对装备生效）
   // 返回 { priceMax, minQty, minSlots, minAtk, ownPrice, ownQty, ownSlots, ownAtk }
   function getItemFilter(id) {
     const o = id != null ? state.itemFilters.get(String(id)) : null;
@@ -200,7 +198,7 @@
     const ownAtk = hasOwn(o, 'a');
     return {
       priceMax: ownPrice ? o.p : null,
-      minQty: ownQty ? o.q : state.minQty,
+      minQty: ownQty ? o.q : 1,
       minSlots: ownSlots ? o.s : null,
       minAtk: ownAtk ? o.a : null,
       ownPrice: ownPrice,
@@ -265,7 +263,7 @@
 
   // 解析单个物品条件的输入（价格没有全局默认，每个物品独立设置）：
   // 价格 'p'：'' 或 '不限|无|off|-' = 不限制价格；数字 = 该物品自己的价格上限
-  // 数量 'q'：'' = 跟随全局；'不限|无|off|-' = 该物品不限数量；数字 = 该物品自己的数量下限
+  // 数量 'q'：'' = 恢复默认 1；'不限|无|off|-' = 该物品不限数量；数字 = 该物品自己的数量下限
   // 可升级次数 's'（装备剩余可升级次数）：'' 或 '不限|无|off|-' = 不限制；数字 = 要求可升级次数 ≥ 该值
   // 攻击力 'a'（装备攻击力，watk/matk 取大者）：'' 或 '不限|无|off|-' = 不限制；数字 = 要求攻击力 ≥ 该值
   // 返回 { ok, own, value }（own=false 表示不单独设置；own=true 且 value=null 表示「不限」）
@@ -352,7 +350,7 @@
     } catch (e) { state.itemFilters = new Map(); }
   }
 
-  // 设置单个物品的独立条件：kind 'p'（该物品的价格上限，空/不限 = 不限制）/ 'q'（数量下限，'' = 跟随全局）/ 's'（可升级次数下限，空/不限 = 不限制）/ 'a'（攻击力下限，空/不限 = 不限制）
+  // 设置单个物品的独立条件：kind 'p'（该物品的价格上限，空/不限 = 不限制）/ 'q'（数量下限，'' = 恢复默认 1，不限 = null）/ 's'（可升级次数下限，空/不限 = 不限制）/ 'a'（攻击力下限，空/不限 = 不限制）
   // 返回 { ok, own, value }；非法输入不改动并返回 { ok: false }
   function setItemFilter(id, kind, raw, silent) {
     const sid = String(id);
@@ -378,9 +376,9 @@
     return r;
   }
 
-  // 单个物品输入框里显示的文字：未单独设置 = 空；数量不限 = 「不限」；否则显示完整数值
+  // 单个物品输入框里显示的文字：未单独设置时数量默认显示 1、其余显示空；数量不限 = 「不限」；否则显示完整数值
   function perInputValue(kind, o) {
-    if (!hasOwn(o, kind)) return '';
+    if (!hasOwn(o, kind)) return kind === 'q' ? '1' : '';
     const v = o[kind];
     if (v == null) return '不限';
     return String(v);
@@ -388,7 +386,7 @@
 
   // 按通知条件过滤要通知的新挂单：价格上限（单价 < 该物品自己的上限，没设 = 不限）、数量下限（数量 >= 下限）
   // 和装备可升级次数下限（r.slots >= 下限）、攻击力下限（r.atk >= 下限）（没设 = 不限；非装备挂单没有 slots/atk 字段，不受这两项影响）同时生效
-  // 传入物品 ID 时使用该物品自己的条件（数量没单独设置则跟随全局）
+  // 传入物品 ID 时使用该物品自己的条件（数量没单独设置则默认 1）
   // 返回 { list, hiddenPrice, hiddenQty, hiddenSlots, hiddenAtk, hidden, hiddenRows }；hiddenRows 记录被过滤的原因与阈值，用于提示文案
   function applyNotifyFilter(added, id, name) {
     const f = getItemFilter(id);
@@ -428,33 +426,6 @@
     if (!m) return null;
     const v = parseInt(m[1], 10);
     return (isFinite(v) && v > 0) ? v : null;
-  }
-
-  function minQtyLabel() {
-    return state.minQty == null ? '不限' : state.minQty + ' 个';
-  }
-
-  // 设置数量下限：只有数量不少于它（>=）的新上架才通知；null/空 = 不限
-  function setMinQty(v, silent) {
-    let num = null;
-    if (v != null && String(v).trim() !== '') {
-      const parsed = typeof v === 'number' ? (isFinite(v) && v > 0 ? Math.round(v) : null) : parseQtyText(v);
-      num = parsed && parsed > 0 ? Math.round(parsed) : null;
-    }
-    const changed = num !== state.minQty;
-    state.minQty = num;
-    if (!silent) {
-      try {
-        if (num == null) localStorage.removeItem(LS_MINQTY);
-        else localStorage.setItem(LS_MINQTY, String(num));
-      } catch (e) { /* ignore */ }
-      cfgTouch();
-    }
-    updateUI();
-    if (!silent && changed) {
-      setMsg(num == null ? '已取消数量限制：所有数量的新上架都会通知。' : '数量下限已设为不少于 ' + num + ' 个：只有数量达到 ' + num + ' 个及以上的新上架才会通知。');
-    }
-    return num;
   }
 
   // 把被过滤的挂单按“原因 + 阈值”分组（不同物品可能设了不同的价格上限 / 数量下限）
@@ -522,7 +493,6 @@
       if (o && hasOwn(o, 'a')) ownAtk++;
     }
     const parts = [];
-    if (state.minQty != null) parts.push('数量不少于 ' + state.minQty + ' 个');
     if (ownQty) parts.push(ownQty + ' 个物品单独设置了数量下限');
     if (ownPrice) parts.push(ownPrice + ' 个物品单独设置了价格上限');
     if (ownSlots) parts.push(ownSlots + ' 个物品单独设置了可升级次数下限');
@@ -2889,7 +2859,7 @@
   }
 
   // ======================= 监控配置云同步（与成交价共用私有 Gist，文件 mw-config.json） =======================
-  // 同步内容：检查间隔、全局数量下限、手动添加的物品 ID、标签页勾选、逐物品条件、配色、提示音、买入价配置。
+  // 同步内容：检查间隔、手动添加的物品 ID、标签页勾选、逐物品条件、配色、提示音、买入价配置。
   // 不同步：面板位置/大小（跟屏幕有关）、监控开关、推送历史、Gist Token / Gist ID。
   // 冲突策略：按文档 updatedAt 后写覆盖（本地修改取 max(当前时间, 上次 + 1) 保证单调递增）；
   //   每次同步先拉取云端配置，云端更新则应用到本地，否则把本地回写云端。
@@ -2965,7 +2935,6 @@
     const buy = getBuyConfig();
     return {
       intervalSec: state.intervalSec,
-      minQty: state.minQty == null ? null : state.minQty,
       manualIds: state.manualIds.slice(),
       tabSel: { def: !!state.tabDefault, map: tabMap },
       itemFilters: filters,
@@ -3039,11 +3008,6 @@
     if (typeof src.intervalSec === 'number' && isFinite(src.intervalSec)) {
       out.intervalSec = Math.max(CFG.minIntervalSec, Math.min(CFG.maxIntervalSec, Math.round(src.intervalSec)));
     } else out.intervalSec = b.intervalSec;
-    if (hasOwn(src, 'minQty')) {
-      if (src.minQty === null) out.minQty = null;
-      else if (typeof src.minQty === 'number' && isFinite(src.minQty) && src.minQty > 0) out.minQty = Math.round(src.minQty);
-      else out.minQty = b.minQty;
-    } else out.minQty = b.minQty;
     if (Array.isArray(src.manualIds)) {
       const ids = [];
       const seen = new Set();
@@ -3086,13 +3050,6 @@
       if (typeof c.intervalSec === 'number') {
         try { localStorage.setItem(LS_INT, String(c.intervalSec)); } catch (e) { /* ignore */ }
         setIntervalSec(c.intervalSec, true);
-      }
-      if (hasOwn(c, 'minQty')) {
-        try {
-          if (c.minQty == null) localStorage.removeItem(LS_MINQTY);
-          else localStorage.setItem(LS_MINQTY, String(c.minQty));
-        } catch (e) { /* ignore */ }
-        setMinQty(c.minQty, true);
       }
       if (Array.isArray(c.manualIds)) {
         state.manualIds = c.manualIds.slice();
@@ -5555,7 +5512,7 @@
     });
 
     // 通知条件（DOM 回退模式）：价格从价格文本解析（如 “25/个”、“1.2m/个”），数量从数量文本解析（如 “15个”、“900个 · 9组”）
-    // 当前物品单独设置过条件就用自己的，否则跟随全局
+    // 当前物品按逐物品条件过滤（数量未单独设置默认 1）
     const curName = getItemName();
     const eff = getItemFilter(curId || null);
     const hiddenRecs = [];
@@ -6106,7 +6063,7 @@
       '#mw-nm-panel .mw-nm-tabrow .mw-nm-itemfilter{padding-left:19px;width:100%;max-width:356px}',
       '#mw-nm-panel .mw-nm-iff{display:flex;align-items:center;gap:2px;flex:1 1 0;min-width:0}',
       '#mw-nm-panel .mw-nm-tabrow .mw-nm-iff:first-child{flex-grow:1.3}',
-      '#mw-nm-panel .mw-nm-itemfilter i{font-style:normal;color:rgba(235,235,245,.5);flex:0 0 auto;font-size:10px;line-height:1}',
+      '#mw-nm-panel .mw-nm-itemfilter .mw-nm-iflab{display:inline-block;width:auto;min-width:22px;padding:0;margin:0;font-style:normal;color:rgba(235,235,245,.6);flex:0 0 auto;font-size:11px;font-weight:500;line-height:1.2;white-space:nowrap;overflow:visible}',
       '#mw-nm-panel .mw-nm-itemfilter input{flex:1 1 auto;width:0;min-width:0;height:22px;padding:0 5px;border-radius:5px;border:1px solid rgba(255,255,255,.1);background:rgba(0,0,0,.22);color:#f5f5f7;font:600 11px/1 -apple-system,BlinkMacSystemFont,"SF Pro Text",sans-serif;text-align:right;outline:none;box-shadow:inset 0 1px 1px rgba(0,0,0,.16)}',
       '#mw-nm-panel .mw-nm-itemfilter input::placeholder{color:rgba(235,235,245,.3);font-weight:400}',
       '#mw-nm-panel .mw-nm-itemfilter input.own{border-color:rgba(var(--mw-nm-acc-rgb),.55);background:rgba(var(--mw-nm-acc-rgb),.13);color:var(--mw-nm-acc-ink);box-shadow:none}',
@@ -6440,7 +6397,7 @@
       '#mw-nm-panel .mw-nm-perrow{padding:6px 8px;border:.5px solid var(--mw-nm-hair);border-radius:8px;background:var(--mw-nm-card);color:var(--mw-nm-txt)}',
       '#mw-nm-panel .mw-nm-perrow:hover{border-color:var(--mw-nm-hair);background:var(--mw-nm-fill)}',
       '#mw-nm-panel .mw-nm-tabrow:not(.off){background:rgba(var(--mw-nm-acc-rgb),.06);border-color:rgba(var(--mw-nm-acc-rgb),.22)}',
-      '#mw-nm-panel .mw-nm-itemfilter i{color:var(--mw-nm-ter)}',
+      '#mw-nm-panel .mw-nm-itemfilter .mw-nm-iflab{color:var(--mw-nm-sec)}',
       '#mw-nm-panel .mw-nm-itemfilter input{height:22px;border:.5px solid var(--mw-nm-input-bd);border-radius:5px;background:var(--mw-nm-input);box-shadow:none;color:var(--mw-nm-txt);font-size:11px;font-weight:500}',
       '#mw-nm-panel .mw-nm-itemfilter input::placeholder{color:var(--mw-nm-ter);font-weight:400}',
       '#mw-nm-panel .mw-nm-itemfilter input.own{border-color:rgba(var(--mw-nm-acc-rgb),.55);background:rgba(var(--mw-nm-acc-rgb),.1);color:var(--mw-nm-txt);box-shadow:none}',
@@ -6833,7 +6790,8 @@
   function makeItemFilterControls(id, name) {
     const wrap = uiDoc().createElement('span');
     wrap.className = 'mw-nm-itemfilter';
-    const l1 = wrap.ownerDocument.createElement('i');
+    const l1 = wrap.ownerDocument.createElement('span');
+    l1.className = 'mw-nm-iflab';
     l1.textContent = '价≤';
     const ip = wrap.ownerDocument.createElement('input');
     ip.type = 'text';
@@ -6845,7 +6803,8 @@
     ip.setAttribute('spellcheck', 'false');
     ip.setAttribute('aria-label', name + ' 的单独价格上限');
     const idoc = wrap.ownerDocument;
-    const l2 = idoc.createElement('i');
+    const l2 = idoc.createElement('span');
+    l2.className = 'mw-nm-iflab';
     l2.textContent = '量≥';
     const iq = idoc.createElement('input');
     iq.type = 'text';
@@ -6856,7 +6815,8 @@
     iq.setAttribute('autocomplete', 'off');
     iq.setAttribute('spellcheck', 'false');
     iq.setAttribute('aria-label', name + ' 的单独数量下限');
-    const l3 = idoc.createElement('i');
+    const l3 = idoc.createElement('span');
+    l3.className = 'mw-nm-iflab';
     l3.textContent = '升≥';
     const is = idoc.createElement('input');
     is.type = 'text';
@@ -6867,7 +6827,8 @@
     is.setAttribute('autocomplete', 'off');
     is.setAttribute('spellcheck', 'false');
     is.setAttribute('aria-label', name + ' 的装备可升级次数下限');
-    const l4 = idoc.createElement('i');
+    const l4 = idoc.createElement('span');
+    l4.className = 'mw-nm-iflab';
     l4.textContent = '攻≥';
     const ia = idoc.createElement('input');
     ia.type = 'text';
@@ -6889,10 +6850,9 @@
   }
 
   function itemRowTitle(id, name, manual) {
-    const gq = state.minQty == null ? '不限' : state.minQty + ' 个';
     return (manual ? '手动监控：' : '') + name + '（ID ' + id + '）' +
       '\n当前生效：' + itemFilterDesc(id) +
-      '\n价格上限：留空 = 不限，填数字（支持 8m / 350k 写法）= 只对这个物品生效；数量下限：留空 = 跟随全局（' + gq + '），填「不限」= 这个物品不限数量，填数字 = 数量达到这个数及以上才通知；可升级次数（装备）：留空 = 不限，填数字 = 只通知剩余可升级次数达到这个数及以上的装备挂单；攻击力（装备）：留空 = 不限，填数字 = 只通知攻击力达到这个数及以上的装备挂单（非装备挂单均不受影响）。';
+      '\n价格上限：留空 = 不限，填数字（支持 8m / 350k 写法）= 只对这个物品生效；数量下限：默认 1 个，填数字 = 数量达到这个数及以上才通知，填「不限」= 不限制数量，清空恢复默认 1；可升级次数（装备）：留空 = 不限，填数字 = 只通知剩余可升级次数达到这个数及以上的装备挂单；攻击力（装备）：留空 = 不限，填数字 = 只通知攻击力达到这个数及以上的装备挂单（非装备挂单均不受影响）。';
   }
 
   // 同步某一行的名称、条件输入框的值 / 占位符 / 高亮与悬浮说明（输入中的框不覆盖）
@@ -6917,7 +6877,7 @@
     }
     if (iq) {
       if (doc.activeElement !== iq) iq.value = perInputValue('q', o);
-      iq.placeholder = state.minQty == null ? '不限' : String(state.minQty);
+      iq.placeholder = '1';
       iq.classList.toggle('own', ownQ);
     }
     if (is) {
@@ -7108,22 +7068,6 @@
     if (intSum) {
       intSum.textContent = intervalZh(state.intervalSec);
       intSum.title = '每 ' + intervalZh(state.intervalSec) + '检查一次（点「设置」可改）';
-    }
-    const qtySum = q('qtySum');
-    if (qtySum) {
-      qtySum.textContent = state.minQty == null ? '不限' : '≥ ' + state.minQty + ' 个';
-      qtySum.title = state.minQty == null ? '数量不限（点「设置」可改）' : '只通知数量不少于 ' + state.minQty + ' 个的新上架';
-    }
-    const qInp = q('minQty');
-    if (qInp) {
-      if (doc.activeElement !== qInp) qInp.value = state.minQty == null ? '' : String(state.minQty);
-      qInp.placeholder = '不限';
-    }
-    const qWrap = q('qtyWrap');
-    if (qWrap) {
-      qWrap.title = state.minQty == null
-        ? '数量下限：不限（所有数量的新上架都通知）。填数字后只通知数量不少于它的新上架（例如填 1：1 个及以上才通知，装备填 1 即可）'
-        : '只通知数量不少于 ' + state.minQty + ' 个的新上架（留空 = 不限）';
     }
 
     // 已打开标签页的勾选列表：自己勾选要监控哪些标签页
@@ -7350,7 +7294,7 @@
       '  <button type="button" class="mw-nm-btn mw-nm-icobtn" data-act="openStats" data-el="statsBtn" title="查看已买到记录与成本统计" aria-label="成本统计">' + icoSvg('chart') + '<span class="mw-nm-sr">成本统计</span></button>',
       '  <button type="button" class="mw-nm-btn mw-nm-icobtn mw-nm-theme-btn" data-act="theme" title="配色：换个面板颜色" aria-label="配色" aria-expanded="false">' + icoSvg('palette') + '<i class="mw-nm-theme-dot" aria-hidden="true"></i><span class="mw-nm-sr">配色</span></button>',
       '  <button type="button" class="mw-nm-btn mw-nm-icobtn mw-nm-syncbtn" data-act="sync" title="成交价历史与 Gist 同步：本地成交归档、私有 Gist 云同步与配置同步" aria-label="成交价历史与 Gist 同步" aria-expanded="false">' + icoSvg('cloud') + '<span class="mw-nm-sr">成交价历史与 Gist 同步</span></button>',
-      '  <button type="button" class="mw-nm-btn mw-nm-icobtn mw-nm-setbtn" data-act="settings" title="打开设置：运行状态、检查间隔、数量下限、监控的标签页与逐物品条件" aria-label="设置" aria-expanded="false">' + icoSvg('gear') + '<span class="mw-nm-sr">设置</span></button>',
+      '  <button type="button" class="mw-nm-btn mw-nm-icobtn mw-nm-setbtn" data-act="settings" title="打开设置：运行状态、检查间隔、监控的标签页与逐物品条件" aria-label="设置" aria-expanded="false">' + icoSvg('gear') + '<span class="mw-nm-sr">设置</span></button>',
       '</div>',
       '<div class="mw-nm-set" data-el="setPage" hidden>',
       '  <div class="mw-nm-set-head"><b>设置</b><em>改好后点「保存」收起设置</em><button type="button" class="mw-nm-set-x" data-act="saveSettings" title="保存并收起设置（Esc）" aria-label="保存并关闭设置">' + icoSvg('x', 12) + '<span class="mw-nm-sr">保存并关闭设置</span></button></div>',
@@ -7366,15 +7310,13 @@
       '            <span>上次检查</span><b data-el="last">—</b>',
       '            <span>下次检查</span><b data-el="next">—</b>',
       '            <span>检查间隔</span><b data-el="intSum">30 秒</b>',
-      '            <span>数量 ≥</span><b data-el="qtySum">不限</b>',
       '            <span>监控物品</span><b data-el="items">—</b>',
       '          </div>',
       '        </section>',
       '        <section class="mw-nm-set-card">',
-      '          <div class="mw-nm-set-tt">检查频率与数量</div>',
+      '          <div class="mw-nm-set-tt">检查频率</div>',
       '          <div class="mw-nm-set-row"><span>检查间隔</span><b class="mw-nm-int" data-el="intWrap"><span class="mw-nm-stepper"><button type="button" class="mw-nm-step-btn" data-act="step" data-target="interval" data-delta="-5" title="减少 5 秒" aria-label="检查间隔减少 5 秒">−</button><input type="number" data-el="interval" min="5" max="3600" step="1" value="30" inputmode="numeric" aria-label="检查间隔（秒）"><button type="button" class="mw-nm-step-btn" data-act="step" data-target="interval" data-delta="5" title="增加 5 秒" aria-label="检查间隔增加 5 秒">+</button></span><i>秒</i></b></div>',
-      '          <div class="mw-nm-set-row"><span>数量 ≥</span><b class="mw-nm-int mw-nm-qty" data-el="qtyWrap"><span class="mw-nm-stepper"><button type="button" class="mw-nm-step-btn" data-act="step" data-target="minQty" data-delta="-1" title="减少 1 个" aria-label="数量下限减少 1 个">−</button><input type="text" data-el="minQty" value="" inputmode="numeric" autocomplete="off" spellcheck="false" placeholder="不限" aria-label="只通知数量不少于这个数的新上架（全局）"><button type="button" class="mw-nm-step-btn" data-act="step" data-target="minQty" data-delta="1" title="增加 1 个" aria-label="数量下限增加 1 个">+</button></span><i>个</i></b></div>',
-      '          <div class="mw-nm-set-tip">检查间隔可用 − / ＋ 按钮按 5 秒步进，也可直接输入后回车；数量下限可用 − / ＋ 按 1 个步进，留空 = 不限（所有数量都通知）。</div>',
+      '          <div class="mw-nm-set-tip">检查间隔可用 − / ＋ 按钮按 5 秒步进，也可直接输入后回车。</div>',
       '        </section>',
       '        <section class="mw-nm-set-card">',
       '          <div class="mw-nm-set-tt">手动添加物品</div>',
@@ -7383,7 +7325,7 @@
       '            <button type="button" class="mw-nm-btn mw-nm-icobtn" data-act="addId" title="添加后即使没有打开这个物品的标签页也会一直监控" aria-label="添加">' + icoSvg('plus') + '<span class="mw-nm-sr">添加</span></button>',
       '          </div>',
       '          <div class="mw-nm-manuals" data-el="ids" hidden></div>',
-      '          <div class="mw-nm-set-tip">添加后即使没有打开这个物品的标签页也会一直监控；每行可单独设置价≤ / 量≥ / 升≥ / 攻≥。</div>',
+      '          <div class="mw-nm-set-tip">添加后即使没有打开这个物品的标签页也会一直监控；每行可单独设置价≤ / 量≥ / 升≥ / 攻≥（量≥ 默认 1）。</div>',
       '        </section>',
       '      </div>',
       '      <div class="mw-nm-set-right">',
@@ -7399,7 +7341,7 @@
       '        <section class="mw-nm-set-card">',
       '          <div class="mw-nm-tabs-head"><span data-el="tabsHead">监控的标签页</span><span class="mw-nm-tabs-act"><button type="button" data-act="tabsAll" title="全选：勾选所有已打开的物品标签页" aria-label="全选所有标签页">' + icoSvg('checkAll', 12) + '<span class="mw-nm-sr">全选</span></button><button type="button" data-act="tabsNone" title="全不选：取消勾选所有标签页" aria-label="取消勾选所有标签页">' + icoSvg('clearAll', 12) + '<span class="mw-nm-sr">全不选</span></button></span></div>',
       '          <div class="mw-nm-tabs" data-el="tabs"></div>',
-      '          <div class="mw-nm-set-tip">勾选要监控的标签页；每行价≤ / 量≥ / 升≥ / 攻≥ 只对该物品生效（价格留空 = 不限，数量留空 = 跟随全局）。</div>',
+      '          <div class="mw-nm-set-tip">勾选要监控的标签页；每行价≤ / 量≥ / 升≥ / 攻≥ 只对该物品生效（量≥ 默认 1，清空恢复默认 1、填「不限」= 不限数量；其余留空 = 不限）。</div>',
       '        </section>',
       '      </div>',
       '    </div>',
@@ -7424,7 +7366,6 @@
       '  </div>',
       '  <div class="mw-nm-set-foot"><span class="mw-nm-set-hint">输入后自动保存 · 同步结果见上方状态</span><button type="button" class="mw-nm-btn primary mw-nm-icobtn" data-act="closeSync" title="完成并关闭（Esc）" aria-label="完成">' + icoSvg('save') + '<span class="mw-nm-sr">完成</span></button></div>',
       '</div>',
-
       '<div class="mw-nm-resize" data-el="resize" title="拖动调整面板大小" aria-hidden="true"></div>',
     ].join('');
   }
@@ -7463,10 +7404,6 @@
         const delta = parseInt(b.getAttribute('data-delta'), 10) || 0;
         if (target === 'interval') {
           setIntervalSec(Math.max(CFG.minIntervalSec, Math.min(CFG.maxIntervalSec, state.intervalSec + delta)));
-        } else if (target === 'minQty') {
-          const cur = state.minQty == null ? 0 : state.minQty;
-          const nx = Math.max(0, cur + delta);
-          setMinQty(nx > 0 ? nx : null);
         }
         return;
       }
@@ -7515,7 +7452,7 @@
         t.value = '';
       } else if (ev.key === 'Enter' && t && t.getAttribute) {
         const k = t.getAttribute('data-el');
-        if (k === 'interval' || k === 'minQty' || k === 'gistToken' || k === 'gistId') { ev.preventDefault(); t.blur(); }
+        if (k === 'interval' || k === 'gistToken' || k === 'gistId') { ev.preventDefault(); t.blur(); }
         else if (t.getAttribute('data-item-id') != null && (t.getAttribute('data-kind') === 'p' || t.getAttribute('data-kind') === 'q' || t.getAttribute('data-kind') === 's' || t.getAttribute('data-kind') === 'a')) { ev.preventDefault(); t.blur(); }
       }
     });
@@ -7560,19 +7497,6 @@
         }
         return;
       }
-      if (t.getAttribute('data-el') === 'minQty') {
-        const raw = String(t.value == null ? '' : t.value).trim();
-        if (raw === '') { setMinQty(null); t.value = ''; return; }
-        const cleaned = raw.replace(/[\s,个]/g, '');
-        if (!/^\d+$/.test(cleaned) || parseInt(cleaned, 10) <= 0) {
-          setMsg('数量下限请输入大于 0 的整数（例如 10 表示数量达到 10 个及以上才通知），留空 = 不限。');
-          t.value = state.minQty == null ? '' : String(state.minQty);
-          return;
-        }
-        setMinQty(cleaned);
-        t.value = state.minQty == null ? '' : String(state.minQty);
-        return;
-      }
       const fItemId = t.getAttribute('data-item-id');
       const fKind = t.getAttribute('data-kind');
       if (fItemId != null && (fKind === 'p' || fKind === 'q' || fKind === 's' || fKind === 'a')) {
@@ -7583,7 +7507,7 @@
           setMsg(fKind === 'p'
             ? '「' + nm + '」的价格上限请输入大于 0 的数字（支持 5m / 350k 写法）；留空或填「不限」= 不限制价格。'
             : fKind === 'q'
-              ? '「' + nm + '」的数量下限请输入大于 0 的整数（如 10 表示 10 个及以上）；填「不限」= 该物品不限制数量，留空 = 跟随全局。'
+              ? '「' + nm + '」的数量下限请输入大于 0 的整数（如 10 表示 10 个及以上）；填「不限」= 不限制数量，留空 = 默认 1 个。'
               : fKind === 's'
                 ? '「' + nm + '」的可升级次数请输入大于 0 的整数（如 7 表示剩余可升级次数达到 7 次及以上才通知）；留空或填「不限」= 不限制（非装备挂单不受影响）。'
                 : '「' + nm + '」的攻击力请输入大于 0 的整数（如 92 表示攻击力达到 92 及以上才通知）；留空或填「不限」= 不限制（非装备挂单不受影响）。');
@@ -7826,14 +7750,8 @@
     } catch (e) { state.manualIds = []; }
     // 恢复标签页勾选状态（旧版“同时监控所有标签页”开关会自动迁移）
     loadTabSel();
-    // 恢复数量下限（只通知数量不少于它的挂单）
-    try {
-      const rawQty = localStorage.getItem(LS_MINQTY);
-      if (rawQty != null) {
-        const qv = Math.round(Number(rawQty));
-        if (isFinite(qv) && qv > 0) state.minQty = qv;
-      }
-    } catch (e) { /* ignore */ }
+    // 全局数量下限设置已移除：清理旧版本留下的 mw-nm-minqty-v1
+    try { localStorage.removeItem('mw-nm-minqty-v1'); } catch (e) { /* ignore */ }
     // 恢复每个物品独立设置的价格上限 / 数量下限
     loadItemFilters();
     // 恢复上次拖动/缩放后的面板位置和大小（没有记录就用默认右下角）
@@ -8064,7 +7982,6 @@
     addItem: addManualItem,
     removeItem: removeManualItem,
     manualIds: function () { return state.manualIds.slice(); },
-    setMinQty: setMinQty,
     parseQtyText: parseQtyText,
     setItemFilter: setItemFilter,
     getItemFilter: getItemFilter,
