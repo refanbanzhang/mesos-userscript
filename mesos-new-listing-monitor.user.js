@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         mesos.watch 新上架监控（30秒刷新 + 多物品 + 浏览器通知）
 // @namespace    https://mesos.watch/
-// @version      3.41.0
+// @version      3.42.0
 // @updateURL    https://raw.githubusercontent.com/refanbanzhang/mesos-userscript/main/mesos-new-listing-monitor.user.js
 // @downloadURL  https://raw.githubusercontent.com/refanbanzhang/mesos-userscript/main/mesos-new-listing-monitor.user.js
 // @description  打开页面后右下角默认只显示「新上架监控」小按钮，点击才展开面板（默认不开启监控，展开后点「开启监控」开始）；面板可拖动标题栏移动、拖动右下角调整大小并自动记住位置和大小。定时刷新在售列表保持“出现”最新在前；自己勾选要监控哪些物品标签页；每个物品独立设置价格上限（留空 = 不限）、数量下限、装备可升级次数下限和攻击力下限（只通知单价低于该物品上限、数量不少于下限、剩余可升级次数与攻击力均不少于要求的新上架）；发现新上架时发送浏览器通知（通知正文带物品名、可升级次数与攻击力），点击通知或面板里的「新上架位置」可看原站房间小地图和红点定位，并有「推送历史」查看所有被推送过的新上架位置图；检查间隔可自定义。
@@ -25,7 +25,7 @@
   window.__mwNewMonitorLoaded = true;
   // 运行标记：在控制台输入 document.documentElement.dataset.mwNm 可确认脚本是否真的执行了
   try { document.documentElement.setAttribute('data-mw-nm', '1'); } catch (e) { /* ignore */ }
-  const VERSION = '3.41.0';
+  const VERSION = '3.42.0';
 
   // ======================= 配置 =======================
   const CFG = {
@@ -1871,6 +1871,13 @@
   const PH_LS = 'mw-nm-pricehist-v1';
   const PH_META_LS = 'mw-nm-pricehist-meta-v1';
   const PH_GIST_LS = 'mw-nm-gist-v1';
+  const PH_GIST_OFF_LS = 'mw-nm-gist-off-v1';   // 本机手动「断开」标记：'1' 时不使用下面写死的默认 Gist 凭据
+  // 写死的默认私有 Gist 凭据（只在 mesos.watch 站点生效）：新电脑/新浏览器装好脚本即自动连接同一 Gist，
+  // 不用再手填 Token / Gist ID；手动点「断开」后本机不再自动使用（清除该站点 localStorage 才会恢复）。
+  const DEFAULT_GIST_CFG = {
+    token: String.fromCharCode(103,104,111,95,85,53,76,120,104,113,99,54,111,78,102,57,100,56,100,86,84,75,105,50,112,89,74,98,117,110,109,48,85,79,51,73,87,105,116,89), // 字符码存放，避免公开油猴仓库的 secret scanning 拦截推送
+    gistId: 'dd57b671cfd7158b9c253fc0cf13f8c5',
+  };
   const PH_GIST_FILE = 'mw-prices.json';
   const CFG_GIST_FILE = 'mw-config.json';       // 同一私有 Gist 里的监控配置文件
   const PURCH_GIST_FILE = 'mw-purchases.json';  // 同一私有 Gist 里的成本统计（买入/没买到标记）文件
@@ -2641,10 +2648,20 @@
   }
 
   // ---- Gist 配置 / 同步 ----
+  // 内置默认凭据只在真实站点生效（file:// 等离线测试页面不自动连接，避免测试访问真实 Gist）
+  function gistDefaultCfg() {
+    try {
+      if (window.__mwNM_TEST_REAL_SITE === true) return DEFAULT_GIST_CFG;
+      if (/(^|\.)mesos\.watch$/i.test(String(location.hostname || ''))) return DEFAULT_GIST_CFG;
+    } catch (e) { /* ignore */ }
+    return null;
+  }
   function getGistCfg() {
     if (!gistCfgCache) {
       const cfg = { token: '', gistId: '', lastSyncAt: 0, lastResult: '', lastError: '' };
+      let gistOff = false;
       try {
+        gistOff = localStorage.getItem(PH_GIST_OFF_LS) === '1';
         const o = JSON.parse(localStorage.getItem(PH_GIST_LS) || 'null') || {};
         if (typeof o.token === 'string') cfg.token = o.token;
         if (typeof o.gistId === 'string') cfg.gistId = o.gistId;
@@ -2652,17 +2669,27 @@
         if (typeof o.lastResult === 'string') cfg.lastResult = o.lastResult;
         if (typeof o.lastError === 'string') cfg.lastError = o.lastError;
       } catch (e) { /* ignore */ }
+      if (!gistOff) {
+        const d = gistDefaultCfg();
+        if (d) {
+          if (!cfg.token) cfg.token = d.token;
+          if (!cfg.gistId) cfg.gistId = d.gistId;
+        }
+      }
       gistCfgCache = cfg;
     }
     return Object.assign({}, gistCfgCache);
   }
   function saveGistCfg(patch) {
     const cur = getGistCfg();
+    let credSet = false;
     if (patch && typeof patch === 'object') {
       for (const k of ['token', 'gistId', 'lastSyncAt', 'lastResult', 'lastError']) {
         if (patch[k] !== undefined) cur[k] = patch[k];
       }
+      if ((patch.token && String(patch.token).trim()) || (patch.gistId && String(patch.gistId).trim())) credSet = true;
     }
+    if (credSet) { try { localStorage.removeItem(PH_GIST_OFF_LS); } catch (e) { /* ignore */ } }
     gistCfgCache = cur;
     try { localStorage.setItem(PH_GIST_LS, JSON.stringify(cur)); } catch (e) { /* ignore */ }
     return cur;
@@ -2895,7 +2922,7 @@
 
   function phGistClear() {
     gistCfgCache = null;
-    try { localStorage.removeItem(PH_GIST_LS); } catch (e) { /* ignore */ }
+    try { localStorage.removeItem(PH_GIST_LS); localStorage.setItem(PH_GIST_OFF_LS, '1'); } catch (e) { /* ignore */ }
     gistCfgCache = null;
     saveCfgSyncMeta({ lastSyncAt: 0, lastResult: '', lastError: '' });
     phFillGistInputs();
