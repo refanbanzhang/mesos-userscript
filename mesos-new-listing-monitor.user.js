@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         mesos.watch 新上架监控（30秒刷新 + 多物品 + 浏览器通知）
 // @namespace    https://mesos.watch/
-// @version      3.43.1
+// @version      3.44.0
 // @updateURL    https://raw.githubusercontent.com/refanbanzhang/mesos-userscript/main/mesos-new-listing-monitor.user.js
 // @downloadURL  https://raw.githubusercontent.com/refanbanzhang/mesos-userscript/main/mesos-new-listing-monitor.user.js
 // @description  打开页面后右下角默认只显示「新上架监控」小按钮，点击才展开面板（默认不开启监控，展开后点「开启监控」开始）；面板可拖动标题栏移动、拖动右下角调整大小并自动记住位置和大小。定时刷新在售列表保持“出现”最新在前；自己勾选要监控哪些物品标签页；每个物品独立设置价格上限（留空 = 不限）、数量下限、装备可升级次数下限和攻击力下限（只通知单价低于该物品上限、数量不少于下限、剩余可升级次数与攻击力均不少于要求的新上架）；发现新上架时发送浏览器通知（通知正文带物品名、可升级次数与攻击力），点击通知或面板里的「新上架位置」可看原站房间小地图和红点定位，并有「推送历史」查看所有被推送过的新上架位置图；检查间隔可自定义。
@@ -25,7 +25,7 @@
   window.__mwNewMonitorLoaded = true;
   // 运行标记：在控制台输入 document.documentElement.dataset.mwNm 可确认脚本是否真的执行了
   try { document.documentElement.setAttribute('data-mw-nm', '1'); } catch (e) { /* ignore */ }
-  const VERSION = '3.43.1';
+  const VERSION = '3.44.0';
 
   // ======================= 配置 =======================
   const CFG = {
@@ -985,6 +985,7 @@
       }
     }
     try { enhanceHotAtkBar(); } catch (e) { /* ignore */ }
+    try { scheduleBuyPriceUI(); } catch (e) { /* ignore */ }
     return hotAtkFilterAtk;
   }
 
@@ -1438,6 +1439,47 @@
       days: MEDIAN_DAYS,
       src: src,
       itemId: String(itemId || ''),
+      atkText: null,
+      atkShort: '',
+    };
+  }
+
+  // 中位价需要联动的攻击力筛选（「热门攻击力」胶囊点击档位，或原站 MK.f 手动设置的 watk/matk 范围）。
+  // 返回 { min, max, label, shortLabel } 或 null（未筛选攻击力）。
+  function medianAtkFilterFor(itemId) {
+    const id = String(itemId || '');
+    if (!id) return null;
+    if (hotAtkFilterAtk != null && hotAtkFilterItemId && String(hotAtkFilterItemId) === id) {
+      const n = Number(hotAtkFilterAtk);
+      let valid = isFinite(n) && n > 0;
+      if (valid && hotAtkFilterNative) {
+        const env = hotAtkNativeEnv();
+        valid = !!(env && nativePairMatches(env.MK.f[hotAtkFilterKey], n));
+      }
+      if (valid) return { min: n, max: n, label: n + '攻', shortLabel: n + '攻中位' };
+    }
+    const env = hotAtkNativeEnv();
+    if (env && env.MK && env.MK.f) {
+      const key = hotAtkStatKeyFor(id, null);
+      const pair = env.MK.f[key];
+      if (Array.isArray(pair) && pair.length >= 2) {
+        const lo = (pair[0] == null || pair[0] === '') ? null : Number(pair[0]);
+        const hi = (pair[1] == null || pair[1] === '') ? null : Number(pair[1]);
+        const hasLo = lo != null && isFinite(lo), hasHi = hi != null && isFinite(hi);
+        if (hasLo || hasHi) {
+          const exact = hasLo && hasHi && lo === hi;
+          const text = exact ? (lo + '攻') : ((hasLo ? lo : '') + '–' + (hasHi ? hi : '') + '攻');
+          return { min: hasLo ? lo : 0, max: hasHi ? hi : Infinity, label: text, shortLabel: exact ? (lo + '攻中位') : '中位价' };
+        }
+      }
+    }
+    return null;
+  }
+
+  function emptyAtkMedian(src, id, flt) {
+    return {
+      median: null, n: 0, min: null, max: null, days: MEDIAN_DAYS, src: src, itemId: String(id || ''),
+      atkText: flt.label, atkShort: flt.shortLabel, empty: true,
     };
   }
 
@@ -1448,6 +1490,7 @@
     const id = itemId != null ? String(itemId) : (getItemId() ? String(getItemId()) : '');
     const now = Date.now();
     const maxAgeMs = MEDIAN_DAYS * 86400000;
+    const flt = medianAtkFilterFor(id);
     if (id) {
       try {
         const api = phLiveSales(id);
@@ -1455,12 +1498,27 @@
           const prices = [];
           for (const x of api.rows) {
             const t = x.t * 1000;
-            if (now - t <= maxAgeMs && t - now <= 5 * 60000) prices.push(x.p);
+            if (now - t > maxAgeMs || t - now > 5 * 60000) continue;
+            if (flt) {
+              const a = atkFromStats(x.st);
+              if (a == null || a < flt.min || a > flt.max) continue;
+            }
+            prices.push(x.p);
           }
           const r = medianSummary(prices, 'api', id);
-          if (r) return r;
+          if (r) {
+            if (flt) { r.atkText = flt.label; r.atkShort = flt.shortLabel; }
+            return r;
+          }
+          // 有攻击力筛选时，近 3 天该档位 0 笔成交不能用其他攻击力价格冒充：返回空样本让徽章显示「—」
+          if (flt) return emptyAtkMedian('api', id, flt);
         }
       } catch (e) { /* ignore */ }
+      // 攻击力筛选下只认带 st 属性的逐笔成交：15 分钟桶与 DOM 列表无逐笔属性粒度，不回退混算
+      if (flt) {
+        try { phGentleLoadSales(id); } catch (e) { /* ignore */ }
+        return emptyAtkMedian('loading', id, flt);
+      }
       try {
         if (typeof phData !== 'undefined' && phData) {
           const store = phData.get(id);
@@ -1536,6 +1594,7 @@
       removeStatBadge(badge);
       return;
     }
+    const isEmpty = info.median == null;
     const med = info.median, n = info.n, min = info.min, max = info.max;
     if (!badge) {
       badge = document.createElement('div');
@@ -1544,18 +1603,31 @@
       badge.setAttribute('data-mw-nm-med', '1');
     }
     mountStatBadge(ensureStatBadgeWrap(head), badge);
-    const srcLabel = info.src === 'api' ? '接口内存逐笔成交' : (info.src === 'buckets' ? '本地归档 15 分钟桶' : '当前最近成交列表');
-    const sig = [med, n, min, max, info.days, info.src, info.itemId].join('|');
+    const srcLabel = info.src === 'api' ? '接口内存逐笔成交' : (info.src === 'buckets' ? '本地归档 15 分钟桶' : (info.src === 'dom' ? '当前最近成交列表' : '成交明细加载中'));
+    const label = info.atkShort || '中位价';
+    const sig = [med, n, min, max, info.days, info.src, info.itemId, info.atkText || ''].join('|');
     if (badge.getAttribute('data-med-sig') !== sig) {
       badge.setAttribute('data-med-sig', sig);
       badge.setAttribute('data-med-n', String(n));
       badge.setAttribute('data-med-days', String(info.days));
       badge.setAttribute('data-med-src', info.src);
-      badge.innerHTML = '<span class="mw-nm-med-k">中位价</span><b class="mw-nm-med-v">' + fmtMedianText(med) + '</b><span class="mw-nm-med-n">' + n + '笔</span>';
-      badge.title = '近 3 天成交中位价：' + Math.round(med).toLocaleString('en-US')
-        + '\n只统计最近 ' + info.days + ' 天内的 ' + n + ' 笔成交单价（普通中位数，未加权；超过 3 天的旧成交不计入）'
-        + '\n数据来源：' + srcLabel
-        + '\n单价最低 ' + Math.round(min).toLocaleString('en-US') + ' / 最高 ' + Math.round(max).toLocaleString('en-US');
+      badge.setAttribute('data-med-atk', info.atkText || '');
+      badge.innerHTML = '<span class="mw-nm-med-k">' + label + '</span><b class="mw-nm-med-v">' + fmtMedianText(med) + '</b><span class="mw-nm-med-n">' + n + '笔</span>';
+      if (isEmpty) {
+        badge.title = info.atkText + ' 近 ' + info.days + ' 天暂无成交，无法计算中位价'
+          + '\n只统计该攻击力档位最近 ' + info.days + ' 天内的成交单价，其他攻击力与超过 3 天的旧成交均不计入'
+          + '\n数据来源：' + srcLabel;
+      } else if (info.atkText) {
+        badge.title = info.atkText + ' 近 ' + info.days + ' 天成交中位价：' + Math.round(med).toLocaleString('en-US')
+          + '\n已联动当前攻击力筛选：只统计攻击力为 ' + info.atkText + ' 且最近 ' + info.days + ' 天内的 ' + n + ' 笔成交单价（普通中位数，未加权）'
+          + '\n数据来源：' + srcLabel
+          + '\n单价最低 ' + Math.round(min).toLocaleString('en-US') + ' / 最高 ' + Math.round(max).toLocaleString('en-US');
+      } else {
+        badge.title = '近 3 天成交中位价：' + Math.round(med).toLocaleString('en-US')
+          + '\n只统计最近 ' + info.days + ' 天内的 ' + n + ' 笔成交单价（普通中位数，未加权；超过 3 天的旧成交不计入）'
+          + '\n数据来源：' + srcLabel
+          + '\n单价最低 ' + Math.round(min).toLocaleString('en-US') + ' / 最高 ' + Math.round(max).toLocaleString('en-US');
+      }
     }
   }
 
@@ -2406,6 +2478,7 @@
         q: (r.q == null || r.q === '' || !isFinite(qN)) ? null : qN,
         tts: (r.tts == null || r.tts === '' || !isFinite(ttsN)) ? null : ttsN,
         ch: r.ch == null ? '' : String(r.ch),
+        st: (r.st && typeof r.st === 'object') ? r.st : null, // 保留装备属性快照，供中位价按攻击力筛选
       });
     }
     if (!rows.length) return null;
@@ -2472,6 +2545,7 @@
         p.then(function () {
           // 拉到了：立即从内存入库一次（force 跳过节流），之后每轮直接读内存
           try { collectSaleHistory(true); } catch (e) { /* ignore */ }
+          try { updateBuyPriceUI(); } catch (e) { /* ignore */ }
         }, function () {
           phApiFailAt.set(itemId, Date.now() + PH_API_FAIL_MS);
         }).then(function () { phApiBusy = false; });
@@ -6453,7 +6527,8 @@
       '.mw-nm-badges > .mw-nm-highsell{order:4}',
       '.mw-nm-med,.mw-nm-peak,.mw-nm-pwin{--mw-mc:#94a3b8;display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:baseline;column-gap:3px;row-gap:3px;padding:6px 7px;border-radius:9px;background:rgba(148,163,184,.08);box-shadow:inset 0 0 0 1px rgba(148,163,184,.12);color:inherit;line-height:1.2;white-space:nowrap;cursor:default;user-select:none;font-variant-numeric:tabular-nums;min-width:0;transition:background .15s ease}',
       '.mw-nm-med:hover,.mw-nm-peak:hover,.mw-nm-pwin:hover{background:rgba(148,163,184,.13)}',
-      '.mw-nm-med .mw-nm-med-k,.mw-nm-peak .mw-nm-peak-k,.mw-nm-pwin .mw-nm-pwin-k{grid-column:1 / -1;grid-row:1;display:inline-flex;align-items:center;gap:4px;font-size:10.5px;font-weight:600;color:inherit;opacity:.72}',
+      '.mw-nm-med .mw-nm-med-k,.mw-nm-peak .mw-nm-peak-k,.mw-nm-pwin .mw-nm-pwin-k{grid-column:1 / -1;grid-row:1;display:inline-flex;align-items:center;gap:4px;font-size:10.5px;font-weight:600;color:inherit;opacity:.72;white-space:nowrap}',
+      '.mw-nm-med[data-med-atk]:not([data-med-atk=\"\"]) .mw-nm-med-k{font-size:10px;opacity:.9}',
       '.mw-nm-badges > .mw-nm-med .mw-nm-med-k::before,.mw-nm-badges > .mw-nm-peak .mw-nm-peak-k::before,.mw-nm-badges > .mw-nm-pwin .mw-nm-pwin-k::before{content:"";width:5px;height:5px;border-radius:50%;background:var(--mw-mc);flex:0 0 auto}',
       '.mw-nm-med .mw-nm-med-n{grid-column:2;grid-row:2;justify-self:end;font-size:9.5px;font-weight:500;opacity:.55;font-variant-numeric:tabular-nums}',
       '.mw-nm-med .mw-nm-med-v,.mw-nm-peak .mw-nm-peak-v,.mw-nm-pwin .mw-nm-pwin-v{grid-column:1;grid-row:2;font:800 13px/1.2 -apple-system,BlinkMacSystemFont,"SF Pro Text","PingFang SC",sans-serif;color:var(--mw-mc);font-variant-numeric:tabular-nums}',
