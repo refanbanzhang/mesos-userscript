@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         mesos.watch 新上架监控（30秒刷新 + 多物品 + 浏览器通知）
 // @namespace    https://mesos.watch/
-// @version      3.40.0
+// @version      3.41.0
 // @updateURL    https://raw.githubusercontent.com/refanbanzhang/mesos-userscript/main/mesos-new-listing-monitor.user.js
 // @downloadURL  https://raw.githubusercontent.com/refanbanzhang/mesos-userscript/main/mesos-new-listing-monitor.user.js
 // @description  打开页面后右下角默认只显示「新上架监控」小按钮，点击才展开面板（默认不开启监控，展开后点「开启监控」开始）；面板可拖动标题栏移动、拖动右下角调整大小并自动记住位置和大小。定时刷新在售列表保持“出现”最新在前；自己勾选要监控哪些物品标签页；每个物品独立设置价格上限（留空 = 不限）、数量下限、装备可升级次数下限和攻击力下限（只通知单价低于该物品上限、数量不少于下限、剩余可升级次数与攻击力均不少于要求的新上架）；发现新上架时发送浏览器通知（通知正文带物品名、可升级次数与攻击力），点击通知或面板里的「新上架位置」可看原站房间小地图和红点定位，并有「推送历史」查看所有被推送过的新上架位置图；检查间隔可自定义。
@@ -25,7 +25,7 @@
   window.__mwNewMonitorLoaded = true;
   // 运行标记：在控制台输入 document.documentElement.dataset.mwNm 可确认脚本是否真的执行了
   try { document.documentElement.setAttribute('data-mw-nm', '1'); } catch (e) { /* ignore */ }
-  const VERSION = '3.40.0';
+  const VERSION = '3.41.0';
 
   // ======================= 配置 =======================
   const CFG = {
@@ -59,6 +59,7 @@
   const LS_ALL = 'mw-nm-all-v1';       // 旧版“同时监控所有标签页”开关（仅用于迁移）
   const LS_INT = 'mw-nm-int-v1';
   const LS_TABSEL = 'mw-nm-tabsel-v1'; // 每个标签页的勾选状态
+  const LS_TABWATCH = 'mw-nm-tabwatch-v1'; // 监控中的标签页物品（关闭页面标签页后仍保留，只有主动取消勾选/移除才去掉）
   const LS_ITEMFILTER = 'mw-nm-itemfilter-v1'; // 单个物品独立条件：价格上限 / 数量下限
   const LS_GEOM = 'mw-nm-geom-v3';      // 面板位置和大小 { left, top, width, height }（v3：三栏工作台默认宽度 960）
   const LS_GEOM_OLD = 'mw-nm-geom-v2';  // 上一版几何记录（v2：两栏默认 800，升级时迁移一次）
@@ -91,6 +92,7 @@
     loaded: false,               // 面板是否已加载（脚本启动时自动加载为收起状态）
     tabSel: new Map(),           // Map<itemId, boolean>：用户对每个标签页的勾选（没有记录时用 tabDefault）
     tabDefault: true,            // 未记录的标签页默认是否监控；用户手动勾选过后新标签默认不自动监控
+    watchTabs: new Map(),        // Map<itemId, { name, at }>：监控中的标签页物品（不依赖页面标签页一直打开；主动取消勾选才移除）
     openTabsSig: '',             // 当前打开的标签页列表签名（用于刷新勾选列表）
     tabEditIds: new Set(),       // 正在编辑条件的标签页行 ID（默认不显示输入框，点行尾铅笔切换编辑模式；不持久化）
     itemFilters: new Map(),      // Map<itemId, {p?: number, q?: number|null, s?: number, a?: number}>：p = 该物品自己的价格上限（缺省 = 不限），q = 数量下限（缺省 = 默认 1，null = 不限），s = 装备剩余可升级次数下限（缺省 = 不限），a = 装备攻击力下限（缺省 = 不限）
@@ -3512,6 +3514,10 @@
     }, '');
     if (!nm) nm = state.itemNames.get(sid) || '';
     if (!nm) {
+      const w = state.watchTabs.get(sid);
+      if (w && w.name && w.name.indexOf('物品 ') !== 0) nm = w.name;
+    }
+    if (!nm) {
       const t = getOpenItemTabs().find(function (x) { return x.id === sid; });
       if (t && t.name && t.name.indexOf('物品 ') !== 0) nm = t.name;
     }
@@ -3529,10 +3535,12 @@
     return tabs;
   }
 
-  // 某个标签页是否被勾选监控：有记录按记录，没记录按默认值
+  // 某个标签页是否被勾选监控：有记录按记录，其次已在监控列表里（关闭页面标签页后仍保留），没记录按默认值
   function tabChecked(id) {
     const sid = String(id);
-    return state.tabSel.has(sid) ? !!state.tabSel.get(sid) : !!state.tabDefault;
+    if (state.tabSel.has(sid)) return !!state.tabSel.get(sid);
+    if (state.watchTabs.has(sid)) return true;
+    return !!state.tabDefault;
   }
 
   function saveTabSel() {
@@ -3565,6 +3573,105 @@
     try { state.tabDefault = localStorage.getItem(LS_ALL) !== '0'; } catch (e) { state.tabDefault = true; }
   }
 
+  // 监控中的标签页物品（持久化）：关闭页面的商品标签页不会把它从监控列表里去掉，只有用户主动取消勾选 / 移除才会去掉
+  function saveWatchTabs() {
+    try {
+      const obj = {};
+      for (const [k, v] of state.watchTabs) {
+        obj[k] = { name: (v && v.name) || '', at: (v && v.at) || 0 };
+      }
+      localStorage.setItem(LS_TABWATCH, JSON.stringify(obj));
+    } catch (e) { /* ignore */ }
+  }
+
+  function loadWatchTabs() {
+    state.watchTabs = new Map();
+    try {
+      const raw = localStorage.getItem(LS_TABWATCH);
+      if (!raw) return;
+      const o = JSON.parse(raw);
+      if (!o || typeof o !== 'object') return;
+      const list = [];
+      for (const k in o) {
+        if (!Object.prototype.hasOwnProperty.call(o, k) || !/^\d{3,8}$/.test(k)) continue;
+        const rec = o[k];
+        const nm = (rec && typeof rec.name === 'string') ? rec.name.slice(0, 80) : '';
+        const at = (rec && isFinite(Number(rec.at))) ? Number(rec.at) : 0;
+        list.push({ id: String(k), name: nm, at: at });
+      }
+      list.sort(function (a, b) { return b.at - a.at; });
+      for (const x of list.slice(0, 100)) state.watchTabs.set(x.id, { name: x.name, at: x.at });
+    } catch (e) { /* ignore */ }
+  }
+
+  // 把当前打开的、处于勾选监控状态的标签页记进持久监控列表；未勾选的（用户主动取消的）从列表里去掉。
+  // 已关闭页面标签页的项不在打开列表里，因此不会被这里删除，会一直保留到用户主动取消勾选。
+  function rememberWatchedTabs() {
+    let changed = false;
+    const open = getAllOpenTabs();
+    for (const t of open) {
+      const id = String(t.id);
+      if (tabChecked(id)) {
+        const cur = state.watchTabs.get(id);
+        const nm = (t.name && t.name.indexOf('物品 ') !== 0) ? t.name : '';
+        if (!cur) {
+          if (state.watchTabs.size >= 100) {
+            let oldestId = null;
+            let oldestAt = Infinity;
+            for (const [k, v] of state.watchTabs) {
+              const at = (v && v.at) || 0;
+              if (at < oldestAt) { oldestAt = at; oldestId = k; }
+            }
+            if (oldestId != null) state.watchTabs.delete(oldestId);
+          }
+          state.watchTabs.set(id, { name: nm || resolveItemName(id), at: Date.now() });
+          changed = true;
+        } else if (nm && cur.name !== nm) {
+          cur.name = nm;
+          changed = true;
+        }
+      } else if (state.watchTabs.has(id)) {
+        state.watchTabs.delete(id);
+        changed = true;
+      }
+    }
+    if (changed) saveWatchTabs();
+    return changed;
+  }
+
+  // 「监控的标签页」完整列表：当前打开的物品标签页（按页面顺序）+ 页面标签页已关闭但仍保留监控的物品
+  function getTabRows() {
+    const open = getAllOpenTabs();
+    const openIds = new Set(open.map(function (t) { return String(t.id); }));
+    const rows = open.map(function (t) {
+      const sid = String(t.id);
+      return {
+        id: sid,
+        name: t.name,
+        key: t.key,
+        active: !!t.active,
+        closed: false,
+        checked: tabChecked(sid),
+      };
+    });
+    const closed = [];
+    for (const [id, rec] of state.watchTabs) {
+      const sid = String(id);
+      if (openIds.has(sid)) continue;
+      closed.push({
+        id: sid,
+        name: resolveItemName(sid),
+        key: null,
+        active: false,
+        closed: true,
+        checked: true,
+        at: (rec && rec.at) || 0,
+      });
+    }
+    closed.sort(function (a, b) { return b.at - a.at; });
+    return rows.concat(closed);
+  }
+
   // 新打开标签页的默认勾选状态：如果当前打开的标签页全部被勾选（例如刚点过“全选”），
   // 新标签也默认勾选；只要用户取消勾选过任意一个（处于“挑着监控”的状态），新标签默认不勾选，等用户自己勾。
   function syncTabDefault() {
@@ -3572,10 +3679,10 @@
     state.tabDefault = tabs.length > 0 && tabs.every(function (t) { return tabChecked(t.id); });
   }
 
-  // 当前打开标签页 + 勾选状态的签名（用于界面刷新）
+  // 标签页列表 + 勾选状态 / 是否已关闭的签名（用于界面刷新）
   function openTabsSig() {
-    return getAllOpenTabs().map(function (t) {
-      return t.id + ':' + t.name + ':' + (t.active ? 'a' : '') + (tabChecked(t.id) ? '1' : '0');
+    return getTabRows().map(function (t) {
+      return t.id + ':' + t.name + ':' + (t.active ? 'a' : '') + (t.checked ? '1' : '0') + (t.closed ? 'c' : '');
     }).join('|');
   }
 
@@ -3588,24 +3695,39 @@
       if (!state.tabSel.has(t.id)) state.tabSel.set(t.id, state.tabDefault);
     }
     state.tabSel.set(sid, !!on);
+    if (on) {
+      if (!state.watchTabs.has(sid)) {
+        const t = getAllOpenTabs().find(function (x) { return String(x.id) === sid; });
+        state.watchTabs.set(sid, { name: (t && t.name) || resolveItemName(sid), at: Date.now() });
+        saveWatchTabs();
+      }
+    } else if (state.watchTabs.delete(sid)) {
+      saveWatchTabs();
+    }
     syncTabDefault();
     saveTabSel();
+    rememberWatchedTabs();
     if (state.enabled) tick();
     updateUI();
   }
 
   function setAllTabs(on) {
     for (const t of getAllOpenTabs()) state.tabSel.set(t.id, !!on);
+    if (!on) state.watchTabs.clear();
     state.tabDefault = !!on;
     saveTabSel();
+    saveWatchTabs();
+    rememberWatchedTabs();
     if (state.enabled) tick();
     updateUI();
   }
 
-  // 监控列表 = 已勾选的标签页物品
+  // 监控列表 = 已勾选的标签页物品（含页面标签页已关闭但仍保留监控的）
   function getMonitoredItems() {
-    const tabs = getAllOpenTabs();
-    return tabs.filter(function (t) { return tabChecked(t.id); }).slice(0, CFG.maxItems);
+    const rows = getTabRows();
+    return rows.filter(function (t) { return t.checked; }).slice(0, CFG.maxItems).map(function (t) {
+      return { id: String(t.id), name: t.name, key: t.key || null, active: !!t.active, closed: !!t.closed };
+    });
   }
 
   function activateItemTab(id) {
@@ -6023,6 +6145,7 @@
       '#mw-nm-panel .mw-nm-tabedit{appearance:none;-webkit-appearance:none;display:inline-flex;align-items:center;justify-content:center;width:22px;height:22px;padding:0;border:0;border-radius:5px;background:transparent;color:rgba(235,235,245,.55);cursor:pointer;flex:0 0 auto}',
       '#mw-nm-panel .mw-nm-tabedit:hover{background:rgba(255,255,255,.12);color:#fff}',
       '#mw-nm-panel .mw-nm-tabedit.on{background:rgba(var(--mw-nm-acc-rgb),.18);color:#fff}',
+      '#mw-nm-panel .mw-nm-tabclosed{font-style:normal;font-size:10px;font-weight:600;color:var(--mw-nm-sec);background:rgba(127,127,127,.12);border:1px solid rgba(127,127,127,.28);border-radius:5px;padding:0 5px;flex:0 0 auto}',
       '#mw-nm-panel .mw-nm-tabs-empty{font-size:12px;color:rgba(235,235,245,.5);padding:6px 2px;line-height:1.5}',
       '#mw-nm-panel .mw-nm-pername{flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}',
       '#mw-nm-panel .mw-nm-itemfilter{display:flex;align-items:center;gap:4px;min-width:0}',
@@ -6857,6 +6980,8 @@
 
   function updateUI(rowCount) {
     if (!panel) return;
+    // 同步「监控中的标签页」持久列表：新打开且勾选的加入；已关闭页面标签页的保留（直到用户主动取消勾选）
+    rememberWatchedTabs();
     const doc = panel.ownerDocument || document;
     const q = (k) => panel.querySelector('[data-el="' + k + '"]');
     const hasTable = !!getTable() && listTabActive();
@@ -6992,38 +7117,39 @@
       intSum.title = '每 ' + intervalZh(state.intervalSec) + '检查一次（点「设置」可改）';
     }
 
-    // 已打开标签页的勾选列表：自己勾选要监控哪些标签页
+    // 监控的标签页列表：当前打开的物品标签页 + 页面标签页已关闭但仍在监控的物品（关闭页面标签页不会丢）
     const tabsBox = q('tabs');
     const tabsHead = q('tabsHead');
     if (tabsBox) {
-      const openTabs = getAllOpenTabs();
-      const openIds = new Set(openTabs.map(function (t) { return String(t.id); }));
-      state.tabEditIds.forEach(function (id) { if (!openIds.has(id)) state.tabEditIds.delete(id); });
-      const checkedCount = openTabs.filter(function (t) { return tabChecked(t.id); }).length;
-      if (tabsHead) tabsHead.textContent = '监控的标签页（已选 ' + checkedCount + '/' + openTabs.length + '）';
-      const sig = openTabs.map(function (t) {
-        return t.id + ':' + t.name + ':' + (t.active ? '1' : '0') + ':' + (tabChecked(t.id) ? '1' : '0');
+      const tabRows = getTabRows();
+      const rowIds = new Set(tabRows.map(function (t) { return String(t.id); }));
+      state.tabEditIds.forEach(function (id) { if (!rowIds.has(id)) state.tabEditIds.delete(id); });
+      const checkedCount = tabRows.filter(function (t) { return t.checked; }).length;
+      if (tabsHead) tabsHead.textContent = '监控的标签页（已选 ' + checkedCount + '/' + tabRows.length + '）';
+      const sig = tabRows.map(function (t) {
+        return t.id + ':' + t.name + ':' + (t.active ? '1' : '0') + ':' + (t.checked ? '1' : '0') + ':' + (t.closed ? 'c' : '');
       }).join('|');
       if (tabsBox.getAttribute('data-sig') !== sig) {
         tabsBox.setAttribute('data-sig', sig);
         tabsBox.innerHTML = '';
-        if (!openTabs.length) {
+        if (!tabRows.length) {
           const empty = doc.createElement('div');
           empty.className = 'mw-nm-tabs-empty';
           empty.textContent = '没有已打开的物品标签页；在站点顶部打开要监控的物品页后会自动出现在这里。';
           tabsBox.appendChild(empty);
         }
-        openTabs.forEach(function (t) {
+        tabRows.forEach(function (t) {
           const row = doc.createElement('div');
-          row.className = 'mw-nm-tabrow mw-nm-perrow' + (tabChecked(t.id) ? '' : ' off');
+          row.className = 'mw-nm-tabrow mw-nm-perrow' + (t.checked ? '' : ' off') + (t.closed ? ' mw-nm-closed' : '');
           row.setAttribute('data-item-id', t.id);
           const head = doc.createElement('div');
           head.className = 'mw-nm-tabhead';
+          if (t.closed) row.setAttribute('data-closed', '1');
           const main = doc.createElement('label');
           main.className = 'mw-nm-tabmain';
           const cbx = doc.createElement('input');
           cbx.type = 'checkbox';
-          cbx.checked = tabChecked(t.id);
+          cbx.checked = t.checked;
           cbx.setAttribute('data-tab-id', t.id);
           const nm = doc.createElement('span');
           nm.className = 'mw-nm-tabname mw-nm-pername';
@@ -7035,6 +7161,12 @@
             cur.className = 'mw-nm-tabcur';
             cur.textContent = '当前';
             main.appendChild(cur);
+          } else if (t.closed) {
+            const closed = doc.createElement('em');
+            closed.className = 'mw-nm-tabclosed';
+            closed.textContent = '已关闭';
+            closed.title = '页面的商品标签页已关闭；仍继续监控，取消勾选才会移出监控列表';
+            main.appendChild(closed);
           }
           head.appendChild(main);
           const meta = doc.createElement('span');
@@ -7673,6 +7805,8 @@
     } catch (e) { /* ignore */ }
     // 恢复标签页勾选状态（旧版“同时监控所有标签页”开关会自动迁移）
     loadTabSel();
+    // 恢复监控中的标签页物品（关闭页面标签页后仍保留）
+    loadWatchTabs();
     // 全局数量下限设置与手动添加物品已移除：清理旧版本留下的本地键
     try { localStorage.removeItem('mw-nm-minqty-v1'); localStorage.removeItem('mw-nm-ids-v1'); } catch (e) { /* ignore */ }
     // 恢复每个物品独立设置的价格上限 / 数量下限
@@ -7915,6 +8049,7 @@
     setAllTabs: setAllTabs,
     tabChecked: tabChecked,
     tabs: getAllOpenTabs,
+    tabRows: getTabRows,
     parsePriceText: parsePriceText,
     calcSuitableBuyPrice: calcSuitableBuyPrice,
     fmtBuyPrice: fmtBuyPrice,
