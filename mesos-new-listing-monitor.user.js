@@ -1,10 +1,10 @@
 // ==UserScript==
 // @name         mesos.watch 新上架监控（30秒刷新 + 多物品 + 浏览器通知）
 // @namespace    https://mesos.watch/
-// @version      3.37.0
+// @version      3.37.1
 // @updateURL    https://raw.githubusercontent.com/refanbanzhang/mesos-userscript/main/mesos-new-listing-monitor.user.js
 // @downloadURL  https://raw.githubusercontent.com/refanbanzhang/mesos-userscript/main/mesos-new-listing-monitor.user.js
-// @description  打开页面后直接在右下角显示监控面板（默认不开启，点「开启监控」开始）；面板可拖动标题栏移动、拖动右下角调整大小并自动记住位置和大小。定时刷新在售列表保持“出现”最新在前；自己勾选要监控哪些物品标签页，也可手动添加物品 ID；每个物品独立设置价格上限（留空 = 不限）、数量下限、装备可升级次数下限和攻击力下限（只通知单价低于该物品上限、数量不少于下限、剩余可升级次数与攻击力均不少于要求的新上架）；发现新上架时发送浏览器通知（通知正文带物品名、可升级次数与攻击力），点击通知或面板里的「新上架位置」可看原站房间小地图和红点定位，并有「推送历史」查看所有被推送过的新上架位置图；检查间隔可自定义。
+// @description  打开页面后右下角默认只显示「新上架监控」小按钮，点击才展开面板（默认不开启监控，展开后点「开启监控」开始）；面板可拖动标题栏移动、拖动右下角调整大小并自动记住位置和大小。定时刷新在售列表保持“出现”最新在前；自己勾选要监控哪些物品标签页，也可手动添加物品 ID；每个物品独立设置价格上限（留空 = 不限）、数量下限、装备可升级次数下限和攻击力下限（只通知单价低于该物品上限、数量不少于下限、剩余可升级次数与攻击力均不少于要求的新上架）；发现新上架时发送浏览器通知（通知正文带物品名、可升级次数与攻击力），点击通知或面板里的「新上架位置」可看原站房间小地图和红点定位，并有「推送历史」查看所有被推送过的新上架位置图；检查间隔可自定义。
 // @match        https://mesos.watch/*
 // @match        https://*.mesos.watch/*
 // @run-at       document-idle
@@ -25,7 +25,7 @@
   window.__mwNewMonitorLoaded = true;
   // 运行标记：在控制台输入 document.documentElement.dataset.mwNm 可确认脚本是否真的执行了
   try { document.documentElement.setAttribute('data-mw-nm', '1'); } catch (e) { /* ignore */ }
-  const VERSION = '3.37.0';
+  const VERSION = '3.37.1';
 
   // ======================= 配置 =======================
   const CFG = {
@@ -86,11 +86,12 @@
   const state = {
     enabled: false,
     busy: false,
-    minimized: false,
+    minimized: true,             // 默认收起为右下角「新上架监控」小胶囊，点击胶囊才展开
     closed: false,               // 点红点关闭面板（本次页面内隐藏，不持久化；刷新页面恢复）
     zoomed: false,               // 点绿点最大化铺满视口（不持久化；再点还原）
     settingsOpen: false,         // 设置页是否展开（默认隐藏，点「设置」打开，点「保存」收起；不持久化）
-    loaded: false,               // 面板是否已加载（脚本启动时自动加载并显示）
+    syncOpen: false,             // 「成交价历史与 Gist 同步」独立配置页是否展开（底部云同步按钮打开；不持久化）
+    loaded: false,               // 面板是否已加载（脚本启动时自动加载为收起状态）
     tabSel: new Map(),           // Map<itemId, boolean>：用户对每个标签页的勾选（没有记录时用 tabDefault）
     tabDefault: true,            // 未记录的标签页默认是否监控；用户手动勾选过后新标签默认不自动监控
     openTabsSig: '',             // 当前打开的标签页列表签名（用于刷新勾选列表）
@@ -234,6 +235,7 @@
     refresh: '<path d="M13 8a5 5 0 1 1-1.5-3.6"/><path d="M13 2.9v2.6h-2.6"/>',
     bell: '<path d="M8 2.2a3.6 3.6 0 0 0-3.6 3.6c0 3-1.2 3.7-1.2 3.7h9.6s-1.2-.7-1.2-3.7A3.6 3.6 0 0 0 8 2.2Z"/><path d="M6.6 12.2a1.5 1.5 0 0 0 2.8 0"/>',
     chart: '<path d="M3 13V9.2M6.3 13V6.2M9.7 13V4M13 13V7.4"/><path d="M2.2 13h11.6"/>',
+    cloud: '<path d="M4.6 12.6h7.2a2.7 2.7 0 0 0 .4-5.4 3.6 3.6 0 0 0-6.9-1A2.8 2.8 0 0 0 4.6 12.6z"/>',
     gear: '<path d="M6.8 1.5h2.4l.35 1.75c.36.13.7.31 1.02.52l1.66-.66 1.2 2.08-1.3 1.2c.04.38.04.75 0 1.12l1.3 1.2-1.2 2.08-1.66-.66c-.32.21-.66.39-1.02.52l-.35 1.75H6.8l-.35-1.75a4.9 4.9 0 0 1-1.02-.52l-1.66.66-1.2-2.08 1.3-1.2a5.3 5.3 0 0 1 0-1.12l-1.3-1.2 1.2-2.08 1.66.66c.32-.21.66-.39 1.02-.52L6.8 1.5Z"/><circle cx="8" cy="7.9" r="1.9"/>',
     plus: '<path d="M8 3v10M3 8h10"/>',
     download: '<path d="M8 2.8v7.4"/><path d="M5 7.4 8 10.4l3-3"/><path d="M3 12.6h10"/>',
@@ -6155,6 +6157,9 @@
       '#mw-nm-panel .mw-nm-set-card .mw-nm-manuals{max-height:none;margin-bottom:0}',
       '#mw-nm-panel .mw-nm-set-card .mw-nm-tabs{max-height:none;overflow:visible;margin-bottom:0}',
       '#mw-nm-panel .mw-nm-hist-stat{margin:0 0 4px;font-size:11.5px;line-height:1.5;color:rgba(235,235,245,.74);word-break:break-word}',
+      '#mw-nm-panel .mw-nm-sync-wrap{max-width:560px;margin:0 auto;display:flex;flex-direction:column;gap:12px}',
+      '#mw-nm-panel .mw-nm-gist-acts.labeled .mw-nm-btn{width:auto;min-width:0;height:28px;padding:0 10px;gap:5px;border-radius:7px}',
+      '#mw-nm-panel .mw-nm-gist-acts.labeled .mw-nm-sr{position:static!important;width:auto!important;height:auto!important;margin:0;clip:auto!important;overflow:visible;white-space:nowrap}',
       '#mw-nm-panel .mw-nm-set-row .mw-nm-hist-in{flex:1 1 auto;display:flex;justify-content:flex-end;min-width:0}',
       '#mw-nm-panel .mw-nm-set-row .mw-nm-hist-in input{width:100%;max-width:190px;height:26px;padding:0 8px;border-radius:6px;border:1px solid rgba(255,255,255,.12);background:rgba(0,0,0,.22);box-shadow:inset 0 1px 2px rgba(0,0,0,.22);color:#f5f5f7;font:400 11.5px/1 -apple-system,BlinkMacSystemFont,"SF Pro Text",sans-serif;outline:none}',
       '#mw-nm-panel .mw-nm-set-row .mw-nm-hist-in input::placeholder{color:rgba(235,235,245,.38)}',
@@ -6174,7 +6179,6 @@
       '#mw-nm-fab{position:fixed;right:16px;bottom:16px;z-index:99999;display:flex;align-items:center;gap:7px;height:34px;padding:0 12px;border-radius:999px;border:1px solid rgba(var(--mw-nm-acc-rgb),.42);background:rgb(var(--mw-nm-bg-rgb));color:#f5f5f7;font:600 12px/1 -apple-system,BlinkMacSystemFont,"SF Pro Text",sans-serif;cursor:pointer;box-shadow:0 10px 28px rgba(0,0,0,.45),inset 0 1px 0 rgba(255,255,255,.1)}',
       '#mw-nm-fab[hidden]{display:none!important}',
       '#mw-nm-fab[data-on="1"]{border-color:rgba(48,209,88,.4)}',
-      '#mw-nm-fab .mw-nm-fab-ico{font-size:13px;line-height:1}',
       '#mw-nm-fab .mw-nm-fab-badge{font-style:normal;font-weight:700;font-size:11px;line-height:1;background:var(--mw-nm-acc);color:var(--mw-nm-acc-on);border-radius:999px;padding:2px 6px}',
       '#mw-nm-fab .mw-nm-fab-badge[hidden]{display:none!important}',
       '@keyframes mw-nm-ping{to{transform:scale(2.6);opacity:0}}',
@@ -7221,6 +7225,7 @@
     if (!panel) return;
     setThemePop(false);
     setSettingsOpen(false);
+    setSyncOpen(false);
     state.closed = true;
     panel.setAttribute('data-closed', '1');
     if (fab) fab.hidden = true;
@@ -7229,7 +7234,8 @@
   function openPanel() {
     state.closed = false;
     if (panel) panel.removeAttribute('data-closed');
-    if (fab) fab.hidden = !state.minimized;
+    if (!isPopout()) setMinimized(false, true);
+    else if (fab) fab.hidden = !state.minimized;
     applyGeom();
     updateUI();
     return true;
@@ -7244,7 +7250,9 @@
     state.settingsOpen = next;
     page.hidden = !next;
     if (next) {
+      if (state.minimized) setMinimized(false, true);
       setThemePop(false);
+      if (state.syncOpen) setSyncOpen(false);
       panel.setAttribute('data-settings', '1');
       page.scrollTop = 0;
       const sc = page.querySelector('.mw-nm-set-scroll');
@@ -7270,6 +7278,38 @@
       if (g.token && g.gistId) cfgSyncNow().catch(function () { /* ignore */ });
     } catch (e) { /* ignore */ }
     return true;
+  }
+
+  // 「成交价历史与 Gist 同步」独立配置页：底部工具栏云按钮打开，覆盖标题栏以下区域（与设置页互斥）
+  function setSyncOpen(open) {
+    if (!panel) return false;
+    const page = panel.querySelector('[data-el="syncPage"]');
+    if (!page) return false;
+    const next = open == null ? !!page.hidden : !!open;
+    state.syncOpen = next;
+    page.hidden = !next;
+    if (next) {
+      if (state.minimized) setMinimized(false, true);
+      setThemePop(false);
+      if (state.settingsOpen) setSettingsOpen(false);
+      panel.setAttribute('data-sync', '1');
+      const sc = page.querySelector('.mw-nm-set-scroll');
+      if (sc) sc.scrollTop = 0;
+      try { phFillGistInputs(); phRenderGistUI(); } catch (e) { /* ignore */ }
+    } else {
+      panel.removeAttribute('data-sync');
+    }
+    const btns = panel.querySelectorAll('[data-act="sync"]');
+    for (const b of btns) {
+      b.setAttribute('aria-expanded', next ? 'true' : 'false');
+      b.classList.toggle('on', next);
+    }
+    return next;
+  }
+
+  function closeSyncSettings() {
+    // Token / Gist ID 的修改在输入 change 时已保存；关闭页本身不额外触发一次全量配置拉取
+    return setSyncOpen(false);
   }
 
   // 面板 HTML（标题栏可拖动移动面板，右下角可拖动调整大小）
@@ -7309,6 +7349,7 @@
       '  <button type="button" class="mw-nm-btn mw-nm-icobtn" data-act="test" title="测试通知：发一条浏览器通知试试" aria-label="测试通知">' + icoSvg('bell') + '<span class="mw-nm-sr">测试通知</span></button>',
       '  <button type="button" class="mw-nm-btn mw-nm-icobtn" data-act="openStats" data-el="statsBtn" title="查看已买到记录与成本统计" aria-label="成本统计">' + icoSvg('chart') + '<span class="mw-nm-sr">成本统计</span></button>',
       '  <button type="button" class="mw-nm-btn mw-nm-icobtn mw-nm-theme-btn" data-act="theme" title="配色：换个面板颜色" aria-label="配色" aria-expanded="false">' + icoSvg('palette') + '<i class="mw-nm-theme-dot" aria-hidden="true"></i><span class="mw-nm-sr">配色</span></button>',
+      '  <button type="button" class="mw-nm-btn mw-nm-icobtn mw-nm-syncbtn" data-act="sync" title="成交价历史与 Gist 同步：本地成交归档、私有 Gist 云同步与配置同步" aria-label="成交价历史与 Gist 同步" aria-expanded="false">' + icoSvg('cloud') + '<span class="mw-nm-sr">成交价历史与 Gist 同步</span></button>',
       '  <button type="button" class="mw-nm-btn mw-nm-icobtn mw-nm-setbtn" data-act="settings" title="打开设置：运行状态、检查间隔、数量下限、监控的标签页与逐物品条件" aria-label="设置" aria-expanded="false">' + icoSvg('gear') + '<span class="mw-nm-sr">设置</span></button>',
       '</div>',
       '<div class="mw-nm-set" data-el="setPage" hidden>',
@@ -7344,15 +7385,6 @@
       '          <div class="mw-nm-manuals" data-el="ids" hidden></div>',
       '          <div class="mw-nm-set-tip">添加后即使没有打开这个物品的标签页也会一直监控；每行可单独设置价≤ / 量≥ / 升≥ / 攻≥。</div>',
       '        </section>',
-      '        <section class="mw-nm-set-card mw-nm-histcard">',
-      '          <div class="mw-nm-set-tt">成交价历史与 Gist 同步</div>',
-      '          <div class="mw-nm-hist-stat" data-el="histStat">本地：暂无成交记录</div>',
-      '          <div class="mw-nm-set-row"><span>Token</span><b class="mw-nm-hist-in"><input type="password" data-el="gistToken" value="" placeholder="github_pat_…（只勾 gist）" autocomplete="off" spellcheck="false" aria-label="GitHub 细粒度 Token（gist 权限）"></b></div>',
-      '          <div class="mw-nm-set-row"><span>Gist ID</span><b class="mw-nm-hist-in"><input type="text" data-el="gistId" value="" placeholder="留空 = 新建时自动填" autocomplete="off" spellcheck="false" aria-label="Gist ID 或链接（可留空）"></b></div>',
-      '          <div class="mw-nm-gist-acts"><button type="button" class="mw-nm-btn mw-nm-icobtn" data-act="gistSync" title="拉取云端 Gist → 与本地合并 → 回写 Gist" aria-label="立即同步">' + icoSvg('refresh') + '<span class="mw-nm-sr">立即同步</span></button><button type="button" class="mw-nm-btn mw-nm-icobtn" data-act="gistCreate" title="用上面的 Token 新建一个私有 Gist 并上传本地历史" aria-label="新建 Gist">' + icoSvg('plus') + '<span class="mw-nm-sr">新建 Gist</span></button><button type="button" class="mw-nm-btn mw-nm-icobtn" data-act="histExport" title="把本地成交历史下载成 JSON 文件" aria-label="导出">' + icoSvg('download') + '<span class="mw-nm-sr">导出</span></button><a class="mw-nm-btn mw-nm-icobtn" data-el="histConsole" href="https://refanbanzhang.github.io/mesos-userscript/console/" target="_blank" rel="noopener" title="打开成交价图表控制台（新标签页；只读展示，不会修改数据）" aria-label="图表">' + icoSvg('chart') + '<span class="mw-nm-sr">图表</span></a><button type="button" class="mw-nm-btn mw-nm-icobtn" data-act="gistClear" title="清除本机保存的 Token 和 Gist ID（本地历史与云端 Gist 都不删）" aria-label="断开">' + icoSvg('unlink') + '<span class="mw-nm-sr">断开</span></button></div>',
-      '          <div class="mw-nm-set-tip mw-nm-gist-stat" data-el="gistStat">未连接：填 GitHub 细粒度 Token（只勾 gist 权限）→ 点「新建 Gist」；之后每 15 分钟自动同步一次。</div>',
-      '          <div class="mw-nm-set-tip mw-nm-gist-stat" data-el="cfgStat">监控配置同步（含成本统计）：连接 Gist 后自动同步（监控物品、逐物品条件、检查间隔、配色、提示音、买入价参数、买到/没买到与买入价记录）；面板位置/大小、监控开关、推送历史和 Token 不同步。</div>',
-      '        </section>',
       '      </div>',
       '      <div class="mw-nm-set-right">',
       '        <section class="mw-nm-set-card mw-nm-appearcard">',
@@ -7374,6 +7406,25 @@
       '  </div>',
       '  <div class="mw-nm-set-foot"><span class="mw-nm-set-hint">修改会实时生效并自动保存</span><button type="button" class="mw-nm-btn primary mw-nm-icobtn" data-act="saveSettings" title="保存并收起设置（Esc）" aria-label="保存">' + icoSvg('save') + '<span class="mw-nm-sr">保存</span></button></div>',
       '</div>',
+      '<div class="mw-nm-set mw-nm-syncset" data-el="syncPage" role="dialog" aria-label="成交价历史与 Gist 同步" hidden>',
+      '  <div class="mw-nm-set-head"><b>成交价历史与 Gist 同步</b><em>本地归档 · 私有 Gist 云同步</em><button type="button" class="mw-nm-set-x" data-act="closeSync" title="关闭（Esc）" aria-label="关闭成交价历史与 Gist 同步">' + icoSvg('x', 12) + '<span class="mw-nm-sr">关闭</span></button></div>',
+      '  <div class="mw-nm-set-scroll">',
+      '    <div class="mw-nm-sync-wrap">',
+      '      <section class="mw-nm-set-card mw-nm-histcard">',
+      '        <div class="mw-nm-set-tt">Gist 云同步</div>',
+      '        <div class="mw-nm-hist-stat" data-el="histStat">本地：暂无成交记录</div>',
+      '        <div class="mw-nm-set-row"><span>Token</span><b class="mw-nm-hist-in"><input type="password" data-el="gistToken" value="" placeholder="github_pat_…（只勾 gist）" autocomplete="off" spellcheck="false" aria-label="GitHub 细粒度 Token（gist 权限）"></b></div>',
+      '        <div class="mw-nm-set-row"><span>Gist ID</span><b class="mw-nm-hist-in"><input type="text" data-el="gistId" value="" placeholder="留空 = 新建时自动填" autocomplete="off" spellcheck="false" aria-label="Gist ID 或链接（可留空）"></b></div>',
+      '        <div class="mw-nm-gist-acts labeled"><button type="button" class="mw-nm-btn mw-nm-icobtn" data-act="gistSync" title="拉取云端 Gist → 与本地合并 → 回写 Gist" aria-label="立即同步">' + icoSvg('refresh') + '<span class="mw-nm-sr">立即同步</span></button><button type="button" class="mw-nm-btn mw-nm-icobtn" data-act="gistCreate" title="用上面的 Token 新建一个私有 Gist 并上传本地历史、监控配置与成本统计" aria-label="新建 Gist">' + icoSvg('plus') + '<span class="mw-nm-sr">新建 Gist</span></button><button type="button" class="mw-nm-btn mw-nm-icobtn" data-act="histExport" title="把本地成交历史下载成 JSON 文件" aria-label="导出">' + icoSvg('download') + '<span class="mw-nm-sr">导出</span></button><a class="mw-nm-btn mw-nm-icobtn" data-el="histConsole" href="https://refanbanzhang.github.io/mesos-userscript/console/" target="_blank" rel="noopener" title="打开成交价图表控制台（新标签页；只读展示，不会修改数据）" aria-label="图表">' + icoSvg('chart') + '<span class="mw-nm-sr">图表</span></a><button type="button" class="mw-nm-btn mw-nm-icobtn" data-act="gistClear" title="清除本机保存的 Token 和 Gist ID（本地历史与云端 Gist 都不删）" aria-label="断开">' + icoSvg('unlink') + '<span class="mw-nm-sr">断开</span></button></div>',
+      '        <div class="mw-nm-set-tip mw-nm-gist-stat" data-el="gistStat">未连接：填 GitHub 细粒度 Token（只勾 gist 权限）→ 点「新建 Gist」；之后每 15 分钟自动同步一次。</div>',
+      '        <div class="mw-nm-set-tip mw-nm-gist-stat" data-el="cfgStat">监控配置同步（含成本统计）：连接 Gist 后自动同步（监控物品、逐物品条件、检查间隔、配色、提示音、买入价参数、买到/没买到与买入价记录）；面板位置/大小、监控开关、推送历史和 Token 不同步。</div>',
+      '        <div class="mw-nm-set-tip">Token 只保存在本机浏览器（localStorage），不会上传进 Gist。跨域访问 GitHub 依赖「成交价 Gist 同步助手」油猴脚本转发请求。</div>',
+      '      </section>',
+      '    </div>',
+      '  </div>',
+      '  <div class="mw-nm-set-foot"><span class="mw-nm-set-hint">输入后自动保存 · 同步结果见上方状态</span><button type="button" class="mw-nm-btn primary mw-nm-icobtn" data-act="closeSync" title="完成并关闭（Esc）" aria-label="完成">' + icoSvg('save') + '<span class="mw-nm-sr">完成</span></button></div>',
+      '</div>',
+
       '<div class="mw-nm-resize" data-el="resize" title="拖动调整面板大小" aria-hidden="true"></div>',
     ].join('');
   }
@@ -7447,6 +7498,8 @@
       else if (act === 'clearLocs') { clearAlerts(); }
       else if (act === 'settings') { setSettingsOpen(true); }
       else if (act === 'saveSettings') { saveSettings(); }
+      else if (act === 'sync') { setSyncOpen(); }
+      else if (act === 'closeSync') { closeSyncSettings(); }
       else if (act === 'gistSync') { phGistAction('sync'); }
       else if (act === 'gistCreate') { phGistAction('create'); }
       else if (act === 'gistClear') { phGistClear(); }
@@ -7454,6 +7507,7 @@
     });
     el.addEventListener('keydown', function (ev) {
       const t = ev.target;
+      if (ev.key === 'Escape' && state.syncOpen) { ev.preventDefault(); closeSyncSettings(); return; }
       if (ev.key === 'Escape' && state.settingsOpen) { ev.preventDefault(); saveSettings(); return; }
       if (ev.key === 'Enter' && t && t.getAttribute && t.getAttribute('data-el') === 'addId') {
         ev.preventDefault();
@@ -7603,6 +7657,7 @@
       applyGeom();
       syncZoomUI();
       if (state.settingsOpen) setSettingsOpen(true);
+      if (state.syncOpen) setSyncOpen(true);
       updateUI();
       try { phFillGistInputs(); phRenderGistUI(); } catch (e) { /* ignore */ }
       try { w.focus(); } catch (e) { /* ignore */ }
@@ -7667,6 +7722,7 @@
     applyTheme();
     syncZoomUI();
     if (state.settingsOpen) setSettingsOpen(true);
+    if (state.syncOpen) setSyncOpen(true);
 
     // 面板挂载后，“收起”用的小胶囊按钮
     const oldFab = document.getElementById('mw-nm-fab');
@@ -7690,16 +7746,19 @@
     b.type = 'button';
     b.id = 'mw-nm-fab';
     b.setAttribute('data-appearance', resolvedAppearance());
-    b.innerHTML = '<span class="mw-nm-fab-ico">🔔</span><span data-el="fabTxt">新上架监控</span><i class="mw-nm-fab-badge" data-el="fabBadge" hidden>0</i>';
+    b.title = '展开监控面板';
+    b.setAttribute('aria-label', '展开监控面板');
+    b.innerHTML = '<span data-el="fabTxt">新上架监控</span><i class="mw-nm-fab-badge" data-el="fabBadge" hidden>0</i>';
     return b;
   }
 
   // 启动时自动加载面板：挂载 UI、恢复设置与上次的开启状态
   function loadPanel() {
-    if (state.loaded) { setMinimized(false); return; }
+    if (state.loaded) return;
     state.loaded = true;
+    state.minimized = true; // 每次打开页面默认收起，点右下角按钮才展开
     mountUI();
-    setMinimized(false);
+    setMinimized(true, true);
     startObserver();
     scheduleHotAtkBar();
     try { console.info('[mesos 新上架监控] v' + VERSION + ' 面板已加载（#mw-nm-panel）'); } catch (e) { /* ignore */ }
@@ -7813,7 +7872,7 @@
     loadHistory();
     // 恢复买入标记与成本记录（买到 / 没买到、实际买入价与数量）
     loadPurchases();
-    // 直接显示面板（不自动开启监控：只有上次开着监控时才会自动恢复）
+    // 加载面板（默认收起成右下角「新上架监控」按钮，点击才展开；不自动开启监控，只有上次开着监控时才会自动恢复）
     loadPanel();
     // 加载本地成交价历史（IndexedDB，失败自动退回 localStorage）并开始采集
     try { phInit(); } catch (e) { /* ignore */ }
@@ -7922,7 +7981,7 @@
     booted = true;
     try {
       boot();
-      try { console.info('[mesos 新上架监控] v' + VERSION + ' 已就绪：面板已显示在右下角（默认不开启监控，点「开启监控」开始检查）'); } catch (e) { /* ignore */ }
+      try { console.info('[mesos 新上架监控] v' + VERSION + ' 已就绪：右下角显示「新上架监控」按钮（默认收起，点击按钮展开面板；默认不开启监控）'); } catch (e) { /* ignore */ }
     } catch (e) {
       try { console.error('[mesos 新上架监控] 启动失败', e); } catch (e2) { /* ignore */ }
       showBootError(e);
@@ -7984,6 +8043,9 @@
     closeSettings: saveSettings,
     saveSettings: saveSettings,
     settingsOpen: function () { return !!state.settingsOpen; },
+    openSync: function () { return setSyncOpen(true); },
+    closeSync: closeSyncSettings,
+    syncOpen: function () { return !!state.syncOpen; },
     toggleZoom: toggleZoom,
     zoomed: function () { return state.zoomed; },
     setSound: setSound,
