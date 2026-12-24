@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         mesos.watch 新上架监控（30秒刷新 + 多物品 + 浏览器通知）
 // @namespace    https://mesos.watch/
-// @version      3.43.0
+// @version      3.43.1
 // @updateURL    https://raw.githubusercontent.com/refanbanzhang/mesos-userscript/main/mesos-new-listing-monitor.user.js
 // @downloadURL  https://raw.githubusercontent.com/refanbanzhang/mesos-userscript/main/mesos-new-listing-monitor.user.js
 // @description  打开页面后右下角默认只显示「新上架监控」小按钮，点击才展开面板（默认不开启监控，展开后点「开启监控」开始）；面板可拖动标题栏移动、拖动右下角调整大小并自动记住位置和大小。定时刷新在售列表保持“出现”最新在前；自己勾选要监控哪些物品标签页；每个物品独立设置价格上限（留空 = 不限）、数量下限、装备可升级次数下限和攻击力下限（只通知单价低于该物品上限、数量不少于下限、剩余可升级次数与攻击力均不少于要求的新上架）；发现新上架时发送浏览器通知（通知正文带物品名、可升级次数与攻击力），点击通知或面板里的「新上架位置」可看原站房间小地图和红点定位，并有「推送历史」查看所有被推送过的新上架位置图；检查间隔可自定义。
@@ -25,7 +25,7 @@
   window.__mwNewMonitorLoaded = true;
   // 运行标记：在控制台输入 document.documentElement.dataset.mwNm 可确认脚本是否真的执行了
   try { document.documentElement.setAttribute('data-mw-nm', '1'); } catch (e) { /* ignore */ }
-  const VERSION = '3.43.0';
+  const VERSION = '3.43.1';
 
   // ======================= 配置 =======================
   const CFG = {
@@ -1497,13 +1497,43 @@
     return medianSummary(prices, 'dom', id);
   }
 
+  // 四枚统计字段（中位价/高峰/低买/高卖）统一收进标题下的指标条容器（.mw-nm-badges），
+  // 等宽网格 + 统一字号与色点标识，替代原先各自为政、宽度不一的彩色胶囊竖排。
+  function ensureStatBadgeWrap(head) {
+    let wrap = null;
+    for (let i = 0; i < head.children.length; i++) {
+      const ch = head.children[i];
+      if (ch.classList && ch.classList.contains('mw-nm-badges')) { wrap = ch; break; }
+    }
+    if (!wrap) {
+      wrap = document.createElement('div');
+      wrap.className = 'mw-nm-badges';
+    }
+    if (wrap.parentNode !== head || wrap !== head.lastElementChild) head.appendChild(wrap);
+    return wrap;
+  }
+
+  function mountStatBadge(wrap, badge) {
+    if (badge.parentNode !== wrap) wrap.appendChild(badge);
+  }
+
+  function removeStatBadge(badge) {
+    if (!badge || !badge.parentNode) return;
+    const parent = badge.parentNode;
+    parent.removeChild(badge);
+    if (parent.classList && parent.classList.contains('mw-nm-badges')
+      && !parent.querySelector('.mw-nm-med, .mw-nm-peak, .mw-nm-pwin') && parent.parentNode) {
+      parent.parentNode.removeChild(parent);
+    }
+  }
+
   function updateMedianBadgeIn(head, list, rowSel, id) {
     if (!head) return;
     let badge = document.getElementById(id);
     const okList = list && phElVisible(head) && phElVisible(list) && !!list.querySelector(rowSel);
     const info = okList ? recentSaleMedian(list, rowSel) : null;
     if (!info) {
-      if (badge && badge.parentNode) badge.parentNode.removeChild(badge);
+      removeStatBadge(badge);
       return;
     }
     const med = info.median, n = info.n, min = info.min, max = info.max;
@@ -1513,7 +1543,7 @@
       badge.id = id;
       badge.setAttribute('data-mw-nm-med', '1');
     }
-    if (badge.parentNode !== head) head.appendChild(badge);
+    mountStatBadge(ensureStatBadgeWrap(head), badge);
     const srcLabel = info.src === 'api' ? '接口内存逐笔成交' : (info.src === 'buckets' ? '本地归档 15 分钟桶' : '当前最近成交列表');
     const sig = [med, n, min, max, info.days, info.src, info.itemId].join('|');
     if (badge.getAttribute('data-med-sig') !== sig) {
@@ -1625,7 +1655,7 @@
     const okList = list && phElVisible(head) && phElVisible(list) && !!list.querySelector(rowSel);
     const info = okList ? recentSalePeak(list, rowSel) : null;
     if (!info) {
-      if (badge && badge.parentNode) badge.parentNode.removeChild(badge);
+      removeStatBadge(badge);
       return;
     }
     if (!badge) {
@@ -1634,7 +1664,7 @@
       badge.id = id;
       badge.setAttribute('data-mw-nm-peak', '1');
     }
-    if (badge.parentNode !== head) head.appendChild(badge);
+    mountStatBadge(ensureStatBadgeWrap(head), badge);
     const w3s = info.win3Start, w3e = (w3s + 3) % 24;
     const w2e = (info.win2Start + 2) % 24, pe = (info.peakHour + 1) % 24;
     const srcLabel = info.src === 'api' ? '接口内存逐笔成交' : (info.src === 'buckets' ? '本地归档 15 分钟桶' : '当前最近成交列表');
@@ -1788,7 +1818,7 @@
     for (const sp of specs) {
       let badge = document.getElementById(sp.id);
       if (!info) {
-        if (badge && badge.parentNode) badge.parentNode.removeChild(badge);
+        removeStatBadge(badge);
         continue;
       }
       const w = info[sp.kind];
@@ -1798,7 +1828,7 @@
         badge.id = sp.id;
         badge.setAttribute('data-mw-nm-pwin', sp.kind);
       }
-      if (badge.parentNode !== head) head.appendChild(badge);
+      mountStatBadge(ensureStatBadgeWrap(head), badge);
       const sig = [w.start, w.end, w.n, w.median, w.mean, info.overallMedian, info.overallMean, info.total, info.src, info.itemId].join('|');
       if (badge.getAttribute('data-win-sig') !== sig) {
         const diffPct = (w.median - info.overallMedian) / info.overallMedian * 100;
@@ -1824,16 +1854,16 @@
       if (sideSec && phElVisible(sideSec)) {
         updatePriceWindowBadgesIn(sideSec.querySelector('.hp-h'), sideSec.querySelector('#sdsList') || sideSec.querySelector('.hl'), '.sd-s', 'mw-nm-lowbuy-side', 'mw-nm-highsell-side');
       } else {
-        for (const id of ['mw-nm-lowbuy-side', 'mw-nm-highsell-side']) { const b = document.getElementById(id); if (b && b.parentNode) b.parentNode.removeChild(b); }
+        for (const id of ['mw-nm-lowbuy-side', 'mw-nm-highsell-side']) { removeStatBadge(document.getElementById(id)); }
       }
     } else {
-      for (const id of ['mw-nm-lowbuy-side', 'mw-nm-highsell-side']) { const b = document.getElementById(id); if (b && b.parentNode) b.parentNode.removeChild(b); }
+      for (const id of ['mw-nm-lowbuy-side', 'mw-nm-highsell-side']) { removeStatBadge(document.getElementById(id)); }
     }
     const pSales = document.getElementById('pSales');
     if (pSales && phElVisible(pSales)) {
       updatePriceWindowBadgesIn(pSales.querySelector('.ch'), pSales.querySelector('#psList') || pSales.querySelector('.ps-list'), '.ps-r', 'mw-nm-lowbuy-detail', 'mw-nm-highsell-detail');
     } else {
-      for (const id of ['mw-nm-lowbuy-detail', 'mw-nm-highsell-detail']) { const b = document.getElementById(id); if (b && b.parentNode) b.parentNode.removeChild(b); }
+      for (const id of ['mw-nm-lowbuy-detail', 'mw-nm-highsell-detail']) { removeStatBadge(document.getElementById(id)); }
     }
   }
 
@@ -1845,18 +1875,18 @@
         updatePeakBadgeIn(sideSec.querySelector('.hp-h'), sideSec.querySelector('#sdsList') || sideSec.querySelector('.hl'), '.sd-s', 'mw-nm-peak-side');
       } else {
         const stale = document.getElementById('mw-nm-peak-side');
-        if (stale && stale.parentNode) stale.parentNode.removeChild(stale);
+        removeStatBadge(stale);
       }
     } else {
       const staleSide = document.getElementById('mw-nm-peak-side');
-      if (staleSide && staleSide.parentNode) staleSide.parentNode.removeChild(staleSide);
+      removeStatBadge(staleSide);
     }
     const pSales = document.getElementById('pSales');
     if (pSales && phElVisible(pSales)) {
       updatePeakBadgeIn(pSales.querySelector('.ch'), pSales.querySelector('#psList') || pSales.querySelector('.ps-list'), '.ps-r', 'mw-nm-peak-detail');
     } else {
       const staleDetail = document.getElementById('mw-nm-peak-detail');
-      if (staleDetail && staleDetail.parentNode) staleDetail.parentNode.removeChild(staleDetail);
+      removeStatBadge(staleDetail);
     }
   }
 
@@ -1869,18 +1899,18 @@
         updateMedianBadgeIn(sideSec.querySelector('.hp-h'), sideSec.querySelector('#sdsList') || sideSec.querySelector('.hl'), '.sd-s', 'mw-nm-med-side');
       } else {
         const stale = document.getElementById('mw-nm-med-side');
-        if (stale && stale.parentNode) stale.parentNode.removeChild(stale);
+        removeStatBadge(stale);
       }
     } else {
       const staleSide = document.getElementById('mw-nm-med-side');
-      if (staleSide && staleSide.parentNode) staleSide.parentNode.removeChild(staleSide);
+      removeStatBadge(staleSide);
     }
     const pSales = document.getElementById('pSales');
     if (pSales && phElVisible(pSales)) {
       updateMedianBadgeIn(pSales.querySelector('.ch'), pSales.querySelector('#psList') || pSales.querySelector('.ps-list'), '.ps-r', 'mw-nm-med-detail');
     } else {
       const staleDetail = document.getElementById('mw-nm-med-detail');
-      if (staleDetail && staleDetail.parentNode) staleDetail.parentNode.removeChild(staleDetail);
+      removeStatBadge(staleDetail);
     }
     try { updateRecentPeakBadges(); } catch (e) { /* ignore */ }
     try { updateRecentPriceWindowBadges(); } catch (e) { /* ignore */ }
@@ -6412,27 +6442,26 @@
       '#mw-nm-locpop .mw-nm-stat-row .mw-nm-marks{flex:0 0 auto;justify-content:flex-end;max-width:64%}',
       '#mw-nm-locpop .mw-nm-stat-tip{margin-top:2px;font-size:10.5px;line-height:1.5;color:rgba(235,235,245,.42)}',
       '#tbl .tr.mw-nm-new{background:linear-gradient(90deg,rgba(var(--mw-nm-acc-rgb),.16),rgba(var(--mw-nm-acc-rgb),0) 72%)!important;box-shadow:inset 3px 0 0 var(--mw-nm-acc)}',
-      // 「最近成交」标题右侧中位价徽章（侧栏 .hp-h + 详情 #pSales .ch）
-      '.mw-nm-med{display:inline-flex;align-items:baseline;gap:5px;padding:4px 10px;border-radius:999px;background:rgba(16,185,129,.1);box-shadow:inset 0 0 0 1px rgba(16,185,129,.3);color:inherit;line-height:1.2;white-space:nowrap;font:12px/1.2 -apple-system,BlinkMacSystemFont,"SF Pro Text","PingFang SC",sans-serif;cursor:default;user-select:none;font-variant-numeric:tabular-nums;flex:0 0 auto}',
-      '.hp-h > .mw-nm-med{grid-column:2;grid-row:1;justify-self:end;align-self:end}',
-      '#pSales .ch > .mw-nm-med{margin-left:auto}',
-      '.mw-nm-med .mw-nm-med-k{font-size:11px;font-weight:600;opacity:.75}',
-      '.mw-nm-med .mw-nm-med-v{font:800 14px/1.2 -apple-system,BlinkMacSystemFont,"SF Pro Text","PingFang SC",sans-serif;color:#10b981;font-variant-numeric:tabular-nums}',
-      '.mw-nm-med .mw-nm-med-n{font-size:10.5px;opacity:.6;font-variant-numeric:tabular-nums}',
-      '.mw-nm-peak{display:inline-flex;align-items:baseline;gap:5px;padding:3px 9px;border-radius:999px;background:rgba(59,130,246,.12);box-shadow:inset 0 0 0 1px rgba(59,130,246,.3);color:inherit;line-height:1.2;white-space:nowrap;font:12px/1.2 -apple-system,BlinkMacSystemFont,"SF Pro Text","PingFang SC",sans-serif;cursor:default;user-select:none;font-variant-numeric:tabular-nums;flex:0 0 auto}',
-      '.hp-h > .mw-nm-peak{grid-column:2;grid-row:2;justify-self:end;align-self:start;margin-top:4px}',
-      '#pSales .ch > .mw-nm-peak{margin-left:6px}',
-      '.mw-nm-peak .mw-nm-peak-k{font-size:11px;font-weight:600;opacity:.75}',
-      '.mw-nm-peak .mw-nm-peak-v{font:800 13px/1.2 -apple-system,BlinkMacSystemFont,"SF Pro Text","PingFang SC",sans-serif;color:#3b82f6;font-variant-numeric:tabular-nums}',
-      '.mw-nm-pwin{display:inline-flex;align-items:baseline;gap:5px;padding:3px 9px;border-radius:999px;background:rgba(13,148,136,.11);box-shadow:inset 0 0 0 1px rgba(13,148,136,.3);color:inherit;line-height:1.2;white-space:nowrap;font:12px/1.2 -apple-system,BlinkMacSystemFont,"SF Pro Text","PingFang SC",sans-serif;cursor:default;user-select:none;font-variant-numeric:tabular-nums;flex:0 0 auto}',
-      '.hp-h > .mw-nm-pwin{grid-column:2;justify-self:end;align-self:start;margin-top:4px}',
-      '.hp-h > .mw-nm-lowbuy{grid-row:3}',
-      '.hp-h > .mw-nm-highsell{grid-row:4;background:rgba(249,115,22,.11);box-shadow:inset 0 0 0 1px rgba(249,115,22,.3)}',
-      '#pSales .ch > .mw-nm-pwin{margin-left:6px}',
-      '.mw-nm-pwin .mw-nm-pwin-k{font-size:11px;font-weight:600;opacity:.75}',
-      '.mw-nm-pwin .mw-nm-pwin-v{font:800 13px/1.2 -apple-system,BlinkMacSystemFont,"SF Pro Text","PingFang SC",sans-serif;color:#0d9488;font-variant-numeric:tabular-nums}',
-      '.mw-nm-highsell .mw-nm-pwin-v{color:#f97316}',
-      '@media(max-width:560px){.mw-nm-med{padding:3px 8px;gap:4px}.mw-nm-med .mw-nm-med-v{font-size:13px}.mw-nm-peak,.mw-nm-pwin{padding:3px 7px;gap:4px}.mw-nm-peak .mw-nm-peak-v,.mw-nm-pwin .mw-nm-pwin-v{font-size:12.5px}}',
+      // 「最近成交」统计字段条（中位价 / 高峰 / 低买 / 高卖）：统一四格指标条
+      // 侧栏 .hp-h 内通栏排在副标题下方（副标题不再被挤窄折行），等宽四列、窄屏自动换 2×2；详情 #pSales .ch 内靠右成组排列
+      '.mw-nm-badges{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:5px;align-items:stretch;user-select:none;font-family:-apple-system,BlinkMacSystemFont,"SF Pro Text","PingFang SC",sans-serif}',
+      '.hp-h > .mw-nm-badges{grid-column:1 / -1;grid-row:auto;width:100%;margin-top:8px;justify-self:stretch}',
+      '#pSales .ch > .mw-nm-badges{margin-left:auto;flex:0 0 auto;width:min(100%,380px)}',
+      '.mw-nm-badges > .mw-nm-med{order:1}',
+      '.mw-nm-badges > .mw-nm-peak{order:2}',
+      '.mw-nm-badges > .mw-nm-lowbuy{order:3}',
+      '.mw-nm-badges > .mw-nm-highsell{order:4}',
+      '.mw-nm-med,.mw-nm-peak,.mw-nm-pwin{--mw-mc:#94a3b8;display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:baseline;column-gap:3px;row-gap:3px;padding:6px 7px;border-radius:9px;background:rgba(148,163,184,.08);box-shadow:inset 0 0 0 1px rgba(148,163,184,.12);color:inherit;line-height:1.2;white-space:nowrap;cursor:default;user-select:none;font-variant-numeric:tabular-nums;min-width:0;transition:background .15s ease}',
+      '.mw-nm-med:hover,.mw-nm-peak:hover,.mw-nm-pwin:hover{background:rgba(148,163,184,.13)}',
+      '.mw-nm-med .mw-nm-med-k,.mw-nm-peak .mw-nm-peak-k,.mw-nm-pwin .mw-nm-pwin-k{grid-column:1 / -1;grid-row:1;display:inline-flex;align-items:center;gap:4px;font-size:10.5px;font-weight:600;color:inherit;opacity:.72}',
+      '.mw-nm-badges > .mw-nm-med .mw-nm-med-k::before,.mw-nm-badges > .mw-nm-peak .mw-nm-peak-k::before,.mw-nm-badges > .mw-nm-pwin .mw-nm-pwin-k::before{content:"";width:5px;height:5px;border-radius:50%;background:var(--mw-mc);flex:0 0 auto}',
+      '.mw-nm-med .mw-nm-med-n{grid-column:2;grid-row:2;justify-self:end;font-size:9.5px;font-weight:500;opacity:.55;font-variant-numeric:tabular-nums}',
+      '.mw-nm-med .mw-nm-med-v,.mw-nm-peak .mw-nm-peak-v,.mw-nm-pwin .mw-nm-pwin-v{grid-column:1;grid-row:2;font:800 13px/1.2 -apple-system,BlinkMacSystemFont,"SF Pro Text","PingFang SC",sans-serif;color:var(--mw-mc);font-variant-numeric:tabular-nums}',
+      '.mw-nm-med{--mw-mc:#34d399}',
+      '.mw-nm-peak{--mw-mc:#60a5fa}',
+      '.mw-nm-lowbuy{--mw-mc:#2dd4bf}',
+      '.mw-nm-highsell{--mw-mc:#fb923c}',
+      '@media(max-width:560px){.mw-nm-badges{grid-template-columns:repeat(2,minmax(0,1fr));gap:4px}#pSales .ch > .mw-nm-badges{width:100%;margin-left:0}}',
       // ======================= macOS 15 外观（浅色默认 / 深色） =======================
       // 浅色 / 深色共用 token：挂在面板、收起胶囊、位置弹窗上，由 data-appearance="light|dark" 切换
       '#mw-nm-panel,#mw-nm-fab,#mw-nm-locpop{--mw-nm-txt:#1d1d1f;--mw-nm-sec:rgba(60,60,67,.72);--mw-nm-ter:rgba(60,60,67,.47);--mw-nm-hair:rgba(0,0,0,.09);--mw-nm-fill:rgba(0,0,0,.05);--mw-nm-fill2:rgba(0,0,0,.09);--mw-nm-card:#ffffff;--mw-nm-card-bd:rgba(0,0,0,.06);--mw-nm-card-sh:0 1px 3px rgba(0,0,0,.07),inset 0 .5px 0 rgba(255,255,255,.82);--mw-nm-foot:rgba(255,255,255,.34);--mw-nm-sheet:#f7f7fa;--mw-nm-input:#ffffff;--mw-nm-input-bd:rgba(0,0,0,.1);--mw-nm-btn-bg:#ffffff;--mw-nm-btn-bg-h:#f4f4f6;--mw-nm-btn-sh:0 .5px 1px rgba(0,0,0,.06);--mw-nm-pop:#fafafc;--mw-nm-pop-bd:rgba(0,0,0,.1);--mw-nm-ok:#1a7f3c;--mw-nm-bad:#c0392f;--mw-nm-btntx:#3a3a3c;--mw-nm-panel-bg:#f5f5f7;--mw-nm-panel-bd:rgba(0,0,0,.12);--mw-nm-panel-sh:0 0 0 .5px rgba(0,0,0,.14),0 26px 64px rgba(40,30,20,.26),0 6px 18px rgba(40,30,20,.12),inset 0 .5px 0 rgba(255,255,255,.7);--mw-nm-frost:url("data:image/svg+xml,%3Csvg xmlns=%27http://www.w3.org/2000/svg%27 width=%27120%27 height=%27120%27%3E%3Cfilter id=%27n%27%3E%3CfeTurbulence type=%27fractalNoise%27 baseFrequency=%27.9%27 numOctaves=%272%27 stitchTiles=%27stitch%27/%3E%3CfeColorMatrix type=%27saturate%27 values=%270%27/%3E%3C/filter%3E%3Crect width=%27100%25%27 height=%27100%25%27 filter=%27url(%23n)%27 opacity=%27.14%27/%3E%3C/svg%3E")}',
