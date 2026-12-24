@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         mesos.watch 新上架监控（30秒刷新 + 多物品 + 浏览器通知）
 // @namespace    https://mesos.watch/
-// @version      3.32.0
+// @version      3.34.0
 // @updateURL    https://raw.githubusercontent.com/refanbanzhang/mesos-userscript/main/mesos-new-listing-monitor.user.js
 // @downloadURL  https://raw.githubusercontent.com/refanbanzhang/mesos-userscript/main/mesos-new-listing-monitor.user.js
 // @description  打开页面后直接在右下角显示监控面板（默认不开启，点「开启监控」开始）；面板可拖动标题栏移动、拖动右下角调整大小并自动记住位置和大小。定时刷新在售列表保持“出现”最新在前；自己勾选要监控哪些物品标签页，也可手动添加物品 ID；每个物品独立设置价格上限（留空 = 不限）、数量下限、装备可升级次数下限和攻击力下限（只通知单价低于该物品上限、数量不少于下限、剩余可升级次数与攻击力均不少于要求的新上架）；发现新上架时发送浏览器通知（通知正文带物品名、可升级次数与攻击力），点击通知或面板里的「新上架位置」可看原站房间小地图和红点定位，并有「推送历史」查看所有被推送过的新上架位置图；检查间隔可自定义。
@@ -25,7 +25,7 @@
   window.__mwNewMonitorLoaded = true;
   // 运行标记：在控制台输入 document.documentElement.dataset.mwNm 可确认脚本是否真的执行了
   try { document.documentElement.setAttribute('data-mw-nm', '1'); } catch (e) { /* ignore */ }
-  const VERSION = '3.32.0';
+  const VERSION = '3.34.0';
 
   // ======================= 配置 =======================
   const CFG = {
@@ -759,6 +759,8 @@
   let hotAtkTimer = null;
   let hotAtkCalcKey = '';
   let hotAtkCalcVal = null;
+  let hotAtkFilterAtk = null;     // 横条点击胶囊筛选下方在售表格的目标攻击力（精确匹配，null = 不筛选）
+  let hotAtkFilterItemId = '';    // 筛选所属物品；切换物品时自动清除
 
   function getHotAtkDays() {
     if (hotAtkDaysCache == null) {
@@ -828,6 +830,72 @@
     return d;
   }
 
+  function clearHotAtkRowClasses(root) {
+    const scope = root && root.querySelectorAll ? root : document;
+    const hidden = scope.querySelectorAll('.tr.mw-ha-hide');
+    for (const tr of hidden) tr.classList.remove('mw-ha-hide');
+  }
+
+  // 从挂单表格行读取攻击力数值（优先 .c-watk / [data-atk] 等，再回退到 b.mn 或行内文本中的数字）
+  function hotAtkFromRow(tr) {
+    if (!tr || !tr.querySelector) return null;
+    const el = tr.querySelector('.c-watk, .c-atk, [data-atk], [data-watk], [data-matk]');
+    if (!el) return null;
+    const ds = el.dataset || {};
+    let raw = (ds.atk != null && ds.atk !== '') ? ds.atk
+      : (ds.watk != null && ds.watk !== '') ? ds.watk
+        : (ds.matk != null && ds.matk !== '') ? ds.matk : null;
+    if (raw == null) {
+      const mn = el.querySelector ? el.querySelector('b.mn') : null;
+      const src = String((mn && mn.textContent) || el.textContent || '').replace(/,/g, '');
+      const m = /-?\d+(?:\.\d+)?/.exec(src);
+      raw = m ? m[0] : '';
+    }
+    const n = Number(raw);
+    return raw !== '' && isFinite(n) && n > 0 ? n : null;
+  }
+
+  // 给下方挂单表格应用精确攻击力筛选：不匹配的行加 .mw-ha-hide（不删 DOM，不影响 readRows/基线）
+  function applyHotAtkRowFilter(tbl, itemId) {
+    if (!tbl) return { active: false, matched: 0, total: 0 };
+    const canFilter = hotAtkFilterAtk != null && hotAtkFilterItemId === itemId && listTabActive();
+    if (!canFilter) {
+      clearHotAtkRowClasses(tbl);
+      return { active: false, matched: 0, total: 0 };
+    }
+    const trs = tbl.querySelectorAll('.tr[data-i]');
+    let matched = 0;
+    for (const tr of trs) {
+      const hit = hotAtkFromRow(tr) === hotAtkFilterAtk;
+      tr.classList.toggle('mw-ha-hide', !hit);
+      if (hit) matched++;
+    }
+    return { active: true, matched: matched, total: trs.length };
+  }
+
+  function getHotAtkFilter() {
+    return { atk: hotAtkFilterAtk, itemId: hotAtkFilterItemId };
+  }
+
+  function setHotAtkFilter(atk) {
+    const n = Number(atk);
+    if (atk == null || atk === '' || !isFinite(n) || !(n > 0)) {
+      hotAtkFilterAtk = null;
+      clearHotAtkRowClasses(document.getElementById('tbl'));
+    } else {
+      hotAtkFilterAtk = n;
+      hotAtkFilterItemId = String(getItemId() || '');
+    }
+    try { enhanceHotAtkBar(); } catch (e) { /* ignore */ }
+    return hotAtkFilterAtk;
+  }
+
+  function toggleHotAtkFilter(atk) {
+    const n = Number(atk);
+    if (!isFinite(n) || !(n > 0)) return setHotAtkFilter(null);
+    return setHotAtkFilter(hotAtkFilterAtk === n ? null : n);
+  }
+
   function ensureHotAtkStyle() {
     let st = document.getElementById('mw-nm-hotatk-style');
     if (!st) {
@@ -835,8 +903,8 @@
       st.id = 'mw-nm-hotatk-style';
       (document.head || document.documentElement).appendChild(st);
     }
-    if (st.getAttribute('data-v') === '1') return;
-    st.setAttribute('data-v', '1');
+    if (st.getAttribute('data-v') === '2') return;
+    st.setAttribute('data-v', '2');
     st.textContent = [
       '#mw-nm-hotatk{display:flex;flex-wrap:wrap;align-items:center;gap:8px 10px;margin:0 0 8px;padding:7px 11px;border-radius:9px;background:rgba(127,141,163,.09);border:1px solid rgba(127,141,163,.22);font:12px/1.4 -apple-system,BlinkMacSystemFont,"PingFang SC",sans-serif;color:inherit;box-sizing:border-box;position:relative;z-index:2}',
       '#mw-nm-hotatk .ha-title{font-weight:700;white-space:nowrap}',
@@ -844,15 +912,20 @@
       '#mw-nm-hotatk button.ha-day{appearance:none;border:0;background:transparent;color:inherit;opacity:.7;font:600 11px/1.4 -apple-system,BlinkMacSystemFont,"PingFang SC",sans-serif;padding:3px 8px;border-radius:5px;cursor:pointer;white-space:nowrap}',
       '#mw-nm-hotatk button.ha-day:hover{opacity:1;background:rgba(127,141,163,.14)}',
       '#mw-nm-hotatk button.ha-day.on{opacity:1;background:rgba(16,185,129,.18);color:#10b981}',
-      '#mw-nm-hotatk .ha-top{color:#10b981;font-weight:600;white-space:nowrap}',
       '#mw-nm-hotatk .ha-chips{display:flex;flex-wrap:wrap;align-items:center;gap:5px}',
-      '#mw-nm-hotatk .ha-chip{position:relative;overflow:hidden;display:inline-flex;align-items:baseline;gap:5px;padding:3px 8px 5px;border-radius:6px;background:rgba(16,185,129,.07);font-variant-numeric:tabular-nums;white-space:nowrap;cursor:default}',
+      '#mw-nm-hotatk .ha-chip{position:relative;overflow:hidden;display:inline-flex;align-items:baseline;gap:5px;padding:3px 8px 5px;border-radius:6px;background:rgba(16,185,129,.07);border:1px solid rgba(16,185,129,.2);font-variant-numeric:tabular-nums;white-space:nowrap;cursor:pointer;user-select:none;transition:background .12s,border-color .12s}',
+      '#mw-nm-hotatk .ha-chip:hover{background:rgba(16,185,129,.18);border-color:rgba(16,185,129,.45)}',
       '#mw-nm-hotatk .ha-chip.top1{background:rgba(16,185,129,.15)}',
+      '#mw-nm-hotatk .ha-chip.on{background:rgba(16,185,129,.28);border-color:#10b981;box-shadow:0 0 0 1px rgba(16,185,129,.35)}',
+      '#mw-nm-hotatk .ha-chip.on .ha-cnt{opacity:1;color:#10b981;font-weight:700}',
       '#mw-nm-hotatk .ha-chip b{font-weight:700}',
       '#mw-nm-hotatk .ha-chip .ha-cnt{opacity:.78;font-size:11px}',
       '#mw-nm-hotatk .ha-bar{position:absolute;left:0;bottom:0;height:2px;background:#10b981;opacity:.65;border-radius:2px;pointer-events:none}',
+      '#mw-nm-hotatk button.ha-fsel{appearance:none;border:1px solid rgba(16,185,129,.45);background:rgba(16,185,129,.14);color:#10b981;font:600 11px/1.4 -apple-system,BlinkMacSystemFont,"PingFang SC",sans-serif;padding:2px 8px;border-radius:6px;cursor:pointer;white-space:nowrap}',
+      '#mw-nm-hotatk button.ha-fsel:hover{background:rgba(16,185,129,.24)}',
       '#mw-nm-hotatk .ha-meta{opacity:.65;font-size:11px;margin-left:auto;white-space:nowrap}',
-      '#mw-nm-hotatk .ha-empty{opacity:.7;font-size:12px}'
+      '#mw-nm-hotatk .ha-empty{opacity:.7;font-size:12px}',
+      '#tbl .tr.mw-ha-hide{display:none!important}'
     ].join('\n');
   }
 
@@ -869,6 +942,12 @@
     try { visible = phElVisible(tbl); } catch (e) { visible = true; }
     const L = (typeof LIVE !== 'undefined' && LIVE) || window.LIVE;
     const itemId = String(getItemId() || '');
+    // 切换物品时自动取消上一个物品的攻击力筛选并还原行显示
+    if (hotAtkFilterItemId && hotAtkFilterItemId !== itemId) {
+      hotAtkFilterAtk = null;
+      hotAtkFilterItemId = '';
+      clearHotAtkRowClasses(tbl);
+    }
     const s = (L && L.sales && itemId) ? L.sales[itemId] : null;
     const rows = (s && Array.isArray(s.rows)) ? s.rows : null;
     // 非单物品视图、表格隐藏、成交未加载或无攻击力属性（非武器装备）时不显示横条
@@ -877,7 +956,12 @@
     for (let i = 0; i < rows.length; i++) {
       if (atkFromStats(rows[i] && rows[i].st) != null) { anyAtk = true; break; }
     }
-    if (!anyAtk) { removeHotAtkBar(); return; }
+    if (!anyAtk) {
+      hotAtkFilterAtk = null;
+      clearHotAtkRowClasses(tbl);
+      removeHotAtkBar();
+      return;
+    }
 
     const days = getHotAtkDays();
     const nowSec = Math.floor(Date.now() / 1000);
@@ -895,17 +979,25 @@
       bar.setAttribute('data-mw-nm-hotatk', '1');
       if (bar.__mwHotAtkBound !== true) {
         bar.addEventListener('click', function (ev) {
-          const btn = ev.target && ev.target.closest ? ev.target.closest('[data-ha-days]') : null;
-          if (btn) { ev.preventDefault(); setHotAtkDays(Number(btn.getAttribute('data-ha-days'))); }
+          const t = ev.target && ev.target.closest ? ev.target : null;
+          if (!t) return;
+          const btn = t.closest('[data-ha-days]');
+          if (btn) { ev.preventDefault(); setHotAtkDays(Number(btn.getAttribute('data-ha-days'))); return; }
+          const clr = t.closest('[data-ha-clear]');
+          if (clr) { ev.preventDefault(); setHotAtkFilter(null); return; }
+          const chip = t.closest('.ha-chip[data-ha-atk]');
+          if (chip) { ev.preventDefault(); toggleHotAtkFilter(Number(chip.getAttribute('data-ha-atk'))); }
         });
         bar.__mwHotAtkBound = true;
       }
     }
     if (bar.parentNode !== tbl.parentNode || bar.nextElementSibling !== tbl) tbl.parentNode.insertBefore(bar, tbl);
 
+    const filterInfo = applyHotAtkRowFilter(tbl, itemId);
+    const activeFilter = filterInfo.active ? hotAtkFilterAtk : null;
     const maxN = st.maxN || 1;
     const chipSig = st.groups.slice(0, 5).map(function (g) { return g.atk + ':' + g.n + ':' + Math.round(g.qty) + ':' + Math.round(g.avgPrice) + ':' + Math.round(g.medianPrice); }).join(',');
-    const sig = days + '|' + st.matchedCount + '|' + st.totalRows + '|' + chipSig + '|' + (s.days || '') + '|' + itemId;
+    const sig = days + '|' + st.matchedCount + '|' + st.totalRows + '|' + chipSig + '|' + (s.days || '') + '|' + itemId + '|flt:' + activeFilter;
     if (bar.getAttribute('data-ha-sig') !== sig) {
       bar.setAttribute('data-ha-sig', sig);
       let html = '<span class="ha-title">热门攻击力</span><span class="ha-seg">';
@@ -914,20 +1006,28 @@
       }
       html += '</span>';
       if (st.top) {
-        html += '<span class="ha-top">最多人买：' + st.top.atk + '攻（' + st.top.n + '笔 · ' + (st.top.pct * 100).toFixed(1) + '%）</span>';
         html += '<span class="ha-chips">';
         st.groups.slice(0, 5).forEach(function (g, i) {
           const w = Math.max(6, Math.round((g.n / maxN) * 100));
-          const tip = g.atk + '攻：近' + st.label + '成交 ' + g.n + ' 笔（占 ' + (g.pct * 100).toFixed(1) + '%），共 ' + g.qty + ' 件；成交均价 ' + Math.round(g.avgPrice).toLocaleString('en-US') + '，成交价中位数 ' + Math.round(g.medianPrice).toLocaleString('en-US') + '（按纯攻击力合并，不区分升级次数/副词条）';
-          html += '<span class="ha-chip' + (i === 0 ? ' top1' : '') + '" data-ha-atk="' + g.atk + '" data-tip="' + encodeURIComponent(tip) + '"><b>' + g.atk + '攻</b><span class="ha-cnt">' + g.n + '笔</span><i class="ha-bar" style="width:' + w + '%"></i></span>';
+          const selected = activeFilter === g.atk;
+          const tip = g.atk + '攻：近' + st.label + '成交 ' + g.n + ' 笔（占 ' + (g.pct * 100).toFixed(1) + '%），共 ' + g.qty + ' 件；成交均价 ' + Math.round(g.avgPrice).toLocaleString('en-US') + '，成交价中位数 ' + Math.round(g.medianPrice).toLocaleString('en-US') + '。'
+            + (selected ? '当前已筛选下方该攻击力的在售挂单，点击取消筛选。' : '点击可快速筛选下方该攻击力的在售挂单（再点一次取消）。');
+          html += '<span class="ha-chip' + (i === 0 ? ' top1' : '') + (selected ? ' on' : '') + '" role="button" data-ha-atk="' + g.atk + '" data-tip="' + encodeURIComponent(tip) + '"><b>' + g.atk + '攻</b><span class="ha-cnt">' + g.n + '笔</span><i class="ha-bar" style="width:' + w + '%"></i></span>';
         });
         html += '</span>';
       } else {
         html += '<span class="ha-empty">近' + st.label + '暂无带攻击力的成交记录</span>';
       }
-      html += '<span class="ha-meta">' + (st.matchedCount ? ('共 ' + st.matchedCount + ' 笔 · 悬停看全部') : ('窗口内 0 笔')) + '</span>';
+      if (activeFilter != null) {
+        html += '<button type="button" class="ha-fsel" data-ha-clear="1" title="点击取消攻击力筛选，恢复显示全部挂单"></button>';
+      }
+      html += '<span class="ha-meta">' + (st.matchedCount ? ('共 ' + st.matchedCount + ' 笔 · 点胶囊筛选') : ('窗口内 0 笔')) + '</span>';
       bar.innerHTML = html;
       bar.querySelectorAll('.ha-chip').forEach(function (c) { c.title = decodeURIComponent(c.getAttribute('data-tip') || ''); });
+    }
+    const fselBtn = bar.querySelector('.ha-fsel');
+    if (fselBtn && activeFilter != null) {
+      fselBtn.textContent = '仅看 ' + activeFilter + '攻（' + filterInfo.matched + ' 件）✕';
     }
 
     // 容器悬停显示完整排行榜（如悬停在子 chip 上则由子 chip 自己的 title 覆盖显示单档详情）
@@ -1193,13 +1293,116 @@
     return (v == null || !isFinite(Number(v))) ? '—' : fmtMesos(Number(v));
   }
 
-  // 「最近成交」标题右侧的买入价徽章已移除；
-  // 这里只清理可能残留的旧徽章 DOM，并继续触发成交价历史采集（phOnBuyPriceTick）。
+  // 普通中位数（未加权）：奇数个取中值，偶数个取中间两数的平均值；过滤无效/非正价格，不改入参
+  function plainMedian(prices) {
+    const sorted = [];
+    if (prices) {
+      for (let i = 0; i < prices.length; i++) {
+        const n = (typeof prices[i] === 'string') ? parsePriceText(prices[i]) : Number(prices[i]);
+        if (n != null && isFinite(n) && n > 0) sorted.push(n);
+      }
+    }
+    if (!sorted.length) return null;
+    sorted.sort(function (a, b) { return a - b; });
+    const m = sorted.length >> 1;
+    return (sorted.length & 1) ? sorted[m] : (sorted[m - 1] + sorted[m]) / 2;
+  }
+
+  function fmtMedianText(v) {
+    if (v == null || !isFinite(Number(v))) return '—';
+    const r = Math.round(Number(v) * 100) / 100;
+    if (r >= 1000000) return (r / 1e6).toFixed(3).replace(/\.?0+$/, '') + 'm';
+    if (r >= 10000) return (r / 1000).toFixed(2).replace(/\.?0+$/, '') + 'k';
+    return String(r % 1 ? r.toFixed(1).replace(/\.0$/, '') : r);
+  }
+
+  // 计算「最近成交」列表单价的中位数：传 listEl (+ rowSel) 按指定列表算；
+  // 不传时读当前可见且属于当前物品的「最近成交」列表（侧栏 #sdsList 优先，其次详情 #psList）。
+  // 返回 { median, n, min, max, src:'dom', itemId }；无有效成交返回 null。
+  function recentSaleMedian(listEl, rowSel) {
+    let list = listEl || null;
+    let rSel = rowSel || null;
+    if (!list) {
+      const dom = phDomSalesList(getItemId());
+      if (!dom) return null;
+      list = dom.listEl;
+      rSel = dom.rowSel;
+    }
+    const prices = recentSalePrices(list, rSel || '.sd-s, .ps-r');
+    if (!prices.length) return null;
+    const sorted = prices.slice().sort(function (a, b) { return a - b; });
+    return {
+      median: plainMedian(prices),
+      n: sorted.length,
+      min: sorted[0],
+      max: sorted[sorted.length - 1],
+      src: 'dom',
+      itemId: String(getItemId() || ''),
+    };
+  }
+
+  function updateMedianBadgeIn(head, list, rowSel, id) {
+    if (!head) return;
+    let badge = document.getElementById(id);
+    const okList = list && phElVisible(head) && phElVisible(list);
+    const prices = okList ? recentSalePrices(list, rowSel) : [];
+    if (!prices.length) {
+      if (badge && badge.parentNode) badge.parentNode.removeChild(badge);
+      return;
+    }
+    const sorted = prices.slice().sort(function (a, b) { return a - b; });
+    const med = (sorted.length & 1) ? sorted[sorted.length >> 1] : (sorted[(sorted.length >> 1) - 1] + sorted[sorted.length >> 1]) / 2;
+    const n = sorted.length, min = sorted[0], max = sorted[n - 1];
+    if (!badge) {
+      badge = document.createElement('div');
+      badge.className = 'mw-nm-med';
+      badge.id = id;
+      badge.setAttribute('data-mw-nm-med', '1');
+    }
+    if (badge.parentNode !== head) head.appendChild(badge);
+    const sig = med + '|' + n + '|' + min + '|' + max;
+    if (badge.getAttribute('data-med-sig') !== sig) {
+      badge.setAttribute('data-med-sig', sig);
+      badge.setAttribute('data-med-n', String(n));
+      badge.innerHTML = '<span class="mw-nm-med-k">中位价</span><b class="mw-nm-med-v">' + fmtMedianText(med) + '</b><span class="mw-nm-med-n">' + n + '笔</span>';
+      badge.title = '最近成交中位价：' + Math.round(med).toLocaleString('en-US')
+        + '\n按当前页面「最近成交」列表 ' + n + ' 笔成交单价计算（普通中位数，未加权）'
+        + '\n单价最低 ' + Math.round(min).toLocaleString('en-US') + ' / 最高 ' + Math.round(max).toLocaleString('en-US');
+    }
+  }
+
+  // 侧栏 .hp-h 与物品详情 #pSales .ch 标题右侧各显示本列表的中位价徽章（只处理可见列表）
+  function updateRecentMedianBadges() {
+    const mkSide = document.getElementById('mkSide');
+    if (mkSide && phElVisible(mkSide) && mkSide.getAttribute('data-mode') !== 'items') {
+      const sideSec = mkSide.querySelector('.sd-sales');
+      if (sideSec && phElVisible(sideSec)) {
+        updateMedianBadgeIn(sideSec.querySelector('.hp-h'), sideSec.querySelector('#sdsList') || sideSec.querySelector('.hl'), '.sd-s', 'mw-nm-med-side');
+      } else {
+        const stale = document.getElementById('mw-nm-med-side');
+        if (stale && stale.parentNode) stale.parentNode.removeChild(stale);
+      }
+    } else {
+      const staleSide = document.getElementById('mw-nm-med-side');
+      if (staleSide && staleSide.parentNode) staleSide.parentNode.removeChild(staleSide);
+    }
+    const pSales = document.getElementById('pSales');
+    if (pSales && phElVisible(pSales)) {
+      updateMedianBadgeIn(pSales.querySelector('.ch'), pSales.querySelector('#psList') || pSales.querySelector('.ps-list'), '.ps-r', 'mw-nm-med-detail');
+    } else {
+      const staleDetail = document.getElementById('mw-nm-med-detail');
+      if (staleDetail && staleDetail.parentNode) staleDetail.parentNode.removeChild(staleDetail);
+    }
+  }
+
+  // 「最近成交」标题右侧旧的买入价徽章已移除（残留 .mw-nm-buy 会被清理）；
+  // 现在标题右侧显示「最近成交」列表单价的中位价徽章，并继续触发成交价历史采集（phOnBuyPriceTick）。
   function updateBuyPriceUI() {
     try {
       const old = document.querySelectorAll('.mw-nm-buy');
       for (let i = 0; i < old.length; i++) old[i].remove();
     } catch (e) { /* ignore */ }
+    try { updateRecentMedianBadges(); } catch (e) { /* ignore */ }
     try { phOnBuyPriceTick(); } catch (e) { /* ignore */ }
   }
 
@@ -5479,6 +5682,14 @@
       '#mw-nm-locpop .mw-nm-stat-row .mw-nm-marks{flex:0 0 auto;justify-content:flex-end;max-width:64%}',
       '#mw-nm-locpop .mw-nm-stat-tip{margin-top:2px;font-size:10.5px;line-height:1.5;color:rgba(235,235,245,.42)}',
       '#tbl .tr.mw-nm-new{background:linear-gradient(90deg,rgba(var(--mw-nm-acc-rgb),.16),rgba(var(--mw-nm-acc-rgb),0) 72%)!important;box-shadow:inset 3px 0 0 var(--mw-nm-acc)}',
+      // 「最近成交」标题右侧中位价徽章（侧栏 .hp-h + 详情 #pSales .ch）
+      '.mw-nm-med{display:inline-flex;align-items:baseline;gap:5px;padding:4px 10px;border-radius:999px;background:rgba(16,185,129,.1);box-shadow:inset 0 0 0 1px rgba(16,185,129,.3);color:inherit;line-height:1.2;white-space:nowrap;font:12px/1.2 -apple-system,BlinkMacSystemFont,"SF Pro Text","PingFang SC",sans-serif;cursor:default;user-select:none;font-variant-numeric:tabular-nums;flex:0 0 auto}',
+      '.hp-h > .mw-nm-med{grid-column:2;grid-row:1 / span 2;justify-self:end;align-self:center}',
+      '#pSales .ch > .mw-nm-med{margin-left:auto}',
+      '.mw-nm-med .mw-nm-med-k{font-size:11px;font-weight:600;opacity:.75}',
+      '.mw-nm-med .mw-nm-med-v{font:800 14px/1.2 -apple-system,BlinkMacSystemFont,"SF Pro Text","PingFang SC",sans-serif;color:#10b981;font-variant-numeric:tabular-nums}',
+      '.mw-nm-med .mw-nm-med-n{font-size:10.5px;opacity:.6;font-variant-numeric:tabular-nums}',
+      '@media(max-width:560px){.mw-nm-med{padding:3px 8px;gap:4px}.mw-nm-med .mw-nm-med-v{font-size:13px}}',
       // ======================= macOS 15 外观（浅色默认 / 深色） =======================
       // 浅色 / 深色共用 token：挂在面板、收起胶囊、位置弹窗上，由 data-appearance="light|dark" 切换
       '#mw-nm-panel,#mw-nm-fab,#mw-nm-locpop{--mw-nm-txt:#1d1d1f;--mw-nm-sec:rgba(60,60,67,.72);--mw-nm-ter:rgba(60,60,67,.47);--mw-nm-hair:rgba(0,0,0,.09);--mw-nm-fill:rgba(0,0,0,.05);--mw-nm-fill2:rgba(0,0,0,.09);--mw-nm-card:#ffffff;--mw-nm-card-bd:rgba(0,0,0,.06);--mw-nm-card-sh:0 1px 3px rgba(0,0,0,.07),inset 0 .5px 0 rgba(255,255,255,.82);--mw-nm-foot:rgba(255,255,255,.34);--mw-nm-sheet:#f7f7fa;--mw-nm-input:#ffffff;--mw-nm-input-bd:rgba(0,0,0,.1);--mw-nm-btn-bg:#ffffff;--mw-nm-btn-bg-h:#f4f4f6;--mw-nm-btn-sh:0 .5px 1px rgba(0,0,0,.06);--mw-nm-pop:#fafafc;--mw-nm-pop-bd:rgba(0,0,0,.1);--mw-nm-ok:#1a7f3c;--mw-nm-bad:#c0392f;--mw-nm-btntx:#3a3a3c;--mw-nm-panel-bg:#f5f5f7;--mw-nm-panel-bd:rgba(0,0,0,.12);--mw-nm-panel-sh:0 0 0 .5px rgba(0,0,0,.14),0 26px 64px rgba(40,30,20,.26),0 6px 18px rgba(40,30,20,.12),inset 0 .5px 0 rgba(255,255,255,.7);--mw-nm-frost:url("data:image/svg+xml,%3Csvg xmlns=%27http://www.w3.org/2000/svg%27 width=%27120%27 height=%27120%27%3E%3Cfilter id=%27n%27%3E%3CfeTurbulence type=%27fractalNoise%27 baseFrequency=%27.9%27 numOctaves=%272%27 stitchTiles=%27stitch%27/%3E%3CfeColorMatrix type=%27saturate%27 values=%270%27/%3E%3C/filter%3E%3Crect width=%27100%25%27 height=%27100%25%27 filter=%27url(%23n)%27 opacity=%27.14%27/%3E%3C/svg%3E")}',
@@ -7208,6 +7419,9 @@
     calcSuitableBuyPrice: calcSuitableBuyPrice,
     fmtBuyPrice: fmtBuyPrice,
     recentSalePrices: recentSalePrices,
+    plainMedian: plainMedian,
+    recentSaleMedian: recentSaleMedian,
+    updateRecentMedianBadges: updateRecentMedianBadges,
     updateBuyPriceUI: updateBuyPriceUI,
     buyConfig: getBuyConfig,
     setBuyConfig: setBuyConfig,
@@ -7280,6 +7494,9 @@
     hotAtkStats: hotAtkStats,
     hotAtkDays: getHotAtkDays,
     setHotAtkDays: setHotAtkDays,
+    hotAtkFilter: getHotAtkFilter,
+    setHotAtkFilter: setHotAtkFilter,
+    toggleHotAtkFilter: toggleHotAtkFilter,
     enhanceHotAtkBar: enhanceHotAtkBar,
   };
 })();
