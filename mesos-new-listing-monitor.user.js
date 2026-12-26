@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         mesos.watch 新上架监控（30秒刷新 + 多物品 + 浏览器通知）
 // @namespace    https://mesos.watch/
-// @version      3.45.0
+// @version      3.46.0
 // @updateURL    https://raw.githubusercontent.com/refanbanzhang/mesos-userscript/main/mesos-new-listing-monitor.user.js
 // @downloadURL  https://raw.githubusercontent.com/refanbanzhang/mesos-userscript/main/mesos-new-listing-monitor.user.js
 // @description  打开页面后右下角默认只显示「新上架监控」小按钮，点击才展开面板（默认不开启监控，展开后点「开启监控」开始）；面板可拖动标题栏移动、拖动右下角调整大小并自动记住位置和大小。定时刷新在售列表保持“出现”最新在前；自己勾选要监控哪些物品标签页；每个物品独立设置价格上限（留空 = 不限）、数量下限、装备可升级次数下限和攻击力下限（只通知单价低于该物品上限、数量不少于下限、剩余可升级次数与攻击力均不少于要求的新上架）；发现新上架时发送浏览器通知（通知正文带物品名、可升级次数与攻击力），点击通知或面板里的「新上架位置」可看原站房间小地图和红点定位，并有「推送历史」查看所有被推送过的新上架位置图；检查间隔可自定义。
@@ -25,7 +25,7 @@
   window.__mwNewMonitorLoaded = true;
   // 运行标记：在控制台输入 document.documentElement.dataset.mwNm 可确认脚本是否真的执行了
   try { document.documentElement.setAttribute('data-mw-nm', '1'); } catch (e) { /* ignore */ }
-  const VERSION = '3.45.0';
+  const VERSION = '3.46.0';
 
   // ======================= 配置 =======================
   const CFG = {
@@ -3705,6 +3705,36 @@
     return nm || ('物品 ' + sid);
   }
 
+  // 物品图标：站点原生的 /art/icons/{id}.png；加载失败（如无此物品）时隐藏，避免显示破图图标
+  function itemIconUrl(itemId) {
+    const sid = String(itemId == null ? '' : itemId).trim();
+    if (!/^\d{1,8}$/.test(sid)) return '';
+    return '/art/icons/' + sid + '.png';
+  }
+
+  function makeItemIcon(doc, itemId, size) {
+    const px = size || 20;
+    const img = doc.createElement('img');
+    img.className = 'mw-nm-itemico';
+    img.alt = '';
+    img.setAttribute('aria-hidden', 'true');
+    img.setAttribute('loading', 'lazy');
+    img.setAttribute('draggable', 'false');
+    img.style.width = px + 'px';
+    img.style.height = px + 'px';
+    img.style.flex = '0 0 ' + px + 'px';
+    const url = itemIconUrl(itemId);
+    if (!url) {
+      img.style.display = 'none';
+      return img;
+    }
+    img.setAttribute('data-item-icon', String(itemId));
+    img.addEventListener('error', function () { img.style.display = 'none'; });
+    img.addEventListener('load', function () { img.style.display = ''; });
+    img.src = url;
+    return img;
+  }
+
   // 所有已打开的物品标签页（标签页接口取不到时回退 DOM；当前物品页没在标签栏里也补上）
   function getAllOpenTabs() {
     const tabs = getOpenItemTabs();
@@ -5256,6 +5286,8 @@
       const row = doc.createElement('div');
       row.className = 'mw-nm-stat-row';
       row.setAttribute('data-uid', p.uid);
+      row.setAttribute('data-item-id', p.itemId || '');
+      row.appendChild(makeItemIcon(doc, p.itemId, 24));
       const main = doc.createElement('div');
       main.className = 'mw-nm-stat-rowmain';
       const l1 = doc.createElement('b');
@@ -5318,6 +5350,7 @@
         const cost = doc.createElement('span');
         cost.className = 'mw-nm-stat-cost';
         cost.textContent = '花费 ' + fmtMoney(o.cost);
+        row.appendChild(makeItemIcon(doc, o.itemId, 22));
         row.appendChild(nm);
         row.appendChild(meta);
         row.appendChild(cost);
@@ -6378,6 +6411,7 @@
       '#mw-nm-panel .mw-nm-tabrow:not(.off){background:rgba(var(--mw-nm-acc-rgb),.07);border-color:rgba(var(--mw-nm-acc-rgb),.22)}',
       '#mw-nm-panel .mw-nm-tabhead{display:flex;align-items:center;gap:5px;width:100%;min-width:0}',
       '#mw-nm-panel .mw-nm-tabmain{display:flex;align-items:center;gap:5px;flex:1 1 auto;width:auto;min-width:0;cursor:pointer;user-select:none;-webkit-user-select:none}',
+      '#mw-nm-panel .mw-nm-itemico{object-fit:contain;image-rendering:pixelated;border-radius:3px;user-select:none;-webkit-user-drag:none}',
       '#mw-nm-panel .mw-nm-tabmain input[type="checkbox"]{margin:0;width:14px;height:14px;accent-color:var(--mw-nm-acc);cursor:pointer;flex:0 0 14px}',
       '#mw-nm-panel .mw-nm-tabrow.off .mw-nm-tabname{opacity:.45}',
       '#mw-nm-panel .mw-nm-tabrow.off .mw-nm-itemfilter{opacity:.72}',
@@ -6394,7 +6428,7 @@
       '#mw-nm-panel .mw-nm-tabs-empty{font-size:12px;color:rgba(235,235,245,.5);padding:6px 2px;line-height:1.5}',
       '#mw-nm-panel .mw-nm-pername{flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}',
       '#mw-nm-panel .mw-nm-itemfilter{display:flex;align-items:center;gap:4px;min-width:0}',
-      '#mw-nm-panel .mw-nm-tabrow .mw-nm-itemfilter{display:none;padding-left:21px;width:100%;max-width:356px}',
+      '#mw-nm-panel .mw-nm-tabrow .mw-nm-itemfilter{display:none;padding-left:46px;width:100%;max-width:356px}',
       '#mw-nm-panel .mw-nm-tabrow[data-edit="1"] .mw-nm-itemfilter{display:flex}',
       '#mw-nm-panel .mw-nm-tabrow[data-edit="1"] .mw-nm-tabsum{display:none}',
       '#mw-nm-panel .mw-nm-iff{display:flex;align-items:center;gap:2px;flex:1 1 0;min-width:0}',
@@ -6568,6 +6602,7 @@
       '#mw-nm-locpop .mw-nm-stat-card b{font-size:15px;font-weight:700;color:var(--mw-nm-acc-ink);font-variant-numeric:tabular-nums;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}',
       '#mw-nm-locpop .mw-nm-stat-sec{margin-top:2px;padding:0 2px;font-size:11px;font-weight:600;letter-spacing:.01em;color:rgba(235,235,245,.52)}',
       '#mw-nm-locpop .mw-nm-stat-items{display:flex;flex-direction:column;gap:4px}',
+      '#mw-nm-locpop .mw-nm-itemico{object-fit:contain;image-rendering:pixelated;border-radius:4px;user-select:none}',
       '#mw-nm-locpop .mw-nm-stat-item{display:flex;align-items:center;gap:8px;padding:6px 9px;border-radius:7px;border:1px solid rgba(255,255,255,.07);background:rgba(255,255,255,.04);font-size:12px;min-width:0}',
       '#mw-nm-locpop .mw-nm-stat-name{flex:0 1 auto;max-width:40%;font-weight:600;color:#fff;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}',
       '#mw-nm-locpop .mw-nm-stat-meta{flex:1 1 auto;min-width:0;font-size:11px;color:rgba(235,235,245,.58);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}',
@@ -6863,7 +6898,7 @@
       '@container (max-width:348px){#mw-nm-panel .mw-nm-sub{display:none!important}}',
       '#mw-nm-panel[data-settings="1"]:not([data-geom]):not([data-popout="1"]){height:min(680px,calc(100vh - 32px))}',
       '#mw-nm-panel .mw-nm-tabrow{gap:6px}',
-      '#mw-nm-panel .mw-nm-tabrow .mw-nm-itemfilter{padding-left:21px;width:100%;max-width:none;gap:6px}',
+      '#mw-nm-panel .mw-nm-tabrow .mw-nm-itemfilter{padding-left:46px;width:100%;max-width:none;gap:6px}',
       '#mw-nm-panel .mw-nm-itemfilter .mw-nm-iff{gap:3px}',
       '#mw-nm-panel .mw-nm-set-row .mw-nm-int{gap:6px}',
     ].join('\n');
@@ -7405,6 +7440,7 @@
           nm.className = 'mw-nm-tabname mw-nm-pername';
           nm.textContent = t.name;
           main.appendChild(cbx);
+          main.appendChild(makeItemIcon(doc, t.id, 20));
           main.appendChild(nm);
           if (t.active) {
             const cur = doc.createElement('em');
@@ -8341,6 +8377,7 @@
     unmarkPurchase: unmarkPurchase,
     clearPurchases: clearPurchases,
     purchaseStats: purchaseStats,
+    itemIconUrl: itemIconUrl,
     openStats: openStatsPop,
     openLocation: openLocationPop,
     closeLocation: closeLocationPop,
