@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         mesos.watch 新上架监控（30秒刷新 + 多物品 + 浏览器通知）
 // @namespace    https://mesos.watch/
-// @version      3.44.0
+// @version      3.45.0
 // @updateURL    https://raw.githubusercontent.com/refanbanzhang/mesos-userscript/main/mesos-new-listing-monitor.user.js
 // @downloadURL  https://raw.githubusercontent.com/refanbanzhang/mesos-userscript/main/mesos-new-listing-monitor.user.js
 // @description  打开页面后右下角默认只显示「新上架监控」小按钮，点击才展开面板（默认不开启监控，展开后点「开启监控」开始）；面板可拖动标题栏移动、拖动右下角调整大小并自动记住位置和大小。定时刷新在售列表保持“出现”最新在前；自己勾选要监控哪些物品标签页；每个物品独立设置价格上限（留空 = 不限）、数量下限、装备可升级次数下限和攻击力下限（只通知单价低于该物品上限、数量不少于下限、剩余可升级次数与攻击力均不少于要求的新上架）；发现新上架时发送浏览器通知（通知正文带物品名、可升级次数与攻击力），点击通知或面板里的「新上架位置」可看原站房间小地图和红点定位，并有「推送历史」查看所有被推送过的新上架位置图；检查间隔可自定义。
@@ -25,7 +25,7 @@
   window.__mwNewMonitorLoaded = true;
   // 运行标记：在控制台输入 document.documentElement.dataset.mwNm 可确认脚本是否真的执行了
   try { document.documentElement.setAttribute('data-mw-nm', '1'); } catch (e) { /* ignore */ }
-  const VERSION = '3.44.0';
+  const VERSION = '3.45.0';
 
   // ======================= 配置 =======================
   const CFG = {
@@ -4823,7 +4823,27 @@
     return true;
   }
 
-  // 成本统计：总花费、买入笔数 / 件数 / 均价、按物品汇总、明细（最新在前）
+  // 本地日期键 YYYY-MM-DD：买入记录按「标记买到」当天分组
+  function purchaseDayKey(ts) {
+    const d = new Date(Number(ts) || 0);
+    return d.getFullYear() + '-' + pad2(d.getMonth() + 1) + '-' + pad2(d.getDate());
+  }
+  // 日期分组标题：YYYY-MM-DD，今天 / 昨天追加提示
+  function purchaseDayLabel(key) {
+    const now = new Date();
+    const today = purchaseDayKey(now.getTime());
+    const yd = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1);
+    if (key === today) return key + ' · 今天';
+    if (key === purchaseDayKey(yd.getTime())) return key + ' · 昨天';
+    return key;
+  }
+  // 分组内只显示时分（日期已经在分组标题里）
+  function fmtHm(ts) {
+    const d = new Date(Number(ts) || 0);
+    return pad2(d.getHours()) + ':' + pad2(d.getMinutes());
+  }
+
+  // 成本统计：总花费、买入笔数 / 件数 / 均价、按物品汇总、明细（最新在前；买入记录另按日期分组）
   function purchaseStats() {
     const bought = state.purchases.filter(function (p) { return p.status === 'bought'; });
     const missed = state.purchases.filter(function (p) { return p.status === 'missed'; });
@@ -4851,6 +4871,25 @@
     }).sort(function (a, b) { return b.cost - a.cost; });
     totalCost = fmtCoins(totalCost);
     const byTime = function (a, b) { return (b.markedAt || 0) - (a.markedAt || 0); };
+    const boughtSorted = bought.slice().sort(byTime);
+    // 按日期分组（已按时间倒序，同一天必然相邻；日期最新的一组在前）
+    const boughtDays = [];
+    boughtSorted.forEach(function (p) {
+      const key = purchaseDayKey(p.markedAt || p.at || 0);
+      let g = boughtDays.length ? boughtDays[boughtDays.length - 1] : null;
+      if (!g || g.date !== key) {
+        g = { date: key, count: 0, items: 0, cost: 0, recs: [] };
+        boughtDays.push(g);
+      }
+      g.count += 1;
+      g.items += Number(p.buyQty) || 0;
+      g.cost += Number(p.total) || 0;
+      g.recs.push(p);
+    });
+    boughtDays.forEach(function (g) {
+      g.cost = fmtCoins(g.cost);
+      g.avgPrice = g.items > 0 ? fmtCoins(g.cost / g.items) : 0;
+    });
     return {
       boughtCount: bought.length,
       missedCount: missed.length,
@@ -4859,7 +4898,8 @@
       avgPrice: totalItems > 0 ? fmtCoins(totalCost / totalItems) : 0,
       avgPerBuy: bought.length > 0 ? fmtCoins(totalCost / bought.length) : 0,
       items: items,
-      bought: bought.slice().sort(byTime),
+      bought: boughtSorted,
+      boughtDays: boughtDays,
       missed: missed.slice().sort(byTime),
     };
   }
@@ -5173,7 +5213,7 @@
     drawLocPop(locPopState.mode, locPopState.recs, locPopState.fromHistory);
   }
 
-  // 成本统计弹窗内容：汇总卡片 + 按物品汇总 + 买入记录 + 没买到记录
+  // 成本统计弹窗内容：汇总卡片 + 买入记录（按日期分组）+ 没买到记录 + 按物品汇总 + 说明
   function fillStatsBody(body, st, doc) {
     if (!state.purchases.length) {
       const em = doc.createElement('div');
@@ -5212,6 +5252,55 @@
       body.appendChild(d);
     };
 
+    const mkRow = function (p, hmOnly) {
+      const row = doc.createElement('div');
+      row.className = 'mw-nm-stat-row';
+      row.setAttribute('data-uid', p.uid);
+      const main = doc.createElement('div');
+      main.className = 'mw-nm-stat-rowmain';
+      const l1 = doc.createElement('b');
+      l1.textContent = p.itemName || ('物品 ' + (p.itemId || ''));
+      const l2 = doc.createElement('span');
+      const when = hmOnly ? fmtHm(p.markedAt || p.at) : fmtWhen(p.markedAt || p.at);
+      l2.textContent = [p.seller || '未知卖家', alertRoomText(p), when].filter(Boolean).join(' · ');
+      main.appendChild(l1);
+      main.appendChild(l2);
+      row.appendChild(main);
+      row.appendChild(makeMarkControls(p, { row: true }));
+      return row;
+    };
+    const mkList = function (title, recs) {
+      sec(title + '（' + recs.length + '）');
+      const list = doc.createElement('div');
+      list.className = 'mw-nm-stat-list';
+      recs.forEach(function (p) { list.appendChild(mkRow(p, false)); });
+      body.appendChild(list);
+    };
+    // 买入记录：按日期分段（最新日期在上），每段标题显示日期 + 当天笔数 / 件数 / 花费
+    if (st.bought.length) {
+      sec('买入记录（' + st.bought.length + '）');
+      (st.boughtDays || []).forEach(function (g) {
+        const grp = doc.createElement('div');
+        grp.className = 'mw-nm-stat-day';
+        grp.setAttribute('data-date', g.date);
+        const dh = doc.createElement('div');
+        dh.className = 'mw-nm-stat-dayhead';
+        const dlab = doc.createElement('b');
+        dlab.textContent = purchaseDayLabel(g.date);
+        const dsum = doc.createElement('span');
+        dsum.textContent = g.count + ' 笔 · ' + g.items + ' 件 · 花费 ' + fmtMoney(g.cost);
+        dh.appendChild(dlab);
+        dh.appendChild(dsum);
+        grp.appendChild(dh);
+        const list = doc.createElement('div');
+        list.className = 'mw-nm-stat-list';
+        g.recs.forEach(function (p) { list.appendChild(mkRow(p, true)); });
+        grp.appendChild(list);
+        body.appendChild(grp);
+      });
+    }
+    if (st.missed.length) mkList('没买到', st.missed);
+
     if (st.items.length) {
       sec('按物品汇总（' + st.items.length + ' 个）');
       const list = doc.createElement('div');
@@ -5236,31 +5325,6 @@
       });
       body.appendChild(list);
     }
-
-    const mkList = function (title, recs) {
-      sec(title + '（' + recs.length + '）');
-      const list = doc.createElement('div');
-      list.className = 'mw-nm-stat-list';
-      recs.forEach(function (p) {
-        const row = doc.createElement('div');
-        row.className = 'mw-nm-stat-row';
-        row.setAttribute('data-uid', p.uid);
-        const main = doc.createElement('div');
-        main.className = 'mw-nm-stat-rowmain';
-        const l1 = doc.createElement('b');
-        l1.textContent = p.itemName || ('物品 ' + (p.itemId || ''));
-        const l2 = doc.createElement('span');
-        l2.textContent = [p.seller || '未知卖家', alertRoomText(p), fmtWhen(p.markedAt || p.at)].filter(Boolean).join(' · ');
-        main.appendChild(l1);
-        main.appendChild(l2);
-        row.appendChild(main);
-        row.appendChild(makeMarkControls(p, { row: true }));
-        list.appendChild(row);
-      });
-      body.appendChild(list);
-    };
-    if (st.bought.length) mkList('买入记录', st.bought);
-    if (st.missed.length) mkList('没买到', st.missed);
 
     const tip = doc.createElement('div');
     tip.className = 'mw-nm-stat-tip';
@@ -6509,6 +6573,10 @@
       '#mw-nm-locpop .mw-nm-stat-meta{flex:1 1 auto;min-width:0;font-size:11px;color:rgba(235,235,245,.58);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}',
       '#mw-nm-locpop .mw-nm-stat-cost{flex:0 0 auto;font-size:12px;font-weight:700;color:var(--mw-nm-acc-ink);white-space:nowrap;font-variant-numeric:tabular-nums}',
       '#mw-nm-locpop .mw-nm-stat-list{display:flex;flex-direction:column;gap:5px}',
+      '#mw-nm-locpop .mw-nm-stat-day{display:flex;flex-direction:column;gap:5px}',
+      '#mw-nm-locpop .mw-nm-stat-dayhead{display:flex;align-items:baseline;justify-content:space-between;gap:8px;padding:1px 2px 0;font-size:11.5px;line-height:1.3}',
+      '#mw-nm-locpop .mw-nm-stat-dayhead b{flex:0 0 auto;font-weight:700;color:rgba(235,235,245,.86);white-space:nowrap;font-variant-numeric:tabular-nums}',
+      '#mw-nm-locpop .mw-nm-stat-dayhead span{flex:0 1 auto;min-width:0;font-size:10.5px;color:rgba(235,235,245,.5);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-variant-numeric:tabular-nums}',
       '#mw-nm-locpop .mw-nm-stat-row{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:6px 9px;border-radius:7px;border:1px solid rgba(255,255,255,.07);background:rgba(255,255,255,.04);min-width:0}',
       '#mw-nm-locpop .mw-nm-stat-rowmain{display:flex;flex-direction:column;gap:1px;min-width:0;flex:1 1 auto}',
       '#mw-nm-locpop .mw-nm-stat-rowmain b{font-size:12.5px;font-weight:600;color:#fff;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}',
@@ -6714,7 +6782,8 @@
       '#mw-nm-locpop .mw-nm-stat-card span,#mw-nm-locpop .mw-nm-stat-sec{color:var(--mw-nm-ter)}',
       '#mw-nm-locpop .mw-nm-stat-card b,#mw-nm-locpop .mw-nm-stat-cost{color:var(--mw-nm-acc-ink)}',
       '#mw-nm-locpop .mw-nm-stat-name,#mw-nm-locpop .mw-nm-stat-rowmain b{color:var(--mw-nm-txt)}',
-      '#mw-nm-locpop .mw-nm-stat-meta,#mw-nm-locpop .mw-nm-stat-rowmain span{color:var(--mw-nm-sec)}',
+      '#mw-nm-locpop .mw-nm-stat-meta,#mw-nm-locpop .mw-nm-stat-rowmain span,#mw-nm-locpop .mw-nm-stat-dayhead span{color:var(--mw-nm-sec)}',
+      '#mw-nm-locpop .mw-nm-stat-dayhead b{color:var(--mw-nm-txt)}',
       '#mw-nm-locpop .mw-nm-stat-tip{color:var(--mw-nm-ter)}',
       '#mw-nm-locpop .mw-nm-markbtn{width:auto;height:22px;padding:0 9px;gap:5px;border:.5px solid var(--mw-nm-hair);border-radius:6px;background:var(--mw-nm-btn-bg);color:var(--mw-nm-btntx);font-size:11px;font-weight:500;filter:none;box-shadow:none}',
       '#mw-nm-locpop .mw-nm-markbtn .mw-nm-sr{position:static!important;width:auto!important;height:auto!important;margin:0;clip:auto!important;overflow:visible;white-space:nowrap}',
