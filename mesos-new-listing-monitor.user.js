@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         mesos.watch 新上架监控（30秒刷新 + 多物品 + 浏览器通知）
 // @namespace    https://mesos.watch/
-// @version      3.46.0
+// @version      3.47.0
 // @updateURL    https://raw.githubusercontent.com/refanbanzhang/mesos-userscript/main/mesos-new-listing-monitor.user.js
 // @downloadURL  https://raw.githubusercontent.com/refanbanzhang/mesos-userscript/main/mesos-new-listing-monitor.user.js
 // @description  打开页面后右下角默认只显示「新上架监控」小按钮，点击才展开面板（默认不开启监控，展开后点「开启监控」开始）；面板可拖动标题栏移动、拖动右下角调整大小并自动记住位置和大小。定时刷新在售列表保持“出现”最新在前；自己勾选要监控哪些物品标签页；每个物品独立设置价格上限（留空 = 不限）、数量下限、装备可升级次数下限和攻击力下限（只通知单价低于该物品上限、数量不少于下限、剩余可升级次数与攻击力均不少于要求的新上架）；发现新上架时发送浏览器通知（通知正文带物品名、可升级次数与攻击力），点击通知或面板里的「新上架位置」可看原站房间小地图和红点定位，并有「推送历史」查看所有被推送过的新上架位置图；检查间隔可自定义。
@@ -25,7 +25,7 @@
   window.__mwNewMonitorLoaded = true;
   // 运行标记：在控制台输入 document.documentElement.dataset.mwNm 可确认脚本是否真的执行了
   try { document.documentElement.setAttribute('data-mw-nm', '1'); } catch (e) { /* ignore */ }
-  const VERSION = '3.46.0';
+  const VERSION = '3.47.0';
 
   // ======================= 配置 =======================
   const CFG = {
@@ -95,7 +95,7 @@
     watchTabs: new Map(),        // Map<itemId, { name, at }>：监控中的标签页物品（不依赖页面标签页一直打开；主动取消勾选才移除）
     openTabsSig: '',             // 当前打开的标签页列表签名（用于刷新勾选列表）
     tabEditIds: new Set(),       // 正在编辑条件的标签页行 ID（默认不显示输入框，点行尾铅笔切换编辑模式；不持久化）
-    itemFilters: new Map(),      // Map<itemId, {p?: number, q?: number|null, s?: number, a?: number}>：p = 该物品自己的价格上限（缺省 = 不限），q = 数量下限（缺省 = 默认 1，null = 不限），s = 装备剩余可升级次数下限（缺省 = 不限），a = 装备攻击力下限（缺省 = 不限）
+    itemFilters: new Map(),      // Map<itemId, {p?: number, q?: number|null, s?: number, a?: number}>：p = 该物品自己的价格上限（缺省 = 不限），q = 数量下限（缺省 / null = 不限数量），s = 装备剩余可升级次数下限（缺省 = 不限），a = 装备攻击力下限（缺省 = 不限）
     intervalSec: Math.round(CFG.intervalMs / 1000), // 检查间隔（秒），面板可改
     itemNames: new Map(),        // Map<itemId, name>：从接口/站点数据里拿到的物品名缓存
     itemBaselines: new Map(),    // Map<itemId, Map<key, count>>：每个物品各自的在售基线
@@ -187,8 +187,8 @@
     return Math.max(w, m);
   }
 
-  // 取某个物品实际生效的通知条件：价格上限只看该物品自己的设置（缺省 = 不限）；
-  // 数量下限没单独设置时默认 1（填「不限」= null 不限数量）；可升级次数、攻击力只看该物品自己的设置（缺省 = 不限，仅对装备生效）
+  // 取某个物品实际生效的通知条件：四个条件都只看该物品自己的设置，缺省一律不限（留空 = 任何数量 / 价格 / 可升级次数 / 攻击力都通过）；
+  // 数量下限单独填数字时才生效（填「不限」= null 不限数量）；可升级次数、攻击力仅对装备生效
   // 返回 { priceMax, minQty, minSlots, minAtk, ownPrice, ownQty, ownSlots, ownAtk }
   function getItemFilter(id) {
     const o = id != null ? state.itemFilters.get(String(id)) : null;
@@ -198,7 +198,7 @@
     const ownAtk = hasOwn(o, 'a');
     return {
       priceMax: ownPrice ? o.p : null,
-      minQty: ownQty ? o.q : 1,
+      minQty: ownQty ? o.q : null,
       minSlots: ownSlots ? o.s : null,
       minAtk: ownAtk ? o.a : null,
       ownPrice: ownPrice,
@@ -262,7 +262,7 @@
 
   // 解析单个物品条件的输入（价格没有全局默认，每个物品独立设置）：
   // 价格 'p'：'' 或 '不限|无|off|-' = 不限制价格；数字 = 该物品自己的价格上限
-  // 数量 'q'：'' = 恢复默认 1；'不限|无|off|-' = 该物品不限数量；数字 = 该物品自己的数量下限
+  // 数量 'q'：'' = 不单独设置（不限数量）；'不限|无|off|-' = 该物品不限数量（单独存 null）；数字 = 该物品自己的数量下限
   // 可升级次数 's'（装备剩余可升级次数）：'' 或 '不限|无|off|-' = 不限制；数字 = 要求可升级次数 ≥ 该值
   // 攻击力 'a'（装备攻击力，watk/matk 取大者）：'' 或 '不限|无|off|-' = 不限制；数字 = 要求攻击力 ≥ 该值
   // 返回 { ok, own, value }（own=false 表示不单独设置；own=true 且 value=null 表示「不限」）
@@ -349,7 +349,7 @@
     } catch (e) { state.itemFilters = new Map(); }
   }
 
-  // 设置单个物品的独立条件：kind 'p'（该物品的价格上限，空/不限 = 不限制）/ 'q'（数量下限，'' = 恢复默认 1，不限 = null）/ 's'（可升级次数下限，空/不限 = 不限制）/ 'a'（攻击力下限，空/不限 = 不限制）
+  // 设置单个物品的独立条件：kind 'p'（该物品的价格上限，空/不限 = 不限制）/ 'q'（数量下限，空 = 不单独设置即不限数量，不限 = 单独存 null）/ 's'（可升级次数下限，空/不限 = 不限制）/ 'a'（攻击力下限，空/不限 = 不限制）
   // 返回 { ok, own, value }；非法输入不改动并返回 { ok: false }
   function setItemFilter(id, kind, raw, silent) {
     const sid = String(id);
@@ -422,9 +422,9 @@
     return true;
   }
 
-  // 单个物品输入框里显示的文字：未单独设置时数量默认显示 1、其余显示空；数量不限 = 「不限」；否则显示完整数值
+  // 单个物品输入框里显示的文字：未单独设置时一律显示空（占位符「不限」）；明确填「不限」= 显示「不限」；否则显示完整数值
   function perInputValue(kind, o) {
-    if (!hasOwn(o, kind)) return kind === 'q' ? '1' : '';
+    if (!hasOwn(o, kind)) return '';
     const v = o[kind];
     if (v == null) return '不限';
     return String(v);
@@ -432,7 +432,7 @@
 
   // 按通知条件过滤要通知的新挂单：价格上限（单价 < 该物品自己的上限，没设 = 不限）、数量下限（数量 >= 下限）
   // 和装备可升级次数下限（r.slots >= 下限）、攻击力下限（r.atk >= 下限）（没设 = 不限；非装备挂单没有 slots/atk 字段，不受这两项影响）同时生效
-  // 传入物品 ID 时使用该物品自己的条件（数量没单独设置则默认 1）
+  // 传入物品 ID 时使用该物品自己的条件（四个条件都没单独设置则全部不限）
   // 返回 { list, hiddenPrice, hiddenQty, hiddenSlots, hiddenAtk, hidden, hiddenRows }；hiddenRows 记录被过滤的原因与阈值，用于提示文案
   function applyNotifyFilter(added, id, name) {
     const f = getItemFilter(id);
@@ -5878,7 +5878,7 @@
     });
 
     // 通知条件（DOM 回退模式）：价格从价格文本解析（如 “25/个”、“1.2m/个”），数量从数量文本解析（如 “15个”、“900个 · 9组”）
-    // 当前物品按逐物品条件过滤（数量未单独设置默认 1）
+    // 当前物品按逐物品条件过滤（数量未单独设置 = 不限数量）
     const curName = getItemName();
     const eff = getItemFilter(curId || null);
     const hiddenRecs = [];
@@ -7217,7 +7217,7 @@
   function itemRowTitle(id, name) {
     return name + '（ID ' + id + '）' +
       '\n当前生效：' + itemFilterDesc(id) +
-      '\n价格上限：留空 = 不限，填数字（支持 8m / 350k 写法）= 只对这个物品生效；数量下限：默认 1 个，填数字 = 数量达到这个数及以上才通知，填「不限」= 不限制数量，清空恢复默认 1；可升级次数（装备）：留空 = 不限，填数字 = 只通知剩余可升级次数达到这个数及以上的装备挂单；攻击力（装备）：留空 = 不限，填数字 = 只通知攻击力达到这个数及以上的装备挂单（非装备挂单均不受影响）。';
+      '\n价格上限：留空 = 不限，填数字（支持 8m / 350k 写法）= 只对这个物品生效；数量下限：留空 = 不限制数量（任何数量都通知），填数字 = 数量达到这个数及以上才通知，填「不限」= 不限制数量；可升级次数（装备）：留空 = 不限，填数字 = 只通知剩余可升级次数达到这个数及以上的装备挂单；攻击力（装备）：留空 = 不限，填数字 = 只通知攻击力达到这个数及以上的装备挂单（非装备挂单均不受影响）。';
   }
 
   // 同步某一行的名称、条件输入框的值 / 占位符 / 高亮与悬浮说明（输入中的框不覆盖）
@@ -7241,7 +7241,7 @@
     }
     if (iq) {
       if (doc.activeElement !== iq) iq.value = perInputValue('q', o);
-      iq.placeholder = '1';
+      iq.placeholder = '不限';
       iq.classList.toggle('own', ownQ);
     }
     if (is) {
@@ -7701,7 +7701,7 @@
       '        <section class="mw-nm-set-card">',
       '          <div class="mw-nm-tabs-head"><span data-el="tabsHead">监控的标签页</span><span class="mw-nm-tabs-act"><button type="button" data-act="tabsAll" title="全选：勾选所有已打开的物品标签页" aria-label="全选所有标签页">' + icoSvg('checkAll', 12) + '<span class="mw-nm-sr">全选</span></button><button type="button" data-act="tabsNone" title="全不选：取消勾选所有标签页" aria-label="取消勾选所有标签页">' + icoSvg('clearAll', 12) + '<span class="mw-nm-sr">全不选</span></button></span></div>',
       '          <div class="mw-nm-tabs" data-el="tabs"></div>',
-      '          <div class="mw-nm-set-tip">勾选要监控的标签页；点每行右侧铅笔按钮展开 / 收起价≤ / 量≥ / 升≥ / 攻≥ 条件输入，只对该物品生效（量≥ 默认 1，清空恢复默认 1、填「不限」= 不限数量；其余留空 = 不限）。</div>',
+      '          <div class="mw-nm-set-tip">勾选要监控的标签页；点每行右侧铅笔按钮展开 / 收起价≤ / 量≥ / 升≥ / 攻≥ 条件输入，只对该物品生效（四个条件留空或填「不限」= 不限制；量≥ 填数字 = 数量达到该数及以上才通知）。</div>',
       '        </section>',
       '      </div>',
       '    </div>',
@@ -7864,7 +7864,7 @@
           setMsg(fKind === 'p'
             ? '「' + nm + '」的价格上限请输入大于 0 的数字（支持 5m / 350k 写法）；留空或填「不限」= 不限制价格。'
             : fKind === 'q'
-              ? '「' + nm + '」的数量下限请输入大于 0 的整数（如 10 表示 10 个及以上）；填「不限」= 不限制数量，留空 = 默认 1 个。'
+              ? '「' + nm + '」的数量下限请输入大于 0 的整数（如 10 表示 10 个及以上）；留空或填「不限」= 不限制数量。'
               : fKind === 's'
                 ? '「' + nm + '」的可升级次数请输入大于 0 的整数（如 7 表示剩余可升级次数达到 7 次及以上才通知）；留空或填「不限」= 不限制（非装备挂单不受影响）。'
                 : '「' + nm + '」的攻击力请输入大于 0 的整数（如 92 表示攻击力达到 92 及以上才通知）；留空或填「不限」= 不限制（非装备挂单不受影响）。');
