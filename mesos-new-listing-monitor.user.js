@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         mesos.watch 新上架监控（30秒刷新 + 多物品 + 浏览器通知）
 // @namespace    https://mesos.watch/
-// @version      3.47.0
+// @version      3.48.0
 // @updateURL    https://raw.githubusercontent.com/refanbanzhang/mesos-userscript/main/mesos-new-listing-monitor.user.js
 // @downloadURL  https://raw.githubusercontent.com/refanbanzhang/mesos-userscript/main/mesos-new-listing-monitor.user.js
 // @description  打开页面后右下角默认只显示「新上架监控」小按钮，点击才展开面板（默认不开启监控，展开后点「开启监控」开始）；面板可拖动标题栏移动、拖动右下角调整大小并自动记住位置和大小。定时刷新在售列表保持“出现”最新在前；自己勾选要监控哪些物品标签页；每个物品独立设置价格上限（留空 = 不限）、数量下限、装备可升级次数下限和攻击力下限（只通知单价低于该物品上限、数量不少于下限、剩余可升级次数与攻击力均不少于要求的新上架）；发现新上架时发送浏览器通知（通知正文带物品名、可升级次数与攻击力），点击通知或面板里的「新上架位置」可看原站房间小地图和红点定位，并有「推送历史」查看所有被推送过的新上架位置图；检查间隔可自定义。
@@ -25,7 +25,7 @@
   window.__mwNewMonitorLoaded = true;
   // 运行标记：在控制台输入 document.documentElement.dataset.mwNm 可确认脚本是否真的执行了
   try { document.documentElement.setAttribute('data-mw-nm', '1'); } catch (e) { /* ignore */ }
-  const VERSION = '3.47.0';
+  const VERSION = '3.48.0';
 
   // ======================= 配置 =======================
   const CFG = {
@@ -240,6 +240,8 @@
     checkAll: '<rect x="2.5" y="2.5" width="11" height="11" rx="2"/><path d="M5.2 8.2 7.2 10.2 11 6.4"/>',
     clearAll: '<rect x="2.5" y="2.5" width="11" height="11" rx="2"/><path d="M5.5 5.5l5 5M10.5 5.5l-5 5"/>',
     save: '<path d="M3.2 8.4 6.4 11.6 12.8 5.2"/>',
+    check: '<path d="M3.2 8.4 6.4 11.6 12.8 5.2"/>',
+    plus: '<path d="M8 3v10M3 8h10"/>',
     x: '<path d="M4 4l8 8M12 4l-8 8"/>',
     edit: '<path d="M10.8 2.8l2.4 2.4L5.6 12.8 2.8 13.2l.4-2.8z"/>',
     undo: '<path d="M5 4 2.5 6.5 5 9"/><path d="M2.8 6.5h6.4a3.2 3.2 0 0 1 0 6.4H6.2"/>',
@@ -4587,6 +4589,7 @@
   // 每条被推送的新上架（按 uid）可以标记「买到 / 没买到」；买到时记录实际买入单价与数量（默认取挂单单价与数量），
   // 存在 localStorage（LS_PURCH），「成本统计」弹窗按物品汇总总花费 / 笔数 / 件数 / 均价。
   let markEdit = null; // { uid }：正在修改买入价 / 数量的记录（只存内存）
+  let manualOpen = false; // 是否展开「手动登记买入」表单（只存内存）
 
   // 挂单的默认单价（元/个）与默认数量（个）：接口记录用 unit/qty，DOM 回退记录从价格 / 数量文字解析
   function alertUnitPrice(a) {
@@ -4633,6 +4636,79 @@
     return (isFinite(n) && n > 0) ? n : null;
   }
 
+  // 已知物品清单（站点 ITEM 数据 + 监控中的标签页 + 历史 / 已记录里出现过的物品），供手动登记时下拉选择与名称 → itemId 匹配
+  function knownItems() {
+    const map = new Map();
+    const add = function (id, name) {
+      const sid = String(id == null ? '' : id).trim();
+      if (!/^\d{1,8}$/.test(sid)) return;
+      let nm = String(name == null ? '' : name).trim();
+      if (!nm || nm === '物品 ' + sid) {
+        const prevName = map.get(sid);
+        if (prevName && prevName !== '物品 ' + sid) return;
+        nm = resolveItemName(sid);
+      }
+      if (!nm) return;
+      const old = map.get(sid);
+      if (old && old !== '物品 ' + sid) return;
+      map.set(sid, nm.slice(0, 80));
+    };
+    state.watchTabs.forEach(function (v, id) { add(id, v && v.name); });
+    state.itemNames.forEach(function (name, id) { add(id, name); });
+    state.alerts.forEach(function (a) { add(a.itemId, a.itemName); });
+    state.history.forEach(function (a) { add(a.itemId, a.itemName); });
+    state.purchases.forEach(function (p) { add(p.itemId, p.itemName); });
+    const siteItems = safeGet(function () {
+      return (typeof ITEM !== 'undefined' && ITEM && typeof ITEM === 'object') ? ITEM : null;
+    }, null);
+    if (siteItems) {
+      Object.keys(siteItems).forEach(function (id) {
+        const it = siteItems[id];
+        if (it && it.name) add(id, it.name);
+      });
+    }
+    return Array.from(map, function (kv) { return { id: kv[0], name: kv[1] }; }).sort(function (a, b) {
+      return a.name.localeCompare(b.name);
+    });
+  }
+
+  // 手动登记输入 → { id, name }：先按 ID 精确匹配，再按物品名（忽略大小写）匹配；找不到则按自定义物品名处理
+  function resolveKnownItem(raw) {
+    const s = String(raw == null ? '' : raw).trim().replace(/\s+/g, ' ');
+    if (!s) return null;
+    const list = knownItems();
+    if (/^\d{1,8}$/.test(s)) {
+      const byId = list.find(function (x) { return x.id === s; });
+      if (byId) return byId;
+      return { id: s, name: resolveItemName(s) };
+    }
+    const low = s.toLowerCase();
+    const byName = list.find(function (x) { return x.name.toLowerCase() === low; });
+    return byName || null;
+  }
+
+  function fmtDateTimeLocal(ts) {
+    const d = new Date(Number(ts) || Date.now());
+    return d.getFullYear() + '-' + pad2(d.getMonth() + 1) + '-' + pad2(d.getDate()) + 'T' + pad2(d.getHours()) + ':' + pad2(d.getMinutes());
+  }
+
+  // 手动登记的买入时间：空 = 现在；支持 datetime-local 字符串或毫秒时间戳，拒绝非法时间与未来时间（允许 5 分钟时钟误差）
+  function parseManualWhen(raw) {
+    if (raw == null || raw === '') return Date.now();
+    const t = (typeof raw === 'number') ? raw : new Date(String(raw).trim()).getTime();
+    if (!isFinite(t) || t <= 0) return null;
+    if (t > Date.now() + 5 * 60 * 1000) return null;
+    return t;
+  }
+
+  function newManualUid() {
+    let uid = '';
+    do {
+      uid = 'manual-' + Date.now().toString(36) + '-' + Math.floor(Math.random() * 0xffffffff).toString(36);
+    } while (getPurchase(uid));
+    return uid;
+  }
+
   // 规范化一条买入标记（从 localStorage 恢复或新写入时都走这里）
   function normPurchase(p) {
     if (!p || typeof p !== 'object') return null;
@@ -4642,7 +4718,9 @@
     });
     if (!out.uid) return null;
     out.status = out.status === 'bought' ? 'bought' : 'missed';
-    out.seller = out.seller || '未知卖家';
+    if (out.manual === true || out.manual === 'true' || out.source === 'manual') out.manual = true;
+    else delete out.manual;
+    out.seller = out.seller || (out.manual ? '手动登记' : '未知卖家');
     out.unit = isFinite(Number(out.unit)) ? Number(out.unit) : 0;
     out.per = isFinite(Number(out.per)) && Number(out.per) > 0 ? Number(out.per) : 1;
     out.qty = isFinite(Number(out.qty)) && Number(out.qty) > 0 ? Number(out.qty) : 1;
@@ -4792,6 +4870,53 @@
     return getPurchase(normed.uid);
   }
 
+  // 手动登记一笔自己买的记录（没有收到通知也可以记账）：itemName / itemId 至少给一个物品；返回规范化记录或 null
+  function addManualPurchase(input) {
+    input = input || {};
+    const rawName = String(input.itemName != null ? input.itemName : (input.item != null ? input.item : '')).trim();
+    const rawId = String(input.itemId == null ? '' : input.itemId).trim();
+    let itemId = '', itemName = '';
+    if (/^\d{1,8}$/.test(rawId)) {
+      itemId = rawId;
+      const hit = knownItems().find(function (x) { return x.id === rawId; });
+      itemName = String(rawName || (hit && hit.name) || resolveItemName(rawId)).trim();
+    } else if (rawName) {
+      const hit = resolveKnownItem(rawName);
+      if (hit) { itemId = hit.id; itemName = hit.name; }
+      else itemName = rawName;
+    }
+    itemName = itemName.slice(0, 80);
+    if (!itemName) return null;
+    const bp = parseBuyPrice(input.buyPrice);
+    if (bp == null) return null;
+    const bq = (input.buyQty == null || input.buyQty === '') ? 1 : parseBuyQty(input.buyQty);
+    if (bq == null) return null;
+    const when = parseManualWhen(input.when);
+    if (when == null) return null;
+    const seller = String(input.seller == null ? '' : input.seller).trim().slice(0, 40) || '手动登记';
+    const rec = normPurchase({
+      uid: newManualUid(),
+      status: 'bought',
+      manual: true,
+      itemId: itemId,
+      itemName: itemName,
+      seller: seller,
+      unit: 0,
+      per: 1,
+      qty: bq,
+      at: when,
+      listPrice: null,
+      buyPrice: bp,
+      buyQty: bq,
+      total: fmtCoins(bp * bq),
+      markedAt: when,
+      updatedAt: Date.now(),
+    });
+    if (!rec) return null;
+    upsertPurchase(rec);
+    return getPurchase(rec.uid);
+  }
+
   // 修改买入价 / 数量（只对「买到」记录有效）；非法输入返回 null
   function updatePurchase(uid, patch, silent) {
     const p = getPurchase(uid);
@@ -4847,6 +4972,7 @@
     savePurchSyncMeta(m);
     state.purchases = [];
     markEdit = null;
+    manualOpen = false;
     savePurchases();
     purchTouch();
     refreshPurchaseUI('已清空所有买入 / 没买到标记记录。');
@@ -5054,8 +5180,163 @@
     return true;
   }
 
-  // 处理「买到 / 没买到 / 改价 / 撤销 / 保存 / 取消」按钮；不是这些动作返回 false
+  // 手动登记买入表单：物品（可从下拉选择或自定义名称）、买入单价、数量、买入时间、卖家（选填）
+  function makeManualForm(doc) {
+    const form = doc.createElement('div');
+    form.className = 'mw-nm-manual';
+    form.setAttribute('data-el', 'manualForm');
+    const head = doc.createElement('div');
+    head.className = 'mw-nm-manual-head';
+    const hb = doc.createElement('b');
+    hb.textContent = '手动登记买入';
+    const hs = doc.createElement('span');
+    hs.textContent = '没收到通知、自己直接买的，也可以记一笔';
+    head.appendChild(hb);
+    head.appendChild(hs);
+    form.appendChild(head);
+    const grid = doc.createElement('div');
+    grid.className = 'mw-nm-manual-grid';
+    const mkin = function (fieldName, type, placeholder, mode, label) {
+      const ip = doc.createElement('input');
+      ip.type = type;
+      ip.className = 'mw-nm-manual-in';
+      ip.setAttribute('data-manual-field', fieldName);
+      ip.setAttribute('aria-label', label);
+      if (placeholder) ip.placeholder = placeholder;
+      if (mode) ip.setAttribute('inputmode', mode);
+      if (type !== 'datetime-local') {
+        ip.setAttribute('autocomplete', 'off');
+        ip.setAttribute('spellcheck', 'false');
+      }
+      return ip;
+    };
+    const field = function (label, input, wide) {
+      const l = doc.createElement('label');
+      if (wide) l.className = 'wide';
+      const sp = doc.createElement('span');
+      sp.textContent = label;
+      l.appendChild(sp);
+      l.appendChild(input);
+      return l;
+    };
+    const itemIn = mkin('item', 'text', '物品名或 ID（可下拉选择）', null, '物品');
+    itemIn.setAttribute('list', 'mw-nm-manual-items');
+    const priceIn = mkin('price', 'text', '如 25 / 350k', 'decimal', '买入单价');
+    const qtyIn = mkin('qty', 'text', '1', 'numeric', '数量');
+    qtyIn.value = '1';
+    const whenIn = mkin('when', 'datetime-local', '', null, '买入时间');
+    whenIn.value = fmtDateTimeLocal(Date.now());
+    const sellerIn = mkin('seller', 'text', '留空显示「手动登记」', null, '卖家（选填）');
+    grid.appendChild(field('物品', itemIn, true));
+    grid.appendChild(field('买入单价', priceIn));
+    grid.appendChild(field('数量', qtyIn));
+    grid.appendChild(field('买入时间', whenIn));
+    grid.appendChild(field('卖家（选填）', sellerIn));
+    form.appendChild(grid);
+    const dl = doc.createElement('datalist');
+    dl.id = 'mw-nm-manual-items';
+    knownItems().forEach(function (it) {
+      const op = doc.createElement('option');
+      op.value = it.name;
+      op.label = it.id;
+      dl.appendChild(op);
+    });
+    form.appendChild(dl);
+    const foot = doc.createElement('div');
+    foot.className = 'mw-nm-manual-foot';
+    const tot = doc.createElement('span');
+    tot.className = 'mw-nm-manual-total';
+    tot.appendChild(doc.createTextNode('合计 '));
+    const tv = doc.createElement('b');
+    tv.setAttribute('data-manual-total', '');
+    tv.textContent = '—';
+    tot.appendChild(tv);
+    const err = doc.createElement('span');
+    err.className = 'mw-nm-manual-err';
+    err.setAttribute('data-manual-err', '');
+    err.setAttribute('role', 'alert');
+    const cancel = doc.createElement('button');
+    cancel.type = 'button';
+    cancel.className = 'mw-nm-markbtn ghost';
+    cancel.setAttribute('data-act', 'manualCancel');
+    cancel.title = '取消手动登记（Esc）';
+    cancel.innerHTML = icoSvg('x', 12) + '<span>取消</span>';
+    const save = doc.createElement('button');
+    save.type = 'button';
+    save.className = 'mw-nm-markbtn buy';
+    save.setAttribute('data-act', 'manualSave');
+    save.title = '保存这笔手动登记的买入（Enter）';
+    save.innerHTML = icoSvg('check', 12) + '<span>保存登记</span>';
+    foot.appendChild(tot);
+    foot.appendChild(err);
+    foot.appendChild(cancel);
+    foot.appendChild(save);
+    form.appendChild(foot);
+    form.addEventListener('input', function () { syncManualTotal(form); });
+    form.addEventListener('keydown', function (ev) {
+      if (ev.key === 'Enter') { ev.preventDefault(); ev.stopPropagation(); saveManualForm(form); }
+      else if (ev.key === 'Escape') { ev.preventDefault(); ev.stopPropagation(); manualOpen = false; refreshPurchaseUI(); }
+    });
+    return form;
+  }
+
+  function syncManualTotal(form) {
+    if (!form) return;
+    const ip = form.querySelector('[data-manual-field="price"]');
+    const iq = form.querySelector('[data-manual-field="qty"]');
+    const tv = form.querySelector('[data-manual-total]');
+    if (!tv) return;
+    const bp = parseBuyPrice(ip ? ip.value : '');
+    const bqRaw = iq ? String(iq.value).trim() : '';
+    const bq = parseBuyQty(bqRaw === '' ? '1' : bqRaw);
+    tv.textContent = (bp != null && bq != null) ? fmtMoney(bp * bq) : '—';
+  }
+
+  function saveManualForm(form) {
+    if (!form) return false;
+    const val = function (f) { const el = form.querySelector('[data-manual-field="' + f + '"]'); return el ? el.value : ''; };
+    const errEl = form.querySelector('[data-manual-err]');
+    const fail = function (msg, f) {
+      if (errEl) errEl.textContent = msg;
+      const el = f && form.querySelector('[data-manual-field="' + f + '"]');
+      if (el && el.focus) { try { el.focus(); } catch (e) { /* ignore */ } }
+      return false;
+    };
+    const itemRaw = String(val('item')).trim();
+    if (!itemRaw) return fail('请填写物品名（可从下拉列表选择，或直接输入自定义名称）。', 'item');
+    const bp = parseBuyPrice(val('price'));
+    if (bp == null) return fail('买入单价请输入大于 0 的数字（支持 5m / 350k 写法）。', 'price');
+    const bqRaw = String(val('qty')).trim();
+    const bq = parseBuyQty(bqRaw === '' ? '1' : bqRaw);
+    if (bq == null) return fail('买入数量请输入大于 0 的整数。', 'qty');
+    const when = parseManualWhen(val('when'));
+    if (when == null) return fail('买入时间无效，请选择不晚于现在的日期和时间。', 'when');
+    const p = addManualPurchase({ itemName: itemRaw, buyPrice: bp, buyQty: bq, when: when, seller: val('seller') });
+    if (!p) return fail('保存失败，请检查填写内容。');
+    manualOpen = false;
+    markEdit = null;
+    refreshPurchaseUI('已手动登记买入：' + (p.itemName || '物品') + ' ' + fmtMoney(p.buyPrice) + ' × ' + p.buyQty + ' = ' + fmtMoney(p.total) + '。');
+    return true;
+  }
+
+  // 处理「买到 / 没买到 / 改价 / 撤销 / 保存 / 取消 / 手动登记」按钮；不是这些动作返回 false
   function handlePurchaseAction(act, b) {
+    if (act === 'manualAdd') {
+      manualOpen = true;
+      markEdit = null;
+      refreshPurchaseUI();
+      return true;
+    }
+    if (act === 'manualCancel') {
+      manualOpen = false;
+      refreshPurchaseUI();
+      return true;
+    }
+    if (act === 'manualSave') {
+      const f = b && b.closest ? b.closest('.mw-nm-manual') : null;
+      saveManualForm(f);
+      return true;
+    }
     const uid = b.getAttribute('data-uid') || (b.closest && b.closest('[data-mark-uid]') && b.closest('[data-mark-uid]').getAttribute('data-mark-uid'));
     if (!uid) return false;
     if (act === 'markSave') {
@@ -5245,11 +5526,22 @@
 
   // 成本统计弹窗内容：汇总卡片 + 买入记录（按日期分组）+ 没买到记录 + 按物品汇总 + 说明
   function fillStatsBody(body, st, doc) {
+    if (manualOpen) body.appendChild(makeManualForm(doc));
     if (!state.purchases.length) {
       const em = doc.createElement('div');
       em.className = 'mw-nm-locempty';
-      em.textContent = '还没有标记记录。收到新上架消息后，点卡片上的「买到」或「没买到」即可记录；买到时默认按挂单单价 × 数量记账，点「改价」可改成实际买入价和数量。';
+      em.textContent = '还没有标记记录。收到新上架消息后，点卡片上的「买到」或「没买到」即可记录；没收到通知、自己直接买的，点右上角「添加」或下面按钮手动登记。买到时默认按挂单单价 × 数量记账，点「改价」可改成实际买入价和数量。';
       body.appendChild(em);
+      if (!manualOpen) {
+        const add = doc.createElement('button');
+        add.type = 'button';
+        add.className = 'mw-nm-manual-newbtn';
+        add.setAttribute('data-act', 'manualAdd');
+        add.setAttribute('data-el', 'manualAddEmpty');
+        add.title = '手动登记一笔自己买的记录（没收到通知也可以记）';
+        add.innerHTML = icoSvg('plus', 12) + '<span>手动登记一笔买入</span>';
+        body.appendChild(add);
+      }
       return;
     }
     const cards = doc.createElement('div');
@@ -5291,7 +5583,13 @@
       const main = doc.createElement('div');
       main.className = 'mw-nm-stat-rowmain';
       const l1 = doc.createElement('b');
-      l1.textContent = p.itemName || ('物品 ' + (p.itemId || ''));
+      l1.appendChild(doc.createTextNode(p.itemName || ('物品 ' + (p.itemId || ''))));
+      if (p.manual) {
+        const tg = doc.createElement('em');
+        tg.className = 'mw-nm-stat-tag';
+        tg.textContent = '手动';
+        l1.appendChild(tg);
+      }
       const l2 = doc.createElement('span');
       const when = hmOnly ? fmtHm(p.markedAt || p.at) : fmtWhen(p.markedAt || p.at);
       l2.textContent = [p.seller || '未知卖家', alertRoomText(p), when].filter(Boolean).join(' · ');
@@ -5361,7 +5659,7 @@
 
     const tip = doc.createElement('div');
     tip.className = 'mw-nm-stat-tip';
-    tip.textContent = '买入价默认取挂单单价与数量；点「改价」可改成实际成交价 / 数量。连接 Gist 后记录会自动同步到多台电脑（需同一 Gist），未连接时只保存在本机浏览器；清空推送历史不会删掉这些标记。';
+    tip.textContent = '买入价默认取挂单单价与数量；点「改价」可改成实际成交价 / 数量。没收到通知、自己直接买的，点右上角「添加」登记。连接 Gist 后记录会自动同步到多台电脑（需同一 Gist），未连接时只保存在本机浏览器；清空推送历史不会删掉这些标记。';
     body.appendChild(tip);
   }
 
@@ -5392,6 +5690,17 @@
       tt.className = 'mw-nm-loctt';
       tt.textContent = '成本统计（已买 ' + st.boughtCount + ' 笔）';
       left.appendChild(tt);
+      if (!manualOpen) {
+        const add = doc.createElement('button');
+        add.type = 'button';
+        add.className = 'mw-nm-lochist-btn labeled mw-nm-addbtn';
+        add.setAttribute('data-act', 'manualAdd');
+        add.setAttribute('data-el', 'manualAddBtn');
+        add.title = '添加一笔自己买的记录（没收到通知也可以登记）';
+        add.setAttribute('aria-label', '添加买入记录');
+        add.innerHTML = icoSvg('plus', 12) + '<span>添加</span>';
+        acts.appendChild(add);
+      }
       if (state.purchases.length) {
         const clr = doc.createElement('button');
         clr.type = 'button';
@@ -5407,6 +5716,10 @@
       sbody.className = 'mw-nm-locbody mw-nm-stats';
       fillStatsBody(sbody, st, doc);
       box.appendChild(sbody);
+      if (manualOpen) {
+        const fi = sbody.querySelector('[data-manual-field="item"]');
+        if (fi && fi.focus) { try { fi.focus(); } catch (e) { /* ignore */ } }
+      }
       return;
     }
 
@@ -5507,7 +5820,7 @@
       }
       else if (act === 'clearHistory') { clearHistory(); drawLocPop('history', [], false); }
       else if (act === 'clearPurchases') { clearPurchases(); }
-      else if (act === 'markBuy' || act === 'markMiss' || act === 'markEdit' || act === 'markCancel' || act === 'markUndo' || act === 'markSave') {
+      else if (act === 'markBuy' || act === 'markMiss' || act === 'markEdit' || act === 'markCancel' || act === 'markUndo' || act === 'markSave' || act === 'manualAdd' || act === 'manualCancel' || act === 'manualSave') {
         handlePurchaseAction(act, b);
       }
     });
@@ -5517,6 +5830,7 @@
     locPopKeyHandler = function (ev) {
       if (ev.key !== 'Escape') return;
       if (markEdit) { ev.preventDefault(); ev.stopPropagation(); markEdit = null; refreshPurchaseUI(); return; }
+      if (manualOpen) { ev.preventDefault(); ev.stopPropagation(); manualOpen = false; refreshPurchaseUI(); return; }
       closeLocationPop();
     };
     doc.addEventListener('keydown', locPopKeyHandler, true);
@@ -5527,6 +5841,7 @@
   // 打开成本统计弹窗（面板「成本统计」按钮）
   function openStatsPop() {
     markEdit = null;
+    manualOpen = false;
     return openLocPopBox('stats', [], false);
   }
 
@@ -6618,6 +6933,25 @@
       '#mw-nm-locpop .mw-nm-stat-rowmain span{font-size:11px;color:rgba(235,235,245,.58);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}',
       '#mw-nm-locpop .mw-nm-stat-row .mw-nm-marks{flex:0 0 auto;justify-content:flex-end;max-width:64%}',
       '#mw-nm-locpop .mw-nm-stat-tip{margin-top:2px;font-size:10.5px;line-height:1.5;color:rgba(235,235,245,.42)}',
+      // 手动登记买入（成本统计弹窗内）
+      '#mw-nm-locpop .mw-nm-manual-newbtn{appearance:none;-webkit-appearance:none;display:inline-flex;align-items:center;justify-content:center;gap:5px;align-self:center;height:30px;padding:0 14px;border-radius:8px;border:1px solid rgba(var(--mw-nm-acc-rgb),.45);background:rgba(var(--mw-nm-acc-rgb),.1);color:var(--mw-nm-acc-ink);font:600 12px/1 -apple-system,BlinkMacSystemFont,sans-serif;cursor:pointer;white-space:nowrap}',
+      '#mw-nm-locpop .mw-nm-manual-newbtn:hover{background:rgba(var(--mw-nm-acc-rgb),.18)}',
+      '#mw-nm-locpop .mw-nm-manual{display:flex;flex-direction:column;gap:8px;padding:10px 11px;border-radius:10px;border:1px solid rgba(var(--mw-nm-acc-rgb),.34);background:rgba(var(--mw-nm-acc-rgb),.06)}',
+      '#mw-nm-locpop .mw-nm-manual-head{display:flex;align-items:baseline;gap:8px;flex-wrap:wrap}',
+      '#mw-nm-locpop .mw-nm-manual-head b{font-size:12.5px;font-weight:700;color:var(--mw-nm-txt)}',
+      '#mw-nm-locpop .mw-nm-manual-head span{font-size:11px;color:var(--mw-nm-sec)}',
+      '#mw-nm-locpop .mw-nm-manual-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:7px 9px}',
+      '#mw-nm-locpop .mw-nm-manual-grid label{display:flex;flex-direction:column;gap:3px;min-width:0;font-size:10.5px;font-weight:600;color:var(--mw-nm-sec)}',
+      '#mw-nm-locpop .mw-nm-manual-grid label.wide{grid-column:1 / -1}',
+      '#mw-nm-locpop .mw-nm-manual-in{width:100%;height:30px;padding:0 8px;border-radius:6px;border:.5px solid var(--mw-nm-input-bd);background:var(--mw-nm-input);color:var(--mw-nm-txt);font:500 12px/1 -apple-system,BlinkMacSystemFont,"SF Pro Text","PingFang SC",sans-serif;outline:none;box-sizing:border-box;min-width:0}',
+      '#mw-nm-locpop .mw-nm-manual-in::placeholder{color:var(--mw-nm-ter)}',
+      '#mw-nm-locpop .mw-nm-manual-in:focus{border-color:rgba(var(--mw-nm-acc-rgb),.8);box-shadow:0 0 0 2px rgba(var(--mw-nm-acc-rgb),.22)}',
+      '#mw-nm-locpop .mw-nm-manual-foot{display:flex;align-items:center;flex-wrap:wrap;gap:6px 8px}',
+      '#mw-nm-locpop .mw-nm-manual-total{font-size:11px;color:var(--mw-nm-sec);white-space:nowrap}',
+      '#mw-nm-locpop .mw-nm-manual-total b{font-size:12.5px;font-weight:700;color:var(--mw-nm-acc-ink);margin-left:2px;font-variant-numeric:tabular-nums}',
+      '#mw-nm-locpop .mw-nm-manual-err{flex:1 1 120px;min-width:0;font-size:11px;line-height:1.35;color:var(--mw-nm-bad)}',
+      '#mw-nm-locpop .mw-nm-stat-tag{display:inline-block;margin-left:5px;padding:1px 5px;border-radius:4px;font-size:9.5px;font-weight:700;font-style:normal;letter-spacing:.02em;color:var(--mw-nm-acc-ink);background:rgba(var(--mw-nm-acc-rgb),.12);border:.5px solid rgba(var(--mw-nm-acc-rgb),.3);vertical-align:1px}',
+      '@media(max-width:480px){#mw-nm-locpop .mw-nm-manual-grid{grid-template-columns:1fr}}',
       '#tbl .tr.mw-nm-new{background:linear-gradient(90deg,rgba(var(--mw-nm-acc-rgb),.16),rgba(var(--mw-nm-acc-rgb),0) 72%)!important;box-shadow:inset 3px 0 0 var(--mw-nm-acc)}',
       // 「最近成交」统计字段条（中位价 / 高峰 / 低买 / 高卖）：统一四格指标条
       // 侧栏 .hp-h 内通栏排在副标题下方（副标题不再被挤窄折行），等宽四列、窄屏自动换 2×2；详情 #pSales .ch 内靠右成组排列
@@ -6796,6 +7130,9 @@
       '#mw-nm-locpop .mw-nm-locx:hover{background:var(--mw-nm-fill2);color:var(--mw-nm-txt)}',
       '#mw-nm-locpop .mw-nm-lochist-btn{width:26px;height:24px;border:.5px solid var(--mw-nm-hair);border-radius:6px;background:var(--mw-nm-btn-bg);color:var(--mw-nm-btntx);box-shadow:var(--mw-nm-btn-sh)}',
       '#mw-nm-locpop .mw-nm-lochist-btn:hover{background:var(--mw-nm-btn-bg-h);color:var(--mw-nm-txt)}',
+      '#mw-nm-locpop .mw-nm-lochist-btn.labeled{width:auto;padding:0 9px;gap:4px;font-size:11.5px;font-weight:600}',
+      '#mw-nm-locpop .mw-nm-lochist-btn.mw-nm-addbtn{color:var(--mw-nm-acc-ink);border-color:rgba(var(--mw-nm-acc-rgb),.4);background:rgba(var(--mw-nm-acc-rgb),.09)}',
+      '#mw-nm-locpop .mw-nm-lochist-btn.mw-nm-addbtn:hover{background:rgba(var(--mw-nm-acc-rgb),.17);color:var(--mw-nm-acc-ink)}',
       '#mw-nm-locpop .mw-nm-locbig.many{border:.5px solid var(--mw-nm-hair);border-radius:10px;background:var(--mw-nm-card)}',
       '#mw-nm-locpop .mw-nm-locbig-name{color:var(--mw-nm-ter)}',
       '#mw-nm-locpop .mw-nm-locbig-sell{color:var(--mw-nm-txt)}',
@@ -8368,6 +8705,11 @@
     markMissed: function (ref) {
       const p = markMissed(ref);
       if (p) refreshPurchaseUI();
+      return p ? Object.assign({}, p) : null;
+    },
+    addManualPurchase: function (input) {
+      const p = addManualPurchase(input);
+      if (p) refreshPurchaseUI('已手动登记买入：' + (p.itemName || '物品') + ' ' + fmtMoney(p.buyPrice) + ' × ' + p.buyQty + ' = ' + fmtMoney(p.total) + '。');
       return p ? Object.assign({}, p) : null;
     },
     updatePurchase: function (uid, patch) {
