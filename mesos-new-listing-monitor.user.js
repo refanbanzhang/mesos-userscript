@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         mesos.watch 新上架监控（30秒刷新 + 多物品 + 浏览器通知）
 // @namespace    https://mesos.watch/
-// @version      3.50.0
+// @version      3.52.0
 // @updateURL    https://cdn.jsdelivr.net/gh/refanbanzhang/mesos-userscript@main/mesos-new-listing-monitor.user.js
 // @downloadURL  https://cdn.jsdelivr.net/gh/refanbanzhang/mesos-userscript@main/mesos-new-listing-monitor.user.js
 // @description  打开页面后右下角默认只显示「新上架监控」小按钮，点击才展开面板（默认不开启监控，展开后点「开启监控」开始）；面板可拖动标题栏移动、拖动右下角调整大小并自动记住位置和大小。定时刷新在售列表保持“出现”最新在前；在设置页「添加」弹窗里从当前打开的物品标签页选择要监控的商品（已加入的不重复出现，打开新标签页不会自动加入）；每个物品独立设置价格上限（留空 = 不限）、数量下限、装备可升级次数下限和攻击力下限（只通知单价低于该物品上限、数量不少于下限、剩余可升级次数与攻击力均不少于要求的新上架）；发现新上架时发送浏览器通知（通知正文带物品名、可升级次数与攻击力），点击通知或面板里的「新上架位置」可看原站房间小地图和红点定位，并有「推送历史」查看所有被推送过的新上架位置图；检查间隔可自定义。
@@ -27,7 +27,7 @@
   window.__mwNewMonitorLoaded = true;
   // 运行标记：在控制台输入 document.documentElement.dataset.mwNm 可确认脚本是否真的执行了
   try { document.documentElement.setAttribute('data-mw-nm', '1'); } catch (e) { /* ignore */ }
-  const VERSION = '3.50.0';
+  const VERSION = '3.52.0';
 
   // ======================= 配置 =======================
   const CFG = {
@@ -68,7 +68,7 @@
   const LS_GEOM_V1 = 'mw-nm-geom-v1';   // 更早的单栏默认记录（升级时迁移一次）
   const LS_APPEAR = 'mw-nm-appearance-v1'; // 面板外观：light（浅色，默认）/ dark（深色）/ auto（跟随系统）
   const LS_HISTORY = 'mw-nm-history-v1'; // 推送历史：被通知过的所有新上架（含房间/坐标），刷新后仍在
-  const LS_PURCH = 'mw-nm-purchases-v1'; // 买入标记与成本记录：每条新上架「买到 / 没买到」及实际买入价、数量
+  const LS_PURCH = 'mw-nm-purchases-v1'; // 成本记录：每条新上架勾选「已买到」后的实际买入价、数量
   const LS_SOUND = 'mw-nm-sound-v1';   // 通知提示音开关（'0' = 静音；默认开启）
   const DEFAULT_THEME = '#007aff';
   const DEFAULT_APPEAR = 'light';
@@ -80,8 +80,9 @@
     minimized: true,             // 默认收起为右下角「新上架监控」小胶囊，点击胶囊才展开
     closed: false,               // 点红点关闭面板（本次页面内隐藏，不持久化；刷新页面恢复）
     zoomed: false,               // 点绿点最大化铺满视口（不持久化；再点还原）
-    settingsOpen: false,         // 设置页是否展开（默认隐藏，点「设置」打开，点「保存」收起；不持久化）
-    addOpen: false,              // 设置页「添加监控商品」弹层是否展开（不持久化）
+    settingsOpen: false,         // 设置页是否展开（默认隐藏，点「设置」打开，点「保存」保持展开，点 × 或 Esc 才收起；不持久化）
+    watchOpen: false,            // 「监控的商品」独立页是否展开（主面板底部按钮打开；与设置页互斥；不持久化）
+    addOpen: false,              // 「添加监控商品」弹层是否展开（从监控的商品页打开；不持久化）
     loaded: false,               // 面板是否已加载（脚本启动时自动加载为收起状态）
     tabSel: new Map(),           // Map<itemId, boolean>：旧版勾选状态（仅作为云端配置兼容字段维护，不再参与监控判断）
     tabDefault: false,           // 旧版「未记录标签页默认是否监控」；新模型下不再使用，仅随配置同步写入
@@ -101,7 +102,7 @@
     lastError: '',
     alerts: [],               // 最近通知过的新上架位置（含房间/坐标，面板「新上架位置」与弹窗展示）
     history: [],              // 推送历史：所有被通知过的新上架（最新在前，最多 CFG.maxHistory 条，LS_HISTORY 持久化）
-    purchases: [],            // 买入标记：按 uid 记录每条新上架「买到 / 没买到」、实际买入价与数量（LS_PURCH 持久化）
+    purchases: [],            // 成本记录：按 uid 记录每条新上架勾选「已买到」后的实际买入价与数量（LS_PURCH 持久化）
     alertSeq: 0,
     foundTotal: 0,
     monitoredCount: 0,
@@ -237,6 +238,8 @@
     undo: '<path d="M5 4 2.5 6.5 5 9"/><path d="M2.8 6.5h6.4a3.2 3.2 0 0 1 0 6.4H6.2"/>',
     external: '<path d="M9 3h4v4"/><path d="M13 3 7.5 8.5"/><path d="M11.5 9.5V12a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V5.5a1 1 0 0 1 1-1h2.5"/>',
     back: '<path d="M9.8 3.2 5 8l4.8 4.8"/>',
+    box: '<path d="M8 1.9 13.4 4.9v6.2L8 14.1 2.6 11.1V4.9z"/><path d="M2.6 4.9 8 7.9l5.4-3"/><path d="M8 7.9v6.2"/>',
+    popout: '<rect x="2.2" y="2.8" width="11.6" height="10.4" rx="1.8"/><path d="M2.2 5.8h11.6"/><path d="M4.3 4.3h.01M5.8 4.3h.01"/>',
   };
   function icoSvg(name, size) {
     const px = size || 14;
@@ -547,7 +550,6 @@
   // 中文描述：30 秒 / 2 分钟 / 90 秒
   const intervalZh = (sec) => ((sec >= 60 && sec % 60 === 0) ? (sec / 60) + ' 分钟' : sec + ' 秒');
   // 面板右上角小徽标：30s / 2m / 1m30s
-  const intervalBadge = (sec) => (sec < 60 ? sec + 's' : (sec % 60 === 0 ? (sec / 60) + 'm' : Math.floor(sec / 60) + 'm' + (sec % 60) + 's'));
 
   // 页面上下文窗口：@grant none 时就是 window；若被油猴放进沙盒（有 unsafeWindow），尽量拿到页面真实对象
   function pageWin() {
@@ -2023,7 +2025,7 @@
   };
   const PH_GIST_FILE = 'mw-prices.json';
   const CFG_GIST_FILE = 'mw-config.json';       // 同一私有 Gist 里的监控配置文件
-  const PURCH_GIST_FILE = 'mw-purchases.json';  // 同一私有 Gist 里的成本统计（买入/没买到标记）文件
+  const PURCH_GIST_FILE = 'mw-purchases.json';  // 同一私有 Gist 里的成本统计（已买到记录）文件
   const PURCH_SYNC_LS = 'mw-nm-purchsync-v1';   // 成本统计同步的删除墓碑与清空水位线 { deleted: { uid: ts }, clearedAt }
   const CFG_META_LS = 'mw-nm-cfgsync-v1';       // 监控配置同步元信息 { updatedAt, dirty, lastSyncAt, lastResult, lastError }
   const CFG_SYNC_DEBOUNCE_MS = 2500;            // 本地配置修改后防抖上传
@@ -3319,8 +3321,10 @@
       }
     }
     const items = {};
+    let hadLegacy = false;
     (list || []).forEach(function (x) {
       const rec = normPurchase(x);
+      if (!rec && x && x.uid && x.status && x.status !== 'bought') hadLegacy = true;
       if (rec && rec.uid.length <= 120 && !hasOwn(items, rec.uid)) items[rec.uid] = rec;
       else if (rec && rec.uid.length <= 120) {
         // 云端数组里若出现重复 uid，同样取 updatedAt 较大者
@@ -3328,7 +3332,7 @@
         if (rec.updatedAt > prev.updatedAt || (rec.updatedAt === prev.updatedAt && purchStableJson(rec) > purchStableJson(prev))) items[rec.uid] = rec;
       }
     });
-    return { clearedAt: clearedAt, deleted: deleted, items: items };
+    return { clearedAt: clearedAt, deleted: deleted, items: items, hadLegacy: hadLegacy };
   }
 
   function purchMergeCores(a, b) {
@@ -3410,7 +3414,7 @@
     }
     const remoteNonEmpty = !!(remoteCore && (Object.keys(remoteCore.items).length || Object.keys(remoteCore.deleted).length || remoteCore.clearedAt > 0));
     const needPush = remoteCore
-      ? mergedKey !== purchCoreKey(remoteCore)
+      ? (mergedKey !== purchCoreKey(remoteCore) || !!remoteCore.hadLegacy)
       : (Object.keys(merged.items).length > 0 || Object.keys(merged.deleted).length > 0 || merged.clearedAt > 0);
     return {
       needPush: needPush,
@@ -4087,14 +4091,6 @@
 
   function syncSoundUI() {
     if (!panel) return;
-    const b = panel.querySelector('[data-act="sound"]');
-    if (b) {
-      b.classList.toggle('off', !state.soundOn);
-      b.classList.toggle('ringing', !!ringTimer);
-      b.setAttribute('aria-pressed', state.soundOn ? 'true' : 'false');
-      b.setAttribute('aria-label', state.soundOn ? '通知提示音已开启（点击静音）' : '通知提示音已关闭（点击开启）');
-      b.title = state.soundOn ? '通知提示音：开（三连响，未处理每 6 秒重复，点击静音）' : '通知提示音：关（点击开启）';
-    }
     // 设置页的提示音开关（role=switch + aria-checked）
     const sw = panel.querySelector('[data-el="soundSwitch"]');
     if (sw) {
@@ -4379,8 +4375,8 @@
   }
 
   // ======================= 买入标记与成本统计 =======================
-  // 每条被推送的新上架（按 uid）可以标记「买到 / 没买到」；买到时记录实际买入单价与数量（默认取挂单单价与数量），
-  // 存在 localStorage（LS_PURCH），「成本统计」弹窗按物品汇总总花费 / 笔数 / 件数 / 均价。
+  // 每条被推送的新上架（按 uid）可以勾选「已买到」；只有勾选的才记录（实际买入单价与数量，默认取挂单单价与数量），
+  // 存在 localStorage（LS_PURCH），「成本统计」弹窗按物品汇总总花费 / 笔数 / 件数 / 均价。未勾选的不记录。
   let markEdit = null; // { uid }：正在修改买入价 / 数量的记录（只存内存）
   let manualOpen = false; // 是否展开「手动登记买入」表单（只存内存）
 
@@ -4510,7 +4506,9 @@
       if (out[k] != null) out[k] = String(out[k]); else delete out[k];
     });
     if (!out.uid) return null;
-    out.status = out.status === 'bought' ? 'bought' : 'missed';
+    // 只记录勾选「已买到」的条目；旧版「没买到」记录直接丢弃（本地 / 云端同步时都会被清理）
+    if (out.status && out.status !== 'bought') return null;
+    out.status = 'bought';
     if (out.manual === true || out.manual === 'true' || out.source === 'manual') out.manual = true;
     else delete out.manual;
     out.seller = out.seller || (out.manual ? '手动登记' : '未知卖家');
@@ -4560,6 +4558,8 @@
         seen.add(rec.uid);
         state.purchases.push(rec);
       }
+      // 清理旧版「没买到」等无效记录，避免它们继续占着本地存储
+      if (state.purchases.length !== arr.length) savePurchases();
     } catch (e) { state.purchases = []; }
   }
 
@@ -4578,12 +4578,12 @@
     return null;
   }
 
-  // 由一条新上架记录生成买入 / 没买到标记（保留物品、卖家、房间等快照，历史清空后统计仍可用）
-  function purchaseFromAlert(rec, status, opts) {
+  // 由一条新上架记录生成已买到记录（保留物品、卖家、房间等快照，历史清空后统计仍可用）
+  function purchaseFromAlert(rec, opts) {
     opts = opts || {};
     const out = {
       uid: String(rec.uid),
-      status: status === 'bought' ? 'bought' : 'missed',
+      status: 'bought',
       itemId: String(rec.itemId == null ? '' : rec.itemId),
       itemName: rec.itemName || '',
       seller: rec.seller || '未知卖家',
@@ -4607,17 +4607,11 @@
     };
     if (rec.priceText) out.priceText = String(rec.priceText);
     if (rec.qtyText) out.qtyText = String(rec.qtyText);
-    if (out.status === 'bought') {
-      const bp = opts.buyPrice != null ? parseBuyPrice(opts.buyPrice) : null;
-      const bq = opts.buyQty != null ? parseBuyQty(opts.buyQty) : null;
-      out.buyPrice = (bp != null && bp > 0) ? fmtCoins(bp) : (out.listPrice != null ? out.listPrice : 0);
-      out.buyQty = (bq != null && bq > 0) ? bq : alertQtyNum(rec);
-      out.total = fmtCoins(out.buyPrice * out.buyQty);
-    } else {
-      out.buyPrice = null;
-      out.buyQty = null;
-      out.total = 0;
-    }
+    const bp = opts.buyPrice != null ? parseBuyPrice(opts.buyPrice) : null;
+    const bq = opts.buyQty != null ? parseBuyQty(opts.buyQty) : null;
+    out.buyPrice = (bp != null && bp > 0) ? fmtCoins(bp) : (out.listPrice != null ? out.listPrice : 0);
+    out.buyQty = (bq != null && bq > 0) ? bq : alertQtyNum(rec);
+    out.total = fmtCoins(out.buyPrice * out.buyQty);
     return out;
   }
 
@@ -4629,12 +4623,12 @@
     purchTouch();
   }
 
-  // 标记「买到」：默认按挂单单价 × 数量记录，可传 opts.buyPrice / opts.buyQty 指定实际买入价与数量
+  // 勾选「已买到」：默认按挂单单价 × 数量记录，可传 opts.buyPrice / opts.buyQty 指定实际买入价与数量
   function markBought(ref, opts) {
     const rec = (typeof ref === 'string') ? (findAlertByUid(ref) || getPurchase(ref)) : ref;
     if (!rec || !rec.uid) return null;
     const old = getPurchase(rec.uid);
-    const next = purchaseFromAlert(rec, 'bought', opts);
+    const next = purchaseFromAlert(rec, opts);
     if (old && old.status === 'bought' && !(opts && (opts.buyPrice != null || opts.buyQty != null))) {
       // 重复标记且没给新价格：保留之前改过的买入价 / 数量
       next.buyPrice = old.buyPrice;
@@ -4649,19 +4643,6 @@
     return getPurchase(normed.uid);
   }
 
-  // 标记「没买到」
-  function markMissed(ref) {
-    const rec = (typeof ref === 'string') ? (findAlertByUid(ref) || getPurchase(ref)) : ref;
-    if (!rec || !rec.uid) return null;
-    const old = getPurchase(rec.uid);
-    const next = purchaseFromAlert(rec, 'missed');
-    if (old) next.markedAt = old.markedAt || next.markedAt;
-    const normed = normPurchase(next);
-    if (!normed) return null;
-    upsertPurchase(normed);
-    markEdit = null;
-    return getPurchase(normed.uid);
-  }
 
   // 手动登记一笔自己买的记录（没有收到通知也可以记账）：itemName / itemId 至少给一个物品；返回规范化记录或 null
   function addManualPurchase(input) {
@@ -4710,7 +4691,7 @@
     return getPurchase(rec.uid);
   }
 
-  // 修改买入价 / 数量（只对「买到」记录有效）；非法输入返回 null
+  // 修改买入价 / 数量（只对已买到记录有效）；非法输入返回 null
   function updatePurchase(uid, patch, silent) {
     const p = getPurchase(uid);
     if (!p || p.status !== 'bought') return null;
@@ -4749,7 +4730,7 @@
     savePurchSyncMeta(m);
     savePurchases();
     purchTouch();
-    refreshPurchaseUI('已撤销这条标记。');
+    refreshPurchaseUI('已撤销这条买入记录。');
     return true;
   }
 
@@ -4768,11 +4749,11 @@
     manualOpen = false;
     savePurchases();
     purchTouch();
-    refreshPurchaseUI('已清空所有买入 / 没买到标记记录。');
+    refreshPurchaseUI('已清空所有买入记录。');
     return true;
   }
 
-  // 本地日期键 YYYY-MM-DD：买入记录按「标记买到」当天分组
+  // 本地日期键 YYYY-MM-DD：买入记录按「勾选已买到」/ 手动登记的买入日期分组
   function purchaseDayKey(ts) {
     const d = new Date(Number(ts) || 0);
     return d.getFullYear() + '-' + pad2(d.getMonth() + 1) + '-' + pad2(d.getDate());
@@ -4794,8 +4775,7 @@
 
   // 成本统计：总花费、买入笔数 / 件数 / 均价、按物品汇总、明细（最新在前；买入记录另按日期分组）
   function purchaseStats() {
-    const bought = state.purchases.filter(function (p) { return p.status === 'bought'; });
-    const missed = state.purchases.filter(function (p) { return p.status === 'missed'; });
+    const bought = state.purchases.slice();
     let totalCost = 0, totalItems = 0;
     const byItem = new Map();
     bought.forEach(function (p) {
@@ -4841,7 +4821,6 @@
     });
     return {
       boughtCount: bought.length,
-      missedCount: missed.length,
       totalCost: totalCost,
       totalItems: totalItems,
       avgPrice: totalItems > 0 ? fmtCoins(totalCost / totalItems) : 0,
@@ -4849,19 +4828,15 @@
       items: items,
       bought: boughtSorted,
       boughtDays: boughtDays,
-      missed: missed.slice().sort(byTime),
     };
   }
 
   function markSummaryText(p) {
     if (!p) return '';
-    if (p.status === 'bought') {
-      return '已买到 ' + fmtMoney(p.buyPrice) + ' × ' + p.buyQty + ' = ' + fmtMoney(p.total);
-    }
-    return '没买到';
+    return '已买到 ' + fmtMoney(p.buyPrice) + ' × ' + p.buyQty + ' = ' + fmtMoney(p.total);
   }
 
-  // 面板位置卡片 / 历史行 / 大图卡片 / 统计行共用的「买到 · 没买到」按钮组
+  // 面板位置卡片 / 历史行 / 大图卡片 / 统计行共用的「已买到」勾选控件（勾选才记录，可改价 / 撤销）
   function makeMarkControls(rec, opts) {
     const wrap = uiDoc().createElement('div');
     wrap.className = 'mw-nm-marks' + (opts && opts.big ? ' big' : '') + (opts && opts.row ? ' row' : '');
@@ -4899,7 +4874,7 @@
       el.setAttribute('data-uid', uid);
       if (tag === 'button') {
         el.type = 'button';
-        const ic = ({ markBuy: 'check', markMiss: 'x', markEdit: 'edit', markUndo: 'undo', markSave: 'save', markCancel: 'x' })[act] || 'check';
+        const ic = ({ markBuy: 'check', markEdit: 'edit', markUndo: 'undo', markSave: 'save', markCancel: 'x' })[act] || 'check';
         el.innerHTML = icoSvg(ic, 12);
         const sp = doc.createElement('span');
         sp.className = 'mw-nm-sr';
@@ -4935,20 +4910,29 @@
       ].forEach(function (el) { wrap.appendChild(el); });
       return;
     }
-    if (p && p.status === 'bought') {
+    if (p) {
       wrap.appendChild(mk('span', 'mw-nm-marktag bought', '✓ ' + markSummaryText(p), null, '已记录买入：' + markSummaryText(p)));
       wrap.appendChild(mk('button', 'mw-nm-markbtn', '改价', 'markEdit', '修改实际买入价 / 数量'));
-      wrap.appendChild(mk('button', 'mw-nm-markbtn ghost', '撤销', 'markUndo', '撤销这条标记'));
+      wrap.appendChild(mk('button', 'mw-nm-markbtn ghost', '撤销', 'markUndo', '撤销这条买入记录'));
       return;
     }
-    if (p && p.status === 'missed') {
-      wrap.appendChild(mk('span', 'mw-nm-marktag missed', '✗ 没买到', null, '已标记没买到'));
-      wrap.appendChild(mk('button', 'mw-nm-markbtn', '改标买到', 'markBuy', '改成已买到并记录买入价'));
-      wrap.appendChild(mk('button', 'mw-nm-markbtn ghost', '撤销', 'markUndo', '撤销这条标记'));
-      return;
-    }
-    wrap.appendChild(mk('button', 'mw-nm-markbtn buy', '买到', 'markBuy', '标记已买到（按挂单单价和数量记录，可再点「改价」）'));
-    wrap.appendChild(mk('button', 'mw-nm-markbtn miss', '没买到', 'markMiss', '标记没买到'));
+    // 未勾选：只有一个「已买到」复选框，勾选后才记入成本统计
+    const chk = doc.createElement('button');
+    chk.type = 'button';
+    chk.className = 'mw-nm-markchk';
+    chk.setAttribute('role', 'checkbox');
+    chk.setAttribute('aria-checked', 'false');
+    chk.setAttribute('data-act', 'markBuy');
+    chk.setAttribute('data-uid', uid);
+    chk.title = '勾选「已买到」才记入成本统计（按挂单单价 × 数量，可再点「改价」）';
+    chk.setAttribute('aria-label', '已买到（勾选后记入成本统计）');
+    const cbox = doc.createElement('span');
+    cbox.className = 'mw-nm-chkbox';
+    const clbl = doc.createElement('span');
+    clbl.textContent = '已买到';
+    chk.appendChild(cbox);
+    chk.appendChild(clbl);
+    wrap.appendChild(chk);
   }
 
   function saveMarkEdit(wrap) {
@@ -5112,7 +5096,7 @@
     return true;
   }
 
-  // 处理「买到 / 没买到 / 改价 / 撤销 / 保存 / 取消 / 手动登记」按钮；不是这些动作返回 false
+  // 处理「已买到勾选 / 改价 / 撤销 / 保存 / 取消 / 手动登记」按钮；不是这些动作返回 false
   function handlePurchaseAction(act, b) {
     if (act === 'manualAdd') {
       manualOpen = true;
@@ -5141,16 +5125,9 @@
       const rec = findAlertByUid(uid) || getPurchase(uid);
       if (!rec) { setMsg('找不到这条新上架记录，无法标记。'); return true; }
       const old = getPurchase(uid);
-      if (old && old.status === 'bought') return true;
+      if (old) return true;
       const p = markBought(rec);
       if (p) refreshPurchaseUI('已记录买入：' + (p.itemName || '物品') + ' ' + fmtMoney(p.buyPrice) + ' × ' + p.buyQty + ' = ' + fmtMoney(p.total) + '。点「改价」可改成实际买入价 / 数量。');
-      return true;
-    }
-    if (act === 'markMiss') {
-      const rec = findAlertByUid(uid) || getPurchase(uid);
-      if (!rec) { setMsg('找不到这条新上架记录，无法标记。'); return true; }
-      const p = markMissed(rec);
-      if (p) refreshPurchaseUI('已标记没买到：' + (p.itemName || '物品') + ' · ' + (p.seller || '未知卖家') + '。');
       return true;
     }
     if (act === 'markEdit') {
@@ -5178,7 +5155,7 @@
 
   // ======================= 买入标记与成本统计（结束） =======================
 
-  // 面板「新上架位置」里的一张卡片（缩略地图 + 卖家/物品/价格/房间 + 买到/没买到标记）
+  // 面板「新上架位置」里的一张卡片（缩略地图 + 卖家/物品/价格/房间 + 已买到勾选）
   function makeAlertCard(a) {
     const doc = uiDoc();
     const wrap = doc.createElement('div');
@@ -5260,7 +5237,7 @@
     return card;
   }
 
-  // 推送历史列表里的一行（时间 + 卖家/物品/价格×数量/房间 + 买到/没买到标记 + 位置图入口；点主体看那条的房间地图 + 红点）
+  // 推送历史列表里的一行（时间 + 卖家/物品/价格×数量/房间 + 已买到勾选 + 位置图入口；点主体看那条的房间地图 + 红点）
   function makeHistoryRow(a) {
     const doc = uiDoc();
     const row = doc.createElement('div');
@@ -5317,13 +5294,13 @@
     drawLocPop(locPopState.mode, locPopState.recs, locPopState.fromHistory);
   }
 
-  // 成本统计弹窗内容：汇总卡片 + 买入记录（按日期分组）+ 没买到记录 + 按物品汇总 + 说明
+  // 成本统计弹窗内容：汇总卡片 + 买入记录（按日期分组）+ 按物品汇总 + 说明
   function fillStatsBody(body, st, doc) {
     if (manualOpen) body.appendChild(makeManualForm(doc));
     if (!state.purchases.length) {
       const em = doc.createElement('div');
       em.className = 'mw-nm-locempty';
-      em.textContent = '还没有标记记录。收到新上架消息后，点卡片上的「买到」或「没买到」即可记录；没收到通知、自己直接买的，点右上角「添加」或下面按钮手动登记。买到时默认按挂单单价 × 数量记账，点「改价」可改成实际买入价和数量。';
+      em.textContent = '还没有买入记录。收到新上架消息后，勾选卡片上的「已买到」才记录（按挂单单价 × 数量记账）；没收到通知、自己直接买的，点右上角「添加」或下面按钮手动登记。点「改价」可改成实际买入价和数量。';
       body.appendChild(em);
       if (!manualOpen) {
         const add = doc.createElement('button');
@@ -5341,11 +5318,10 @@
     cards.className = 'mw-nm-stat-cards';
     [
       ['总花费', fmtMoney(st.totalCost), '所有已买到记录的实际买入总花费'],
-      ['买入笔数', String(st.boughtCount), '标记为「买到」的挂单数'],
+      ['买入笔数', String(st.boughtCount), '勾选了「已买到」的挂单数'],
       ['买入件数', String(st.totalItems), '实际买入数量合计（个）'],
       ['平均单价', fmtMoney(st.avgPrice), '总花费 ÷ 买入件数'],
       ['每笔均价', fmtMoney(st.avgPerBuy), '总花费 ÷ 买入笔数'],
-      ['没买到', String(st.missedCount), '标记为「没买到」的挂单数'],
     ].forEach(function (it) {
       const c = doc.createElement('div');
       c.className = 'mw-nm-stat-card';
@@ -5392,13 +5368,6 @@
       row.appendChild(makeMarkControls(p, { row: true }));
       return row;
     };
-    const mkList = function (title, recs) {
-      sec(title + '（' + recs.length + '）');
-      const list = doc.createElement('div');
-      list.className = 'mw-nm-stat-list';
-      recs.forEach(function (p) { list.appendChild(mkRow(p, false)); });
-      body.appendChild(list);
-    };
     // 买入记录：按日期分段（最新日期在上），每段标题显示日期 + 当天笔数 / 件数 / 花费
     if (st.bought.length) {
       sec('买入记录（' + st.bought.length + '）');
@@ -5422,8 +5391,6 @@
         body.appendChild(grp);
       });
     }
-    if (st.missed.length) mkList('没买到', st.missed);
-
     if (st.items.length) {
       sec('按物品汇总（' + st.items.length + ' 个）');
       const list = doc.createElement('div');
@@ -5452,7 +5419,7 @@
 
     const tip = doc.createElement('div');
     tip.className = 'mw-nm-stat-tip';
-    tip.textContent = '买入价默认取挂单单价与数量；点「改价」可改成实际成交价 / 数量。没收到通知、自己直接买的，点右上角「添加」登记。连接 Gist 后记录会自动同步到多台电脑（需同一 Gist），未连接时只保存在本机浏览器；清空推送历史不会删掉这些标记。';
+    tip.textContent = '只有勾选「已买到」的条目才会记入成本统计；买入价默认取挂单单价与数量，点「改价」可改成实际成交价 / 数量。没收到通知、自己直接买的，点右上角「添加」登记。记录会自动同步到云端，多台电脑装脚本即互通；清空推送历史不会删掉这些记录。';
     body.appendChild(tip);
   }
 
@@ -5499,7 +5466,7 @@
         clr.type = 'button';
         clr.className = 'mw-nm-lochist-btn';
         clr.setAttribute('data-act', 'clearPurchases');
-        clr.title = '清空所有买到 / 没买到标记与买入记录（不影响推送历史）';
+        clr.title = '清空所有买入记录（不影响推送历史）';
         clr.setAttribute('aria-label', '清空记录');
         clr.innerHTML = icoSvg('trash', 12) + '<span class="mw-nm-sr">清空记录</span>';
         acts.appendChild(clr);
@@ -5613,7 +5580,7 @@
       }
       else if (act === 'clearHistory') { clearHistory(); drawLocPop('history', [], false); }
       else if (act === 'clearPurchases') { clearPurchases(); }
-      else if (act === 'markBuy' || act === 'markMiss' || act === 'markEdit' || act === 'markCancel' || act === 'markUndo' || act === 'markSave' || act === 'manualAdd' || act === 'manualCancel' || act === 'manualSave') {
+      else if (act === 'markBuy' || act === 'markEdit' || act === 'markCancel' || act === 'markUndo' || act === 'markSave' || act === 'manualAdd' || act === 'manualCancel' || act === 'manualSave') {
         handlePurchaseAction(act, b);
       }
     });
@@ -6381,7 +6348,7 @@
       // 独立窗口模式：面板铺满弹窗（浏览器窗口边框负责移动/缩放），隐藏最小化/最大化/右下角拖拽柄
       '#mw-nm-panel[data-popout="1"]{position:fixed;left:0;top:0;right:0;bottom:0;width:auto;height:auto;max-width:none;max-height:none;border-radius:0;border:0;box-shadow:none}',
       '#mw-nm-panel[data-popout="1"] .mw-nm-head{cursor:default}',
-      '#mw-nm-panel[data-popout="1"] .mw-nm-min,#mw-nm-panel[data-popout="1"] .mw-nm-zoom,#mw-nm-panel[data-popout="1"] .mw-nm-resize{display:none!important}',
+      '#mw-nm-panel[data-popout="1"] .mw-nm-min,#mw-nm-panel[data-popout="1"] .mw-nm-zoom,#mw-nm-panel[data-popout="1"] .mw-nm-resize,#mw-nm-panel[data-popout="1"] [data-act="popout"]{display:none!important}',
       '#mw-nm-panel[data-popout="1"] .mw-nm-set{border-radius:0}',
       '#mw-nm-panel.mw-nm-dragging{user-select:none;-webkit-user-select:none}',
       '#mw-nm-panel .mw-nm-head{position:relative;display:flex;align-items:center;gap:8px;flex:0 0 auto;height:40px;padding:0 12px;margin-bottom:0;border-bottom:1px solid rgba(0,0,0,.35);box-shadow:inset 0 -1px 0 rgba(255,255,255,.07);background:linear-gradient(180deg,rgba(255,255,255,.085),rgba(255,255,255,.025));cursor:move;user-select:none;-webkit-user-select:none;touch-action:none}',
@@ -6398,28 +6365,9 @@
       '#mw-nm-panel .mw-nm-led{background:#6e6e73;cursor:default;flex:0 0 12px;margin-left:auto}',
       '#mw-nm-panel[data-on="1"] .mw-nm-led{background:#28c840;box-shadow:inset 0 0 0 .5px rgba(0,0,0,.28),inset 0 1px .5px rgba(255,255,255,.22),0 0 0 2px rgba(40,200,64,.2)}',
       '#mw-nm-panel[data-on="1"][data-err="1"] .mw-nm-led{background:#ff9f0a;box-shadow:inset 0 0 0 .5px rgba(0,0,0,.28),inset 0 1px .5px rgba(255,255,255,.22),0 0 0 2px rgba(255,159,10,.22)}',
-      '#mw-nm-panel .mw-nm-title{position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);max-width:calc(100% - 236px);overflow:hidden;text-overflow:ellipsis;font-weight:600;font-size:13px;letter-spacing:-.01em;color:rgba(255,255,255,.92);white-space:nowrap;pointer-events:none}',
-      '#mw-nm-panel .mw-nm-sub{position:relative;z-index:2;margin-left:0;font-size:11px;font-weight:600;color:rgba(255,255,255,.6);background:rgba(255,255,255,.09);border:1px solid rgba(255,255,255,.07);border-radius:5px;padding:1px 6px;font-variant-numeric:tabular-nums;line-height:1.5}',
-      '#mw-nm-panel .mw-nm-snd{appearance:none;-webkit-appearance:none;position:relative;z-index:2;display:inline-flex;align-items:center;justify-content:center;width:24px;height:22px;padding:0;border:1px solid rgba(255,255,255,.07);border-radius:5px;background:rgba(255,255,255,.09);color:rgba(255,255,255,.78);cursor:pointer}',
-      '#mw-nm-panel .mw-nm-snd:hover{background:rgba(255,255,255,.15);color:#fff}',
-      '#mw-nm-panel .mw-nm-snd:active{background:rgba(255,255,255,.06)}',
-      '#mw-nm-panel .mw-nm-snd svg{display:block}',
-      '#mw-nm-panel .mw-nm-snd .mw-nm-snd-slash{display:none}',
-      '#mw-nm-panel .mw-nm-snd.off{color:rgba(255,255,255,.4)}',
-      '#mw-nm-panel .mw-nm-snd.off .mw-nm-snd-wave{display:none}',
-      '#mw-nm-panel .mw-nm-snd.off .mw-nm-snd-slash{display:inline}',
-      '#mw-nm-panel .mw-nm-snd.ringing{color:var(--mw-nm-acc-ink);border-color:rgba(var(--mw-nm-acc-rgb),.75);background:rgba(var(--mw-nm-acc-rgb),.2);animation:mw-nm-ring-pulse .9s ease-in-out infinite}',
-      '@keyframes mw-nm-ring-pulse{0%,100%{box-shadow:0 0 0 0 rgba(var(--mw-nm-acc-rgb),.55)}50%{box-shadow:0 0 0 5px rgba(var(--mw-nm-acc-rgb),0)}}',
+      '#mw-nm-panel .mw-nm-title{position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);max-width:calc(100% - 152px);overflow:hidden;text-overflow:ellipsis;font-weight:600;font-size:13px;letter-spacing:-.01em;color:rgba(255,255,255,.92);white-space:nowrap;pointer-events:none}',
       '#mw-nm-panel .mw-nm-body{flex:1 1 auto;min-height:0;overflow:auto;padding:12px 14px 12px;display:flex;flex-direction:column;gap:10px}',
       '#mw-nm-panel:not([data-geom]) .mw-nm-body{min-height:280px}',
-      '#mw-nm-panel .mw-nm-grid{display:grid;grid-template-columns:78px minmax(0,1fr);row-gap:0;column-gap:10px;margin-bottom:12px;padding:4px 10px;border-radius:10px;background:rgba(255,255,255,.05);border:1px solid rgba(255,255,255,.07);font-size:12.5px}',
-      '#mw-nm-panel .mw-nm-grid > *{min-height:27px;display:flex;align-items:center;box-shadow:inset 0 -1px 0 rgba(255,255,255,.06)}',
-      '#mw-nm-panel .mw-nm-grid > :nth-last-child(-n+2){box-shadow:none}',
-      '#mw-nm-panel .mw-nm-grid span{color:rgba(235,235,245,.56);font-size:12.5px}',
-      '#mw-nm-panel .mw-nm-grid b{font-weight:500;color:rgba(255,255,255,.92);min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}',
-      '#mw-nm-panel .mw-nm-grid b.mw-nm-ok{color:#30d158}',
-      '#mw-nm-panel .mw-nm-grid b.mw-nm-bad{color:#ff453a}',
-      '#mw-nm-panel .mw-nm-grid b.mw-nm-int{display:flex;align-items:center;gap:6px;overflow:visible}',
       '#mw-nm-panel .mw-nm-int input{width:70px;height:24px;padding:0 7px;border-radius:5px;border:1px solid rgba(255,255,255,.12);background:rgba(0,0,0,.22);box-shadow:inset 0 1px 2px rgba(0,0,0,.22);color:#f5f5f7;font:600 12.5px/1 -apple-system,BlinkMacSystemFont,"SF Pro Text",sans-serif;text-align:right;outline:none;appearance:textfield;-moz-appearance:textfield}',
       '#mw-nm-panel .mw-nm-int input::-webkit-outer-spin-button,#mw-nm-panel .mw-nm-int input::-webkit-inner-spin-button{-webkit-appearance:none;margin:0}',
       '#mw-nm-panel .mw-nm-int input:focus{border-color:rgba(var(--mw-nm-acc-rgb),.8);background:rgba(0,0,0,.28);box-shadow:0 0 0 3px rgba(var(--mw-nm-acc-rgb),.28)}',
@@ -6496,7 +6444,6 @@
       '#mw-nm-panel[data-cols="1"] .mw-nm-set-grid{grid-template-columns:minmax(0,1fr)}',
       '#mw-nm-panel .mw-nm-set-left,#mw-nm-panel .mw-nm-set-right{display:flex;flex-direction:column;gap:12px;min-width:0}',
       '#mw-nm-panel .mw-nm-set-card{padding:10px 12px 11px;border-radius:10px;background:rgba(255,255,255,.05);border:1px solid rgba(255,255,255,.07);min-width:0}',
-      '#mw-nm-panel .mw-nm-set-card .mw-nm-grid{margin-bottom:0;padding:2px 10px;background:transparent;border:0}',
       '#mw-nm-panel .mw-nm-set-card .mw-nm-tabs-head{margin-bottom:8px;padding:0}',
       '#mw-nm-panel .mw-nm-set-tt{display:flex;align-items:center;justify-content:space-between;gap:8px;margin:0 0 8px;font-size:11.5px;font-weight:600;letter-spacing:.01em;color:rgba(235,235,245,.58)}',
       '#mw-nm-panel .mw-nm-set-row{display:flex;align-items:center;justify-content:space-between;gap:10px;min-height:32px;box-shadow:inset 0 -1px 0 rgba(255,255,255,.06)}',
@@ -6555,13 +6502,14 @@
       '#mw-nm-panel .mw-nm-markbtn:hover,#mw-nm-locpop .mw-nm-markbtn:hover{background:rgba(255,255,255,.16);color:#fff}',
       '#mw-nm-panel .mw-nm-markbtn.buy,#mw-nm-locpop .mw-nm-markbtn.buy{color:#6fe39a;border-color:rgba(48,209,88,.42);background:rgba(48,209,88,.13)}',
       '#mw-nm-panel .mw-nm-markbtn.buy:hover,#mw-nm-locpop .mw-nm-markbtn.buy:hover{background:rgba(48,209,88,.24);color:#a6f3c1}',
-      '#mw-nm-panel .mw-nm-markbtn.miss,#mw-nm-locpop .mw-nm-markbtn.miss{color:#ff9a94;border-color:rgba(255,69,58,.34);background:rgba(255,69,58,.1)}',
-      '#mw-nm-panel .mw-nm-markbtn.miss:hover,#mw-nm-locpop .mw-nm-markbtn.miss:hover{background:rgba(255,69,58,.2);color:#ffc2bd}',
+      '#mw-nm-panel .mw-nm-markchk,#mw-nm-locpop .mw-nm-markchk{appearance:none;-webkit-appearance:none;display:inline-flex;align-items:center;gap:5px;height:22px;padding:0 4px;border:0;border-radius:6px;background:transparent;color:rgba(235,235,245,.86);font:500 11px/1 -apple-system,BlinkMacSystemFont,"SF Pro Text","PingFang SC",sans-serif;cursor:pointer;white-space:nowrap}',
+      '#mw-nm-panel .mw-nm-markchk:hover,#mw-nm-locpop .mw-nm-markchk:hover{color:#fff}',
+      '#mw-nm-panel .mw-nm-chkbox,#mw-nm-locpop .mw-nm-chkbox{position:relative;display:inline-block;width:15px;height:15px;flex:0 0 15px;border-radius:4px;border:1px solid rgba(255,255,255,.32);background:rgba(255,255,255,.07);box-sizing:border-box}',
+      '#mw-nm-panel .mw-nm-markchk:hover .mw-nm-chkbox,#mw-nm-locpop .mw-nm-markchk:hover .mw-nm-chkbox{border-color:rgba(48,209,88,.7);background:rgba(48,209,88,.1)}',
       '#mw-nm-panel .mw-nm-markbtn.ghost,#mw-nm-locpop .mw-nm-markbtn.ghost{background:transparent;border-color:rgba(255,255,255,.12);color:rgba(235,235,245,.58)}',
       '#mw-nm-panel .mw-nm-markbtn.ghost:hover,#mw-nm-locpop .mw-nm-markbtn.ghost:hover{background:rgba(255,255,255,.1);color:#fff}',
       '#mw-nm-panel .mw-nm-marktag,#mw-nm-locpop .mw-nm-marktag{display:inline-flex;align-items:center;height:21px;padding:0 7px;border-radius:5px;font:600 10.5px/1 -apple-system,BlinkMacSystemFont,"SF Pro Text","PingFang SC",sans-serif;white-space:nowrap;max-width:100%;overflow:hidden;text-overflow:ellipsis}',
       '#mw-nm-panel .mw-nm-marktag.bought,#mw-nm-locpop .mw-nm-marktag.bought{color:#6fe39a;background:rgba(48,209,88,.13);border:1px solid rgba(48,209,88,.3)}',
-      '#mw-nm-panel .mw-nm-marktag.missed,#mw-nm-locpop .mw-nm-marktag.missed{color:rgba(235,235,245,.66);background:rgba(255,255,255,.07);border:1px solid rgba(255,255,255,.1)}',
       '#mw-nm-panel .mw-nm-mark-lbl,#mw-nm-locpop .mw-nm-mark-lbl{font-size:10.5px;color:rgba(235,235,245,.56);white-space:nowrap}',
       '#mw-nm-panel .mw-nm-mark-x,#mw-nm-locpop .mw-nm-mark-x{font-size:10.5px;color:rgba(235,235,245,.5)}',
       '#mw-nm-panel .mw-nm-mark-total,#mw-nm-locpop .mw-nm-mark-total{font-size:11px;font-weight:700;color:var(--mw-nm-acc-ink);white-space:nowrap;font-variant-numeric:tabular-nums}',
@@ -6690,19 +6638,12 @@
       '#mw-nm-panel[data-popout="1"]{background:var(--mw-nm-frost) var(--mw-nm-panel-bg)}',
       // 标题栏：52px、无渐变、只有 0.5px 发丝线
       '#mw-nm-panel .mw-nm-head{height:52px;gap:4px;padding:0 16px;border-bottom:.5px solid var(--mw-nm-hair);box-shadow:none;background:transparent;container-type:inline-size}',
-      '#mw-nm-panel .mw-nm-title{font-size:13px;font-weight:600;letter-spacing:-.1px;color:var(--mw-nm-txt);max-width:calc(100% - 240px)}',
+      '#mw-nm-panel .mw-nm-title{font-size:13px;font-weight:600;letter-spacing:-.1px;color:var(--mw-nm-txt);max-width:calc(100% - 156px)}',
       '#mw-nm-panel .mw-nm-lights{gap:8px}',
       '#mw-nm-panel .mw-nm-light{box-shadow:inset 0 0 0 .5px rgba(0,0,0,.22),inset 0 .5px 0 rgba(255,255,255,.25)}',
       '#mw-nm-panel .mw-nm-led{width:7px;height:7px;flex:0 0 7px;border-radius:50%;background:#8e8e93;box-shadow:0 0 0 2px rgba(142,142,147,.18);margin:0 6px 0 auto;cursor:default}',
       '#mw-nm-panel[data-on="1"] .mw-nm-led{background:#30d158;box-shadow:0 0 0 2px rgba(48,209,88,.2)}',
       '#mw-nm-panel[data-on="1"][data-err="1"] .mw-nm-led{background:#ff9f0a;box-shadow:0 0 0 2px rgba(255,159,10,.22)}',
-      '#mw-nm-panel .mw-nm-snd{width:28px;height:28px;border:0;border-radius:6px;background:transparent;color:var(--mw-nm-sec)}',
-      '#mw-nm-panel .mw-nm-snd:hover{background:var(--mw-nm-fill);color:var(--mw-nm-txt)}',
-      '#mw-nm-panel .mw-nm-snd:active{background:var(--mw-nm-fill2)}',
-      '#mw-nm-panel .mw-nm-snd svg{width:14px;height:14px}',
-      '#mw-nm-panel .mw-nm-snd.off{color:var(--mw-nm-ter)}',
-      '#mw-nm-panel .mw-nm-snd.ringing{color:var(--mw-nm-acc);border-color:rgba(var(--mw-nm-acc-rgb),.55);background:rgba(var(--mw-nm-acc-rgb),.14)}',
-      '#mw-nm-panel .mw-nm-sub{display:inline-flex;align-items:center;height:22px;padding:0 7px;border-radius:6px;background:var(--mw-nm-fill);border:.5px solid var(--mw-nm-hair);box-shadow:none;color:var(--mw-nm-txt);font-size:11.5px;font-weight:500;line-height:1;letter-spacing:-.05px}',
       // 内容区
       '#mw-nm-panel .mw-nm-body{padding:12px 16px 14px;gap:10px}',
       '#mw-nm-panel .mw-nm-body > *{flex-shrink:0}',
@@ -6727,19 +6668,20 @@
       '#mw-nm-panel .mw-nm-locitem{font-size:12px;letter-spacing:-.05px;color:var(--mw-nm-sec)}',
       '#mw-nm-panel .mw-nm-locwhere{font-size:11px;letter-spacing:-.03px;color:var(--mw-nm-ter)}',
       '#mw-nm-panel .mw-nm-loccard-wrap > .mw-nm-marks{padding:0 0 0 82px;margin-top:0;gap:6px}',
-      // 买到 / 没买到：带文字的按钮（图标 + 文案；sr 仅在此处转为可见）
+      // 已买到勾选控件 / 改价撤销按钮：带文字的按钮（图标 + 文案；sr 仅在此处转为可见）
       '#mw-nm-panel .mw-nm-markbtn{width:auto;height:22px;padding:0 9px;gap:5px;border-radius:6px;border:.5px solid var(--mw-nm-hair);background:var(--mw-nm-btn-bg);color:var(--mw-nm-btntx);font-size:11px;font-weight:500;letter-spacing:-.04px;box-shadow:var(--mw-nm-btn-sh)}',
       '#mw-nm-panel .mw-nm-markbtn:hover{background:var(--mw-nm-btn-bg-h);color:var(--mw-nm-txt)}',
       '#mw-nm-panel .mw-nm-markbtn .mw-nm-sr{position:static!important;width:auto!important;height:auto!important;margin:0;clip:auto!important;overflow:visible;white-space:nowrap}',
       '#mw-nm-panel .mw-nm-markbtn.buy{color:var(--mw-nm-ok);border-color:rgba(48,209,88,.38);background:rgba(48,209,88,.14);box-shadow:none}',
       '#mw-nm-panel .mw-nm-markbtn.buy:hover{background:rgba(48,209,88,.22);color:var(--mw-nm-ok)}',
-      '#mw-nm-panel .mw-nm-markbtn.miss{color:var(--mw-nm-bad);border-color:rgba(255,69,58,.3);background:rgba(255,69,58,.1);box-shadow:none}',
-      '#mw-nm-panel .mw-nm-markbtn.miss:hover{background:rgba(255,69,58,.18);color:var(--mw-nm-bad)}',
+      '#mw-nm-panel .mw-nm-markchk{height:22px;padding:0 4px;border-radius:6px;color:var(--mw-nm-sec);font-size:11.5px;font-weight:500;letter-spacing:-.04px}',
+      '#mw-nm-panel .mw-nm-markchk:hover{color:var(--mw-nm-txt)}',
+      '#mw-nm-panel .mw-nm-chkbox{border:.5px solid var(--mw-nm-input-bd);background:var(--mw-nm-input)}',
+      '#mw-nm-panel .mw-nm-markchk:hover .mw-nm-chkbox{border-color:rgba(48,209,88,.65);background:rgba(48,209,88,.08)}',
       '#mw-nm-panel .mw-nm-markbtn.ghost{background:transparent;border-color:var(--mw-nm-hair);color:var(--mw-nm-sec);box-shadow:none}',
       '#mw-nm-panel .mw-nm-markbtn.ghost:hover{background:var(--mw-nm-fill);color:var(--mw-nm-txt)}',
       '#mw-nm-panel .mw-nm-marktag{height:22px;padding:0 8px;border-radius:6px;font-size:11px;font-weight:600}',
       '#mw-nm-panel .mw-nm-marktag.bought{color:var(--mw-nm-ok);background:rgba(48,209,88,.16);border:.5px solid rgba(48,209,88,.3)}',
-      '#mw-nm-panel .mw-nm-marktag.missed{color:var(--mw-nm-bad);background:rgba(255,69,58,.1);border:.5px solid rgba(255,69,58,.24)}',
       '#mw-nm-panel .mw-nm-mark-lbl,#mw-nm-panel .mw-nm-mark-x{color:var(--mw-nm-ter)}',
       '#mw-nm-panel .mw-nm-mark-total{color:var(--mw-nm-txt)}',
       '#mw-nm-panel .mw-nm-mark-in{height:22px;border:.5px solid var(--mw-nm-input-bd);border-radius:5px;background:var(--mw-nm-input);color:var(--mw-nm-txt);box-shadow:none}',
@@ -6766,12 +6708,6 @@
       '#mw-nm-panel .mw-nm-set-card{padding:10px 12px 11px;border-radius:10px;background:var(--mw-nm-card);border:.5px solid var(--mw-nm-card-bd);box-shadow:var(--mw-nm-card-sh)}',
       '#mw-nm-panel .mw-nm-set-tt{margin:0 0 8px;font-size:11px;font-weight:600;letter-spacing:.1px;color:var(--mw-nm-sec)}',
       '#mw-nm-panel .mw-nm-set-tip{margin-top:8px;font-size:11px;line-height:1.5;color:var(--mw-nm-ter)}',
-      '#mw-nm-panel .mw-nm-grid{padding:4px 10px;border-radius:10px;background:var(--mw-nm-fill);border:.5px solid var(--mw-nm-hair)}',
-      '#mw-nm-panel .mw-nm-grid > *{box-shadow:inset 0 -.5px 0 var(--mw-nm-hair)}',
-      '#mw-nm-panel .mw-nm-grid span{color:var(--mw-nm-sec)}',
-      '#mw-nm-panel .mw-nm-grid b{color:var(--mw-nm-txt);font-weight:500}',
-      '#mw-nm-panel .mw-nm-grid b.mw-nm-ok{color:var(--mw-nm-ok)}',
-      '#mw-nm-panel .mw-nm-grid b.mw-nm-bad{color:var(--mw-nm-bad)}',
       '#mw-nm-panel .mw-nm-set-row{box-shadow:inset 0 -.5px 0 var(--mw-nm-hair)}',
       '#mw-nm-panel .mw-nm-set-row > span{color:var(--mw-nm-sec)}',
       '#mw-nm-panel .mw-nm-int i{color:var(--mw-nm-ter)}',
@@ -6803,6 +6739,7 @@
       '#mw-nm-panel .mw-nm-tabs-empty{color:var(--mw-nm-ter)}',
       '#mw-nm-panel .mw-nm-set-foot{padding:11px 26px 13px 16px;border-top:.5px solid var(--mw-nm-hair);background:var(--mw-nm-sheet)}',
       '#mw-nm-panel .mw-nm-set-hint{color:var(--mw-nm-ter)}',
+      '#mw-nm-panel .mw-nm-set-hint.mw-nm-saved{color:var(--mw-nm-acc);font-weight:600}',
       '#mw-nm-panel .mw-nm-set-foot .mw-nm-btn.primary{display:inline-flex;align-items:center;justify-content:center;gap:5px;width:auto;height:28px;padding:0 15px;border:.5px solid rgba(0,0,0,.12);border-radius:7px;background:var(--mw-nm-acc);color:var(--mw-nm-acc-on);font-weight:600;box-shadow:0 1px 2px rgba(0,0,0,.16),inset 0 .5px 0 rgba(255,255,255,.28)}',
       '#mw-nm-panel .mw-nm-set-foot .mw-nm-btn.primary:hover{background:var(--mw-nm-acc);filter:brightness(1.04)}',
       '#mw-nm-panel .mw-nm-set-foot .mw-nm-btn.primary .mw-nm-sr{position:static!important;width:auto!important;height:auto!important;margin:0;clip:auto!important;overflow:visible;white-space:nowrap}',
@@ -6848,13 +6785,14 @@
       '#mw-nm-locpop .mw-nm-markbtn:hover{background:var(--mw-nm-btn-bg-h);color:var(--mw-nm-txt)}',
       '#mw-nm-locpop .mw-nm-markbtn.buy{color:var(--mw-nm-ok);border-color:rgba(48,209,88,.38);background:rgba(48,209,88,.14)}',
       '#mw-nm-locpop .mw-nm-markbtn.buy:hover{background:rgba(48,209,88,.22);color:var(--mw-nm-ok)}',
-      '#mw-nm-locpop .mw-nm-markbtn.miss{color:var(--mw-nm-bad);border-color:rgba(255,69,58,.3);background:rgba(255,69,58,.1)}',
-      '#mw-nm-locpop .mw-nm-markbtn.miss:hover{background:rgba(255,69,58,.18);color:var(--mw-nm-bad)}',
+      '#mw-nm-locpop .mw-nm-markchk{height:22px;padding:0 4px;border-radius:6px;color:var(--mw-nm-sec);font-size:11.5px;font-weight:500}',
+      '#mw-nm-locpop .mw-nm-markchk:hover{color:var(--mw-nm-txt)}',
+      '#mw-nm-locpop .mw-nm-chkbox{border:.5px solid var(--mw-nm-input-bd);background:var(--mw-nm-input)}',
+      '#mw-nm-locpop .mw-nm-markchk:hover .mw-nm-chkbox{border-color:rgba(48,209,88,.65);background:rgba(48,209,88,.08)}',
       '#mw-nm-locpop .mw-nm-markbtn.ghost{background:transparent;border-color:var(--mw-nm-hair);color:var(--mw-nm-sec)}',
       '#mw-nm-locpop .mw-nm-markbtn.ghost:hover{background:var(--mw-nm-fill);color:var(--mw-nm-txt)}',
       '#mw-nm-locpop .mw-nm-marktag{height:22px;padding:0 8px;border-radius:6px;font-size:11px;font-weight:600}',
       '#mw-nm-locpop .mw-nm-marktag.bought{color:var(--mw-nm-ok);background:rgba(48,209,88,.16);border:.5px solid rgba(48,209,88,.3)}',
-      '#mw-nm-locpop .mw-nm-marktag.missed{color:var(--mw-nm-bad);background:rgba(255,69,58,.1);border:.5px solid rgba(255,69,58,.24)}',
       '#mw-nm-locpop .mw-nm-mark-lbl,#mw-nm-locpop .mw-nm-mark-x{color:var(--mw-nm-ter)}',
       '#mw-nm-locpop .mw-nm-mark-total{color:var(--mw-nm-acc-ink)}',
       '#mw-nm-locpop .mw-nm-mark-in{border:.5px solid var(--mw-nm-input-bd);border-radius:5px;background:var(--mw-nm-input);color:var(--mw-nm-txt);box-shadow:none}',
@@ -6916,13 +6854,17 @@
       '#mw-nm-panel .mw-nm-tabmain input[type="checkbox"]:checked{background:var(--mw-nm-acc);border-color:transparent;box-shadow:none}',
       '#mw-nm-panel .mw-nm-tabmain input[type="checkbox"]:checked::after{content:"";position:absolute;left:5px;top:2px;width:4px;height:8px;border-right:1.6px solid var(--mw-nm-acc-on);border-bottom:1.6px solid var(--mw-nm-acc-on);transform:rotate(42deg)}',
       '#mw-nm-panel .mw-nm-tabmain input[type="checkbox"]:focus-visible{box-shadow:0 0 0 3px rgba(var(--mw-nm-acc-rgb),.25)}',
-      // 间距收口：窄标题栏隐藏间隔徽标、设置页无保存几何时自动加高、条件输入与步进器对齐
-      '@container (max-width:348px){#mw-nm-panel .mw-nm-sub{display:none!important}}',
-      '#mw-nm-panel[data-settings="1"]:not([data-geom]):not([data-popout="1"]){height:min(680px,calc(100vh - 32px))}',
+      '#mw-nm-panel[data-settings="1"]:not([data-geom]):not([data-popout="1"]),#mw-nm-panel[data-watch="1"]:not([data-geom]):not([data-popout="1"]){height:min(680px,calc(100vh - 32px))}',
       '#mw-nm-panel .mw-nm-tabrow{gap:6px}',
       '#mw-nm-panel .mw-nm-tabrow .mw-nm-itemfilter{padding-left:46px;width:100%;max-width:none;gap:6px}',
       '#mw-nm-panel .mw-nm-itemfilter .mw-nm-iff{gap:3px}',
       '#mw-nm-panel .mw-nm-set-row .mw-nm-int{gap:6px}',
+      // 「监控的商品」独立页：单列居中卡片，复用设置页纸面 / 卡片 / 列表样式
+      '#mw-nm-panel .mw-nm-watchwrap{max-width:620px;margin:0 auto}',
+      '#mw-nm-panel .mw-nm-watchwrap .mw-nm-tabs-head{margin-bottom:10px;padding:0}',
+      '#mw-nm-panel .mw-nm-watchwrap .mw-nm-tabs{gap:6px}',
+      '#mw-nm-panel .mw-nm-btns .mw-nm-btn.on,#mw-nm-panel .mw-nm-btn.on{background:rgba(var(--mw-nm-acc-rgb),.12);color:var(--mw-nm-acc);border-color:rgba(var(--mw-nm-acc-rgb),.32)}',
+      '#mw-nm-panel[data-appearance="dark"] .mw-nm-btns .mw-nm-btn.on,#mw-nm-panel[data-appearance="dark"] .mw-nm-btn.on{background:rgba(var(--mw-nm-acc-rgb),.22);color:#fff}',
     ].join('\n');
     (doc.head || doc.documentElement).appendChild(st);
   }
@@ -7162,17 +7104,6 @@
     }
   }
 
-  function updateNextLabel() {
-    if (!panel) return;
-    const el = panel.querySelector('[data-el="next"]');
-    if (!el) return;
-    if (!state.enabled) { el.textContent = '—'; return; }
-    if (state.busy) { el.textContent = '检查中…'; return; }
-    if (!state.nextCheckAt) { el.textContent = '—'; return; }
-    const sec = Math.max(0, Math.ceil((state.nextCheckAt - Date.now()) / 1000));
-    el.textContent = sec + ' 秒后';
-  }
-
   // 逐物品条件输入框（价≤ / 量≥ / 升≥ / 攻≥），和标签页勾选放在同一行
   function makeItemFilterControls(id, name) {
     const wrap = uiDoc().createElement('span');
@@ -7285,7 +7216,7 @@
     row.title = itemRowTitle(id, nm) + '\n点击行尾铅笔按钮展开 / 收起条件输入。';
   }
 
-  // 设置页「运行状态」卡片底部的一行云同步状态（无任何操作入口，仅提示；凭据/同步状态变化时刷新）
+  // 设置页底部的一行云同步状态（无任何操作入口，仅提示；凭据/同步状态变化时刷新）
   function syncCloudTip() {
     if (!panel) return;
     const cloudTip = panel.querySelector('[data-el="cloudTip"]');
@@ -7302,54 +7233,15 @@
     }
   }
 
-  function updateUI(rowCount) {
+  function updateUI() {
     if (!panel) return;
     // 同步「监控中的标签页」持久列表：新打开且勾选的加入；已关闭页面标签页的保留（直到用户主动取消勾选）
     rememberWatchedTabs();
     const doc = panel.ownerDocument || document;
     const q = (k) => panel.querySelector('[data-el="' + k + '"]');
-    const hasTable = !!getTable() && listTabActive();
-    const items = getMonitoredItems();
-    let rows = rowCount;
-    if (rows == null) {
-      const rr = hasTable ? readRows() : null;
-      rows = rr ? rr.length : null;
-    }
     panel.setAttribute('data-on', state.enabled ? '1' : '0');
     panel.setAttribute('data-err', state.lastError ? '1' : '0');
-
-    const st = q('state');
-    let stateTxt;
-    if (!state.enabled) stateTxt = '未开启';
-    else if (state.busy) stateTxt = '检查中…';
-    else if (!items.length) stateTxt = '等待物品';
-    else if (state.lastError) stateTxt = '监控中（有异常）';
-    else stateTxt = '监控中 · ' + items.length + ' 个';
-    st.textContent = stateTxt;
     syncCloudTip();
-    st.className = state.enabled ? (state.lastError ? 'mw-nm-bad' : 'mw-nm-ok') : '';
-
-    const it = q('items');
-    if (items.length) {
-      const names = items.map(function (t) { return t.name; });
-      const head = names.slice(0, 2).join('、') + (names.length > 2 ? ' 等' : '');
-      it.textContent = items.length + ' 个 · ' + head;
-      it.title = items.map(function (t) {
-        const st2 = state.itemStatus.get(t.id);
-        let line = t.name + '（ID ' + t.id;
-        if (st2) {
-          line += st2.error ? ' · 失败：' + st2.error : ' · 在售 ' + st2.count + ' 条' + (st2.added ? '，新上架 ' + st2.added : '');
-        }
-        return line + '）';
-      }).join('\n');
-    } else {
-      it.textContent = '—';
-      it.title = '';
-    }
-
-    q('count').textContent = rows == null ? '—' : rows + ' 条';
-    q('last').textContent = state.lastCheckAt ? fmtTime(state.lastCheckAt) : '—';
-    q('found').textContent = state.foundTotal + ' 条';
     q('msg').textContent = msgText;
 
     // 新上架位置卡片（最近通知过的挂单，缩略房间地图 + 红点；点开看大图）
@@ -7412,14 +7304,11 @@
 
     const sBtn = q('statsBtn');
     if (sBtn) {
-      const boughtN = state.purchases.filter(function (p) { return p.status === 'bought'; }).length;
-      const missedN = state.purchases.length - boughtN;
+      const boughtN = state.purchases.length;
       setBtnLabel(sBtn, 'chart', boughtN ? ('成本统计（' + boughtN + '）') : '成本统计');
-      sBtn.title = '已买 ' + boughtN + ' 笔' + (missedN ? '，没买到 ' + missedN + ' 笔' : '') + ' · 点开看成本统计';
+      sBtn.title = '已买 ' + boughtN + ' 笔 · 点开看成本统计';
       sBtn.setAttribute('aria-label', sBtn.title);
     }
-    const badge = panel.querySelector('.mw-nm-sub');
-    if (badge) badge.textContent = intervalBadge(state.intervalSec);
     syncSoundUI();
     syncZoomUI();
     const led = panel.querySelector('.mw-nm-led');
@@ -7436,12 +7325,6 @@
       inp.min = String(CFG.minIntervalSec);
       inp.max = String(CFG.maxIntervalSec);
     }
-    const intSum = q('intSum');
-    if (intSum) {
-      intSum.textContent = intervalZh(state.intervalSec);
-      intSum.title = '每 ' + intervalZh(state.intervalSec) + '检查一次（点「设置」可改）';
-    }
-
     // 监控的商品列表：只显示用户已确认加入监控的物品（打开的显示「当前」，页面标签页已关的显示「已关闭」仍继续监控）
     const tabsBox = q('tabs');
     const tabsHead = q('tabsHead');
@@ -7527,6 +7410,14 @@
       });
       syncTabEditUI();
     }
+    const watchBtn = panel.querySelector('[data-act="watch"]');
+    if (watchBtn) {
+      const watchN = getTabRows().length;
+      watchBtn.title = '监控的商品（' + watchN + '）：添加商品、设置逐物品条件';
+      watchBtn.setAttribute('aria-label', '监控的商品（' + watchN + '）');
+      watchBtn.setAttribute('aria-expanded', state.watchOpen ? 'true' : 'false');
+      watchBtn.classList.toggle('on', !!state.watchOpen);
+    }
 
     const tog = panel.querySelector('[data-act="toggle"]');
     setBtnLabel(tog, state.enabled ? 'pause' : 'play', state.enabled ? '暂停监控' : '开启监控');
@@ -7535,17 +7426,11 @@
     tog.classList.toggle('primary', !state.enabled);
     tog.classList.toggle('stop', state.enabled);
 
-    const chk = panel.querySelector('[data-act="check"]');
-    chk.hidden = !state.enabled;
-    chk.disabled = state.busy;
-
     const minBtn = panel.querySelector('[data-act="min"]');
     if (minBtn) {
       minBtn.title = '最小化（收起到右下角小胶囊）';
       minBtn.setAttribute('aria-label', '最小化');
     }
-
-    updateNextLabel();
 
     if (fab) {
       const ft = fab.querySelector('[data-el="fabTxt"]');
@@ -7573,6 +7458,7 @@
   // 红点：关闭面板（本次页面内隐藏，不写入本地存储，刷新页面即恢复）
   function closePanel() {
     if (!panel) return;
+    setWatchOpen(false);
     setSettingsOpen(false);
     state.closed = true;
     panel.setAttribute('data-closed', '1');
@@ -7589,17 +7475,18 @@
     return true;
   }
 
-  // 设置页：默认隐藏，点「设置」打开；点「保存」或 Esc 收起（修改实时生效并自动保存）
+  // 设置页：默认隐藏，点「设置」打开；点「保存」保持设置页展开（只保存），点 × 或 Esc 收起（修改实时生效并自动保存）
   function setSettingsOpen(open) {
     if (!panel) return false;
     const page = panel.querySelector('[data-el="setPage"]');
     if (!page) return false;
     const next = open == null ? !!page.hidden : !!open;
+    if (next && state.watchOpen) setWatchOpen(false);
     const wasOpen = !!state.settingsOpen;
     state.settingsOpen = next;
     page.hidden = !next;
     if (next) {
-      if (!wasOpen) state.tabEditIds.clear();
+      if (!wasOpen) { state.tabEditIds.clear(); resetSetHint(); }
       if (state.minimized) setMinimized(false, true);
       panel.setAttribute('data-settings', '1');
       page.scrollTop = 0;
@@ -7608,6 +7495,7 @@
       updateUI();
       syncTabEditUI();
     } else {
+      resetSetHint();
       state.tabEditIds.clear();
       if (state.addOpen) setAddOpen(false);
       panel.removeAttribute('data-settings');
@@ -7621,14 +7509,79 @@
     return next;
   }
 
+  // 设置页底部「保存」：保存后不收起设置页，只给「已保存」反馈；收起走 closeSettings（× / Esc）
+  let setHintTimer = null;
+  const SET_HINT_TEXT = '修改会实时生效并自动保存';
+  function setSetHint(text, saved) {
+    if (!panel) return;
+    const hint = panel.querySelector('[data-el="setHint"]');
+    if (!hint) return;
+    hint.textContent = text;
+    hint.classList.toggle('mw-nm-saved', !!saved);
+  }
+  function resetSetHint() {
+    if (setHintTimer) { clearTimeout(setHintTimer); setHintTimer = null; }
+    setSetHint(SET_HINT_TEXT, false);
+  }
+  function flashSetSaved() {
+    if (setHintTimer) { clearTimeout(setHintTimer); setHintTimer = null; }
+    setSetHint('已保存', true);
+    setHintTimer = setTimeout(function () {
+      setHintTimer = null;
+      if (state.settingsOpen) setSetHint(SET_HINT_TEXT, false);
+    }, 1800);
+  }
   function saveSettings() {
-    setSettingsOpen(false);
+    if (!panel) return false;
+    if (!state.settingsOpen) setSettingsOpen(true);
+    flashSetSaved();
     // 设置页点「保存」时，如果已连接 Gist，立即同步一次监控配置（含刚填好的 Token / Gist ID）
     try {
       const g = getGistCfg();
       if (g.token && g.gistId) cfgSyncNow().catch(function () { /* ignore */ });
     } catch (e) { /* ignore */ }
     return true;
+  }
+  // 关闭设置页（标题栏 × 或 Esc）：修改已实时保存，这里只收起
+  function closeSettings() {
+    resetSetHint();
+    return setSettingsOpen(false);
+  }
+
+  // 「监控的商品」独立页：底部新按钮打开；与设置页互斥，× / 完成 / Esc 收起
+  function setWatchOpen(open) {
+    if (!panel) return false;
+    const page = panel.querySelector('[data-el="watchPage"]');
+    if (!page) return false;
+    const next = open == null ? !!page.hidden : !!open;
+    if (next && state.settingsOpen) setSettingsOpen(false);
+    const wasOpen = !!state.watchOpen;
+    state.watchOpen = next;
+    page.hidden = !next;
+    if (next) {
+      if (!wasOpen) state.tabEditIds.clear();
+      if (state.minimized) setMinimized(false, true);
+      panel.setAttribute('data-watch', '1');
+      page.scrollTop = 0;
+      const sc = page.querySelector('.mw-nm-set-scroll');
+      if (sc) sc.scrollTop = 0;
+      updateUI();
+      syncTabEditUI();
+    } else {
+      state.tabEditIds.clear();
+      if (state.addOpen) setAddOpen(false);
+      panel.removeAttribute('data-watch');
+      syncTabEditUI();
+    }
+    const btn = panel.querySelector('[data-act="watch"]');
+    if (btn) {
+      btn.setAttribute('aria-expanded', next ? 'true' : 'false');
+      btn.classList.toggle('on', next);
+    }
+    return next;
+  }
+  function closeWatch() {
+    return setWatchOpen(false);
   }
 
   // 设置页「添加监控商品」弹层：盖在设置页上面（列出当前打开的、尚未监控的物品标签页）
@@ -7705,8 +7658,10 @@
   }
 
   // 面板 HTML（标题栏可拖动移动面板，右下角可拖动调整大小）
-  // 主面板只展示通知：最新消息 + 新上架通知卡片流（物品、卖家、价格×数量、房间位置、买到/没买到标记）+ 底部操作栏；
-  // 运行状态、监控摘要、检查间隔、数量下限、标签页条件、添加物品都收进「设置」页
+  // 主面板只展示通知：最新消息 + 新上架通知卡片流（物品、卖家、价格×数量、房间位置、已买到勾选）+ 底部操作栏；
+  // 运行状态用主窗口标题栏的状态灯颜色表示（灰=未开启 / 绿=监控中 / 橙=有异常）
+  // 主面板只展示通知：最新消息 + 新上架通知卡片流（物品、卖家、价格×数量、房间位置、已买到勾选）+ 底部操作栏；
+  // 检查间隔、外观、提醒、监控的商品与逐物品条件都收进「设置」/「监控的商品」页
   function panelHTML() {
     return [
       '<div class="mw-nm-head" title="按住拖动可移动面板">',
@@ -7717,10 +7672,6 @@
       '  </span>',
       '  <b class="mw-nm-title">新上架监控</b>',
       '  <span class="mw-nm-light mw-nm-led" role="status" aria-label="监控状态：未开启"></span>',
-      '  <button type="button" class="mw-nm-snd" data-act="sound" title="通知提示音：开（点击静音）" aria-label="通知提示音已开启（点击静音）" aria-pressed="true">',
-      '    <svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true"><path d="M2 5.8h2.4L7.6 3v10L4.4 10.2H2z" fill="currentColor"/><path class="mw-nm-snd-wave" d="M9.7 5.4c.8.8.8 4.4 0 5.2M11.5 3.8c1.9 1.9 1.9 6.5 0 8.4" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/><path class="mw-nm-snd-slash" d="M2.6 2.6l10.8 10.8" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>',
-      '  </button>',
-      '  <span class="mw-nm-sub">30s</span>',
       '</div>',
       '<div class="mw-nm-body">',
       '  <div class="mw-nm-msg" data-el="msg" hidden></div>',
@@ -7732,33 +7683,22 @@
       '</div>',
       '<div class="mw-nm-btns">',
       '  <button type="button" class="mw-nm-btn primary mw-nm-icobtn" data-act="toggle" title="开启监控：开始定时刷新并通知新上架" aria-label="开启监控">' + icoSvg('play') + '<span class="mw-nm-sr">开启监控</span></button>',
-      '  <button type="button" class="mw-nm-btn mw-nm-icobtn" data-act="check" title="立即检查：马上查一轮当前监控的物品" aria-label="立即检查" hidden>' + icoSvg('refresh') + '<span class="mw-nm-sr">立即检查</span></button>',
       '  <button type="button" class="mw-nm-btn mw-nm-icobtn" data-act="openStats" data-el="statsBtn" title="查看已买到记录与成本统计" aria-label="成本统计">' + icoSvg('chart') + '<span class="mw-nm-sr">成本统计</span></button>',
-      '  <button type="button" class="mw-nm-btn mw-nm-icobtn mw-nm-setbtn" data-act="settings" title="打开设置：运行状态、检查间隔、监控的标签页与逐物品条件" aria-label="设置" aria-expanded="false">' + icoSvg('gear') + '<span class="mw-nm-sr">设置</span></button>',
+      '  <button type="button" class="mw-nm-btn mw-nm-icobtn" data-act="popout" data-el="popoutBtn" title="新窗口展示：把面板弹到单独的浏览器窗口，可拖到另一个屏幕常驻查看" aria-label="新窗口展示">' + icoSvg('popout') + '<span class="mw-nm-sr">新窗口展示</span></button>',
+      '  <button type="button" class="mw-nm-btn mw-nm-icobtn mw-nm-watchbtn" data-act="watch" title="监控的商品：添加商品、设置逐物品条件" aria-label="监控的商品" aria-expanded="false">' + icoSvg('box') + '<span class="mw-nm-sr">监控的商品</span></button>',
+      '  <button type="button" class="mw-nm-btn mw-nm-icobtn mw-nm-setbtn" data-act="settings" title="打开设置：检查频率、外观与提醒" aria-label="设置" aria-expanded="false">' + icoSvg('gear') + '<span class="mw-nm-sr">设置</span></button>',
       '</div>',
       '<div class="mw-nm-set" data-el="setPage" hidden>',
-      '  <div class="mw-nm-set-head"><b>设置</b><em>改好后点「保存」收起设置</em><button type="button" class="mw-nm-set-x" data-act="saveSettings" title="保存并收起设置（Esc）" aria-label="保存并关闭设置">' + icoSvg('x', 12) + '<span class="mw-nm-sr">保存并关闭设置</span></button></div>',
+      '  <div class="mw-nm-set-head"><b>设置</b><em>改好后点「保存」；点 × 或按 Esc 收起设置</em><button type="button" class="mw-nm-set-x" data-act="closeSettings" title="关闭设置（Esc）" aria-label="关闭设置">' + icoSvg('x', 12) + '<span class="mw-nm-sr">关闭设置</span></button></div>',
       '  <div class="mw-nm-set-scroll">',
       '    <div class="mw-nm-set-grid">',
       '      <div class="mw-nm-set-left">',
-      '        <section class="mw-nm-set-card">',
-      '          <div class="mw-nm-set-tt">运行状态</div>',
-      '          <div class="mw-nm-grid">',
-      '            <span>状态</span><b data-el="state">未开启</b>',
-      '            <span>当前在售</span><b data-el="count">—</b>',
-      '            <span>新上架累计</span><b data-el="found">0 条</b>',
-      '            <span>上次检查</span><b data-el="last">—</b>',
-      '            <span>下次检查</span><b data-el="next">—</b>',
-      '            <span>检查间隔</span><b data-el="intSum">30 秒</b>',
-      '            <span>监控物品</span><b data-el="items">—</b>',
-      '          </div>',
-      '          <div class="mw-nm-set-tip" data-el="cloudTip"></div>',
-      '        </section>',
       '        <section class="mw-nm-set-card">',
       '          <div class="mw-nm-set-tt">检查频率</div>',
       '          <div class="mw-nm-set-row"><span>检查间隔</span><b class="mw-nm-int" data-el="intWrap"><span class="mw-nm-stepper"><button type="button" class="mw-nm-step-btn" data-act="step" data-target="interval" data-delta="-5" title="减少 5 秒" aria-label="检查间隔减少 5 秒">−</button><input type="number" data-el="interval" min="5" max="3600" step="1" value="30" inputmode="numeric" aria-label="检查间隔（秒）"><button type="button" class="mw-nm-step-btn" data-act="step" data-target="interval" data-delta="5" title="增加 5 秒" aria-label="检查间隔增加 5 秒">+</button></span><i>秒</i></b></div>',
       '          <div class="mw-nm-set-tip">检查间隔可用 − / ＋ 按钮按 5 秒步进，也可直接输入后回车。</div>',
       '        </section>',
+      '        <div class="mw-nm-set-tip mw-nm-cloudtip" data-el="cloudTip"></div>',
       '      </div>',
       '      <div class="mw-nm-set-right">',
       '        <section class="mw-nm-set-card mw-nm-appearcard">',
@@ -7770,15 +7710,23 @@
       '          <div class="mw-nm-set-tt">提醒</div>',
       '          <div class="mw-nm-set-row"><div class="mw-nm-lab"><b>提示音</b><span>发现新上架时响三遍叮咚，未处理每 6 秒重复</span></div><button type="button" class="mw-nm-switch" role="switch" aria-checked="true" data-el="soundSwitch" data-act="soundSwitch" title="通知提示音：开（点击静音）" aria-label="通知提示音"></button></div>',
       '        </section>',
-      '        <section class="mw-nm-set-card">',
-      '          <div class="mw-nm-tabs-head"><span data-el="tabsHead">监控的商品</span><span class="mw-nm-tabs-act"><button type="button" data-act="addWatch" title="添加监控商品：从当前打开的物品标签页里选择" aria-label="添加监控商品">' + icoSvg('plus', 12) + '<span class="mw-nm-sr">添加监控商品</span></button></span></div>',
-      '          <div class="mw-nm-tabs" data-el="tabs"></div>',
-      '          <div class="mw-nm-set-tip">这里只显示已加入监控的商品；关闭页面的商品标签页不会移出监控（标记「已关闭」，仍继续监控），点行尾 × 才移出。点每行铅笔按钮展开 / 收起价≤ / 量≥ / 升≥ / 攻≥ 条件输入，只对该物品生效（四个条件留空或填「不限」= 不限制）。</div>',
-      '        </section>',
       '      </div>',
       '    </div>',
       '  </div>',
-      '  <div class="mw-nm-set-foot"><span class="mw-nm-set-hint">修改会实时生效并自动保存</span><button type="button" class="mw-nm-btn primary mw-nm-icobtn" data-act="saveSettings" title="保存并收起设置（Esc）" aria-label="保存">' + icoSvg('save') + '<span class="mw-nm-sr">保存</span></button></div>',
+      '  <div class="mw-nm-set-foot"><span class="mw-nm-set-hint" data-el="setHint">修改会实时生效并自动保存</span><button type="button" class="mw-nm-btn primary mw-nm-icobtn" data-act="saveSettings" title="保存设置（不收起设置页）" aria-label="保存">' + icoSvg('save') + '<span class="mw-nm-sr">保存</span></button></div>',
+      '</div>',
+      '<div class="mw-nm-set mw-nm-watchset" data-el="watchPage" hidden>',
+      '  <div class="mw-nm-set-head"><b>监控的商品</b><em>添加商品、设置每个物品的价≤ / 量≥ / 升≥ / 攻≥ 条件</em><button type="button" class="mw-nm-set-x mw-nm-watchx" data-act="closeWatch" title="关闭（Esc）" aria-label="关闭监控的商品">' + icoSvg('x', 12) + '<span class="mw-nm-sr">关闭</span></button></div>',
+      '  <div class="mw-nm-set-scroll">',
+      '    <div class="mw-nm-watchwrap">',
+      '      <section class="mw-nm-set-card">',
+      '        <div class="mw-nm-tabs-head"><span data-el="tabsHead">监控的商品</span><span class="mw-nm-tabs-act"><button type="button" data-act="addWatch" title="添加监控商品：从当前打开的物品标签页里选择" aria-label="添加监控商品">' + icoSvg('plus', 12) + '<span class="mw-nm-sr">添加监控商品</span></button></span></div>',
+      '        <div class="mw-nm-tabs" data-el="tabs"></div>',
+      '        <div class="mw-nm-set-tip">这里只显示已加入监控的商品；关闭页面的商品标签页不会移出监控（标记「已关闭」，仍继续监控），点行尾 × 才移出。点每行铅笔按钮展开 / 收起价≤ / 量≥ / 升≥ / 攻≥ 条件输入，只对该物品生效（四个条件留空或填「不限」= 不限制）。</div>',
+      '      </section>',
+      '    </div>',
+      '  </div>',
+      '  <div class="mw-nm-set-foot"><span class="mw-nm-set-hint">修改会实时生效并自动保存</span><button type="button" class="mw-nm-btn primary mw-nm-icobtn" data-act="closeWatch" title="完成（返回主面板）" aria-label="完成">' + icoSvg('check') + '<span class="mw-nm-sr">完成</span></button></div>',
       '</div>',
       '<div class="mw-nm-set mw-nm-addset" data-el="addPage" role="dialog" aria-label="添加监控商品" hidden>',
       '  <div class="mw-nm-set-head"><b>添加监控商品</b><em>从当前打开的物品标签页里选择；已在监控的不会出现</em><button type="button" class="mw-nm-set-x" data-act="closeAdd" title="关闭（Esc）" aria-label="关闭添加监控商品">' + icoSvg('x', 12) + '<span class="mw-nm-sr">关闭</span></button></div>',
@@ -7823,8 +7771,6 @@
         return;
       }
       if (act === 'toggle') { if (state.enabled) disable(); else enable(); }
-      else if (act === 'check') { if (state.enabled) tick({ manual: true }); }
-      else if (act === 'sound') { setSound(!state.soundOn, true); }
       else if (act === 'soundSwitch') { setSound(!state.soundOn, true); }
       else if (act === 'close') { if (isPopout()) closePopout(); else closePanel(); }
       else if (act === 'min') { setMinimized(true); }
@@ -7846,18 +7792,19 @@
       }
       else if (act === 'openHistory') { openHistoryPop(); }
       else if (act === 'openStats') { openStatsPop(); }
-      else if (act === 'markBuy' || act === 'markMiss' || act === 'markEdit' || act === 'markCancel' || act === 'markUndo' || act === 'markSave') {
+      else if (act === 'popout') { openPopout(); }
+      else if (act === 'markBuy' || act === 'markEdit' || act === 'markCancel' || act === 'markUndo' || act === 'markSave') {
         handlePurchaseAction(act, b);
       }
       else if (act === 'clearLocs') { clearAlerts(); }
+      else if (act === 'watch') { setWatchOpen(true); }
+      else if (act === 'closeWatch') { closeWatch(); }
       else if (act === 'settings') { setSettingsOpen(true); }
       else if (act === 'saveSettings') { saveSettings(); }
+      else if (act === 'closeSettings') { closeSettings(); }
     });
     el.addEventListener('keydown', function (ev) {
       const t = ev.target;
-      if (ev.key === 'Escape' && state.addOpen) { ev.preventDefault(); setAddOpen(false); return; }
-      if (ev.key === 'Escape' && state.settingsOpen && state.tabEditIds.size) { ev.preventDefault(); state.tabEditIds.clear(); syncTabEditUI(); return; }
-      if (ev.key === 'Escape' && state.settingsOpen) { ev.preventDefault(); saveSettings(); return; }
       if (ev.key === 'Enter' && t && t.getAttribute) {
         const k = t.getAttribute('data-el');
         if (k === 'interval') { ev.preventDefault(); t.blur(); }
@@ -7933,7 +7880,7 @@
       w = window.open('', POP_WIN_NAME, 'popup=1,width=' + pw + ',height=' + ph + ',left=' + left + ',top=' + top);
     } catch (e) { w = null; }
     if (!w) {
-      setMsg('浏览器拦截了独立窗口：请允许本站弹出窗口后，再点「独立窗口」。');
+      setMsg('浏览器拦截了新窗口展示：请允许本站弹出窗口后，再点「新窗口展示」。');
       updateUI();
       return false;
     }
@@ -7964,10 +7911,12 @@
       w.addEventListener('resize', onPopWinResize);
       doc.addEventListener('pointerdown', onUiPointerDown, true);
       doc.addEventListener('keydown', onUiKeyDown, true);
+      doc.addEventListener('keydown', function (ev) { handleEscapeKey(ev, doc); }, true);
       applyTheme();
       applyGeom();
       syncZoomUI();
       if (state.settingsOpen) setSettingsOpen(true);
+      if (state.watchOpen) setWatchOpen(true);
       updateUI();
       try { w.focus(); } catch (e) { /* ignore */ }
     } catch (e) {
@@ -7975,7 +7924,7 @@
       try { w.close(); } catch (e2) { /* ignore */ }
       panel = null; fab = null;
       try { mountUI(); } catch (e2) { /* ignore */ }
-      setMsg('打开独立窗口失败：' + ((e && e.message) ? e.message : String(e)));
+      setMsg('打开新窗口失败：' + ((e && e.message) ? e.message : String(e)));
       updateUI();
       return false;
     }
@@ -7984,6 +7933,19 @@
 
   function onUiPointerDown() { stopRingRepeat(); if (state.soundOn) ensureAudio(); }
   function onUiKeyDown() { stopRingRepeat(); if (state.soundOn) ensureAudio(); }
+
+  // Esc 逐层关闭面板内页面：添加弹层 → 条件编辑态 → 监控的商品页 → 设置页。
+  // 挂在 document 上（不依赖焦点是否在面板内），面板重渲染后依然有效。
+  function handleEscapeKey(ev, doc) {
+    if (ev.key !== 'Escape' || ev.defaultPrevented) return false;
+    if (!panel || panel.ownerDocument !== doc) return false;
+    if (locPopEl && locPopEl.isConnected && locPopEl.ownerDocument === doc) return false;
+    if (state.addOpen) { ev.preventDefault(); ev.stopPropagation(); setAddOpen(false); return true; }
+    if ((state.settingsOpen || state.watchOpen) && state.tabEditIds.size) { ev.preventDefault(); ev.stopPropagation(); state.tabEditIds.clear(); syncTabEditUI(); return true; }
+    if (state.watchOpen) { ev.preventDefault(); ev.stopPropagation(); closeWatch(); return true; }
+    if (state.settingsOpen) { ev.preventDefault(); ev.stopPropagation(); closeSettings(); return true; }
+    return false;
+  }
   function onUiWindowFocus() { stopRingRepeat(); }
   function onPopWinResize() { if (isPopout()) applyPanelCols(); }
 
@@ -8031,6 +7993,7 @@
     applyTheme();
     syncZoomUI();
     if (state.settingsOpen) setSettingsOpen(true);
+    if (state.watchOpen) setWatchOpen(true);
 
     // 面板挂载后，“收起”用的小胶囊按钮
     const oldFab = document.getElementById('mw-nm-fab');
@@ -8143,6 +8106,7 @@
     // 浏览器要求先有用户交互才允许播放声音：任意点按/按键后解锁 AudioContext，同时停止重复响铃
     document.addEventListener('pointerdown', onUiPointerDown, true);
     document.addEventListener('keydown', onUiKeyDown, true);
+    document.addEventListener('keydown', function (ev) { handleEscapeKey(ev, document); }, true);
     window.addEventListener('focus', onUiWindowFocus);
     // 主页面刷新 / 关闭 / 跳走时，把独立窗口一起关掉（避免留下一个失去主页面脚本的旧弹窗）
     window.addEventListener('pagehide', function () {
@@ -8156,7 +8120,7 @@
     window.addEventListener('pageshow', function () { pageUnloading = false; });
     // 恢复推送历史（被通知过的新上架位置）
     loadHistory();
-    // 恢复买入标记与成本记录（买到 / 没买到、实际买入价与数量）
+    // 恢复成本记录（只有勾选「已买到」的条目、实际买入价与数量）
     loadPurchases();
     // 加载面板（默认收起成右下角「新上架监控」按钮，点击才展开；不自动开启监控，只有上次开着监控时才会自动恢复）
     loadPanel();
@@ -8229,7 +8193,6 @@
           if (osig !== state.openTabsSig) { state.openTabsSig = osig; updateUI(); }
         } catch (e) { /* ignore */ }
       }
-      if (state.enabled && !state.busy) updateNextLabel();
       try { updateBuyPriceUI(); } catch (e) { /* ignore */ }
       scheduleHotAtkBar();
     }, 1000);
@@ -8308,8 +8271,11 @@
     openPopout: openPopout,
     closePopout: closePopout,
     popout: function () { return isPopout(); },
+    openWatch: function () { return setWatchOpen(true); },
+    closeWatch: closeWatch,
+    watchOpen: function () { return !!state.watchOpen; },
     openSettings: function () { return setSettingsOpen(true); },
-    closeSettings: saveSettings,
+    closeSettings: closeSettings,
     saveSettings: saveSettings,
     settingsOpen: function () { return !!state.settingsOpen; },
     toggleZoom: toggleZoom,
@@ -8360,11 +8326,6 @@
     getPurchase: function (uid) { const p = getPurchase(uid); return p ? Object.assign({}, p) : null; },
     markBought: function (ref, opts) {
       const p = markBought(ref, opts);
-      if (p) refreshPurchaseUI();
-      return p ? Object.assign({}, p) : null;
-    },
-    markMissed: function (ref) {
-      const p = markMissed(ref);
       if (p) refreshPurchaseUI();
       return p ? Object.assign({}, p) : null;
     },
