@@ -1,14 +1,16 @@
 // ==UserScript==
 // @name         mesos.watch 新上架监控（30秒刷新 + 多物品 + 浏览器通知）
 // @namespace    https://mesos.watch/
-// @version      3.49.0
+// @version      3.50.0
 // @updateURL    https://raw.githubusercontent.com/refanbanzhang/mesos-userscript/main/mesos-new-listing-monitor.user.js
 // @downloadURL  https://raw.githubusercontent.com/refanbanzhang/mesos-userscript/main/mesos-new-listing-monitor.user.js
 // @description  打开页面后右下角默认只显示「新上架监控」小按钮，点击才展开面板（默认不开启监控，展开后点「开启监控」开始）；面板可拖动标题栏移动、拖动右下角调整大小并自动记住位置和大小。定时刷新在售列表保持“出现”最新在前；在设置页「添加」弹窗里从当前打开的物品标签页选择要监控的商品（已加入的不重复出现，打开新标签页不会自动加入）；每个物品独立设置价格上限（留空 = 不限）、数量下限、装备可升级次数下限和攻击力下限（只通知单价低于该物品上限、数量不少于下限、剩余可升级次数与攻击力均不少于要求的新上架）；发现新上架时发送浏览器通知（通知正文带物品名、可升级次数与攻击力），点击通知或面板里的「新上架位置」可看原站房间小地图和红点定位，并有「推送历史」查看所有被推送过的新上架位置图；检查间隔可自定义。
 // @match        https://mesos.watch/*
 // @match        https://*.mesos.watch/*
 // @run-at       document-idle
-// @grant        none
+// @grant        GM_xmlhttpRequest
+// @connect      api.github.com
+// @connect      gist.githubusercontent.com
 // @noframes
 // ==/UserScript==
 
@@ -25,7 +27,7 @@
   window.__mwNewMonitorLoaded = true;
   // 运行标记：在控制台输入 document.documentElement.dataset.mwNm 可确认脚本是否真的执行了
   try { document.documentElement.setAttribute('data-mw-nm', '1'); } catch (e) { /* ignore */ }
-  const VERSION = '3.49.0';
+  const VERSION = '3.50.0';
 
   // ======================= 配置 =======================
   const CFG = {
@@ -64,21 +66,12 @@
   const LS_GEOM = 'mw-nm-geom-v3';      // 面板位置和大小 { left, top, width, height }（v3：三栏工作台默认宽度 960）
   const LS_GEOM_OLD = 'mw-nm-geom-v2';  // 上一版几何记录（v2：两栏默认 800，升级时迁移一次）
   const LS_GEOM_V1 = 'mw-nm-geom-v1';   // 更早的单栏默认记录（升级时迁移一次）
-  const LS_THEME = 'mw-nm-theme-v1';   // 面板配色（#rrggbb；默认系统蓝 #007aff）
   const LS_APPEAR = 'mw-nm-appearance-v1'; // 面板外观：light（浅色，默认）/ dark（深色）/ auto（跟随系统）
   const LS_HISTORY = 'mw-nm-history-v1'; // 推送历史：被通知过的所有新上架（含房间/坐标），刷新后仍在
   const LS_PURCH = 'mw-nm-purchases-v1'; // 买入标记与成本记录：每条新上架「买到 / 没买到」及实际买入价、数量
   const LS_SOUND = 'mw-nm-sound-v1';   // 通知提示音开关（'0' = 静音；默认开启）
   const DEFAULT_THEME = '#007aff';
   const DEFAULT_APPEAR = 'light';
-  const THEME_PRESETS = [
-    { key: 'blue', name: '系统蓝（默认）', color: '#007aff' },
-    { key: 'amber', name: '琥珀金', color: '#ffc65c' },
-    { key: 'green', name: '翠绿', color: '#34d399' },
-    { key: 'pink', name: '玫红', color: '#f472b6' },
-    { key: 'violet', name: '紫罗兰', color: '#a78bfa' },
-    { key: 'orange', name: '亮橙', color: '#fb923c' },
-  ];
 
   // ======================= 状态 =======================
   const state = {
@@ -88,7 +81,6 @@
     closed: false,               // 点红点关闭面板（本次页面内隐藏，不持久化；刷新页面恢复）
     zoomed: false,               // 点绿点最大化铺满视口（不持久化；再点还原）
     settingsOpen: false,         // 设置页是否展开（默认隐藏，点「设置」打开，点「保存」收起；不持久化）
-    syncOpen: false,             // 「成交价历史与 Gist 同步」独立配置页是否展开（底部云同步按钮打开；不持久化）
     addOpen: false,              // 设置页「添加监控商品」弹层是否展开（不持久化）
     loaded: false,               // 面板是否已加载（脚本启动时自动加载为收起状态）
     tabSel: new Map(),           // Map<itemId, boolean>：旧版勾选状态（仅作为云端配置兼容字段维护，不再参与监控判断）
@@ -122,7 +114,6 @@
   let fab = null;          // 页面右下角的收起小胶囊
   let panelGeom = null;    // 用户拖动/缩放后的面板位置和大小 { left, top, width, height }；null = 默认右下角
   let zoomRestore = null;  // 最大化前记住的 panelGeom（可能为 null = 默认右下角），还原时用
-  let themeColor = DEFAULT_THEME; // 当前面板主色（#rrggbb）
   let appearancePref = DEFAULT_APPEAR; // 面板外观偏好：light / dark / auto
   let reducedTransparency = false; // 系统「减少透明度」：命中时面板改用近不透明的实色材质并去掉 backdrop-filter
   let increasedContrast = false;   // 系统「增强对比度」：命中时加深发丝描边和次级文字
@@ -225,8 +216,6 @@
 
   // 统一图标按钮：内联 SVG 图标 + 视觉隐藏的文字标签（.mw-nm-sr，读屏/测试仍能读到文字），hover 由 title 显示说明
   const UI_ICONS = {
-    palette: '<path d="M8 2.2a5.8 5.8 0 1 0 0 11.6c.9 0 1.5-.6 1.5-1.3 0-.4-.2-.8-.4-1-.3-.3-.4-.6-.4-1 0-.7.6-1.2 1.3-1.2h1.3c1 0 1.7-.8 1.7-1.7C13 4.2 10.8 2.2 8 2.2Z"/><circle cx="5.3" cy="7.1" r=".75" fill="currentColor" stroke="none"/><circle cx="6.9" cy="4.9" r=".75" fill="currentColor" stroke="none"/><circle cx="9.6" cy="5.1" r=".75" fill="currentColor" stroke="none"/>',
-    reset: '<path d="M3.2 8a4.8 4.8 0 1 0 1.5-3.5"/><path d="M3 2.8v2.6h2.6"/>',
     history: '<path d="M3 8a5 5 0 1 0 1.5-3.6"/><path d="M3 2.9v2.6h2.6"/><path d="M8 5.2V8l1.9 1.1"/>',
     trash: '<path d="M3 4.5h10"/><path d="M6.2 4.5V3.2h3.6v1.3"/><path d="M4.3 4.5l.6 7.2h6.2l.6-7.2"/><path d="M6.8 7v2.7M9.2 7v2.7"/>',
     play: '<path d="M5 3.2v9.6l7.2-4.8z" fill="currentColor" stroke="none"/>',
@@ -2019,16 +2008,15 @@
   // 存储：IndexedDB（库 mw-nm-prices / 表 buckets，按 物品+桶起点 存 {ts,res,n,un,p{},u{}}），
   //   IndexedDB 不可用时退回 localStorage（mw-nm-pricehist-v1）。
   //   15 分钟桶保留 14 天，更早自动并成日桶（res=86400000）保留 120 天。
-  // 同步（可选）：GitHub 私有 Gist（文件 mw-prices.json）：拉取 → 同桶同价位取较大值合并 → 回写。
-  //   Token / Gist ID 存 localStorage（mw-nm-gist-v1），在设置页填写；每 15 分钟自动同步一次。
+  // 成交价历史只在本地归档（不同步云端）；mw-nm-gist-v1 现在只用于监控配置与成本统计的云端同步。
   const PH_DB = 'mw-nm-prices';
   const PH_STORE = 'buckets';
   const PH_LS = 'mw-nm-pricehist-v1';
   const PH_META_LS = 'mw-nm-pricehist-meta-v1';
-  const PH_GIST_LS = 'mw-nm-gist-v1';
-  const PH_GIST_OFF_LS = 'mw-nm-gist-off-v1';   // 本机手动「断开」标记：'1' 时不使用下面写死的默认 Gist 凭据
+  const PH_GIST_LS = 'mw-nm-gist-v1';           // 监控配置 + 成本统计云同步凭据（GitHub 私有 Gist）
+  const PH_GIST_OFF_LS = 'mw-nm-gist-off-v1';   // 本机「断开」标记：'1' 时不使用下面写死的默认 Gist 凭据
   // 写死的默认私有 Gist 凭据（只在 mesos.watch 站点生效）：新电脑/新浏览器装好脚本即自动连接同一 Gist，
-  // 不用再手填 Token / Gist ID；手动点「断开」后本机不再自动使用（清除该站点 localStorage 才会恢复）。
+  // 全程无界面、无感知：监控配置与成本统计自动上传/拉取（脚本自带 GM_xmlhttpRequest 直连，无需装别的脚本）。
   const DEFAULT_GIST_CFG = {
     token: String.fromCharCode(103,104,111,95,85,53,76,120,104,113,99,54,111,78,102,57,100,56,100,86,84,75,105,50,112,89,74,98,117,110,109,48,85,79,51,73,87,105,116,89), // 字符码存放，避免公开油猴仓库的 secret scanning 拦截推送
     gistId: 'dd57b671cfd7158b9c253fc0cf13f8c5',
@@ -2040,14 +2028,12 @@
   const CFG_META_LS = 'mw-nm-cfgsync-v1';       // 监控配置同步元信息 { updatedAt, dirty, lastSyncAt, lastResult, lastError }
   const CFG_SYNC_DEBOUNCE_MS = 2500;            // 本地配置修改后防抖上传
   const CFG_SYNC_POLL_MS = 5 * 60 * 1000;       // 每 5 分钟检查一次云端配置更新
-  const PH_CONSOLE_URL = 'https://refanbanzhang.github.io/mesos-userscript/console/'; // 成交价图表控制台（GitHub Pages，纯静态只读）
   const PH_BUCKET_MS = 15 * 60 * 1000;   // 15 分钟桶
   const PH_DAY_MS = 86400000;            // 日桶（更早的 15 分钟桶自动合并）
   const PH_KEEP_15M_DAYS = 14;           // 15 分钟桶保留天数
   const PH_KEEP_DAYS = 120;              // 日桶保留天数
   const PH_MAX_NEW = 60;                 // 单次头部对齐最多接受多少条新成交
   const PH_COLLECT_MIN_MS = 2000;        // 同一物品两次采集的最小间隔
-  const PH_SYNC_MS = 15 * 60 * 1000;     // 自动同步间隔（15 分钟）
   const PH_API_DAYS = 30;                // 站点成交接口窗口（/item/{id}/sales?days=30）
   const PH_FAST_TTS = 60;                // 卖出耗时 ≤ 60 秒视为秒售（接口 tts；DOM 回退里是「数量未知」）
   const PH_API_LOAD_MIN_MS = 20 * 60 * 1000; // 同一物品主动调成交接口的最小间隔（低频）
@@ -2070,7 +2056,6 @@
   let phSaveTimer = 0;
   let phPendingSaves = new Map(); // key 'itemId|ts' → 记录（防抖后批量写）
   let phTickBusy = false;
-  let phSyncBusy = false;
   let gistCfgCache = null;
   // 站点成交接口（LIVE.sales）：低频、串行，不并发请求
   let phApiBusy = false;                 // 全局同一时间最多 1 个成交接口请求在途
@@ -2251,7 +2236,7 @@
       phSaveTimer = 0;
       const puts = Array.from(phPendingSaves.values());
       phPendingSaves.clear();
-      phSaveRecords(puts, []).then(function () { phRenderGistUI(); }, function () { /* ignore */ });
+      phSaveRecords(puts, []).then(function () { /* ignore */ }, function () { /* ignore */ });
     }, 800);
   }
   async function phFlushSaves() {
@@ -2701,7 +2686,6 @@
     if (!phLoaded || phTickBusy) return;
     phTickBusy = true;
     collectSaleHistory(false).then(function (res) {
-      if (res && res.added) phRenderGistUI();
     }).catch(function () { /* ignore */ }).then(function () { phTickBusy = false; });
   }
 
@@ -2759,7 +2743,6 @@
     if (r.changed) await phSaveRecords(r.puts, []);
     const rep = phRepairData();
     if (rep.changed) await phSaveRecords(rep.puts, rep.dels);
-    phRenderGistUI();
     return r;
   }
   async function phClearHistory(itemId) {
@@ -2784,7 +2767,6 @@
     } catch (e) { /* ignore */ }
     if (dels.length) await phSaveRecords([], dels);
     if (!phUseIdb) { try { if (phData.size) phLsSaveAll(); else localStorage.removeItem(PH_LS); } catch (e) { /* ignore */ } }
-    phRenderGistUI();
     return { cleared: ids.length, buckets: dels.length };
   }
 
@@ -2851,67 +2833,40 @@
     try { localStorage.setItem(PH_GIST_LS, JSON.stringify(cur)); } catch (e) { /* ignore */ }
     return cur;
   }
-  function phNormGistId(raw) {
-    const s = String(raw == null ? '' : raw).trim();
-    if (!s) return '';
-    const m = /([0-9a-f]{20,40})/i.exec(s);
-    return m ? m[1] : s;
+  // ---- GitHub 请求通道 ----
+  // 脚本自带 @grant GM_xmlhttpRequest（绕过站点 CSP 的 connect-src 限制，装脚本即可云同步）；
+  // 热更新注入的页面上下文里没有 GM 函数时回退 fetch（测试夹具 / 站点将来放开 CSP 时直接可用）。
+  function gmXhr() {
+    try { if (typeof GM_xmlhttpRequest === 'function') return GM_xmlhttpRequest; } catch (e) { /* ignore */ }
+    try { if (typeof GM === 'object' && GM && typeof GM.xmlHttpRequest === 'function') return GM.xmlHttpRequest; } catch (e) { /* ignore */ }
+    return null;
   }
 
-  // ---- GitHub 请求通道（站点 CSP 的 connect-src 不含 api.github.com，页面上下文直接 fetch 会被拦截）----
-  // 装了「成交价 Gist 同步助手」油猴脚本时，通过 DOM 邮箱把受限请求交给它的 GM_xmlhttpRequest；
-  // 没装助手时回退 fetch（测试夹具 / 站点将来放开 CSP 时直接可用）。
-  const PH_GM_MARK = 'data-mw-gm-helper';
-  let phGmSeq = 0;
-
-  function phGistHelperReady() {
-    try { return !!(document.documentElement && document.documentElement.hasAttribute(PH_GM_MARK)); } catch (e) { return false; }
-  }
-
-  function phGmRpc(method, url, headers, bodyText, timeoutMs) {
+  function gmFetch(method, url, headers, bodyText) {
     return new Promise(function (resolve, reject) {
       let done = false;
-      const id = Date.now().toString(36) + '-' + (++phGmSeq).toString(36) + '-' + Math.random().toString(36).slice(2, 8);
-      let reqEl = null, timer = 0, poll = 0;
-      function finish(fn, val) {
-        if (done) return;
-        done = true;
-        clearTimeout(timer);
-        clearInterval(poll);
-        try { if (reqEl && reqEl.parentNode) reqEl.parentNode.removeChild(reqEl); } catch (e) { /* ignore */ }
-        try {
-          const r = document.querySelector('script[data-mw-gm-res="' + id + '"]');
-          if (r && r.parentNode) r.parentNode.removeChild(r);
-        } catch (e) { /* ignore */ }
-        fn(val);
-      }
+      const finish = function (fn, val) { if (done) return; done = true; try { fn(val); } catch (e2) { /* ignore */ } };
       try {
-        reqEl = document.createElement('script');
-        reqEl.type = 'application/json';
-        reqEl.setAttribute('data-mw-gm-req', id);
-        reqEl.textContent = JSON.stringify({ method: method, url: url, headers: headers || {}, body: bodyText == null ? null : String(bodyText) });
-        (document.documentElement || document.head).appendChild(reqEl);
+        gmXhr()({
+          method: method,
+          url: url,
+          headers: headers || {},
+          data: bodyText == null ? undefined : String(bodyText),
+          timeout: 45000,
+          onload: function (r) { finish(resolve, { status: Number(r && r.status) || 0, text: String((r && r.responseText) || '') }); },
+          onerror: function () { finish(reject, new Error('GM network error')); },
+          ontimeout: function () { finish(reject, new Error('GM timeout')); },
+        });
       } catch (e) {
-        return finish(reject, new Error('enqueue: ' + ((e && e.message) || String(e))));
+        finish(reject, e);
       }
-      timer = setTimeout(function () { finish(reject, new Error('timeout')); }, timeoutMs || 45000);
-      poll = setInterval(function () {
-        let resEl = null;
-        try { resEl = document.querySelector('script[data-mw-gm-res="' + id + '"]'); } catch (e) { /* ignore */ }
-        if (!resEl) return;
-        let msg = null;
-        try { msg = JSON.parse(resEl.textContent || 'null'); } catch (e) { msg = null; }
-        if (!msg) return finish(reject, new Error('bad-response'));
-        if (!msg.status) return finish(reject, new Error(msg.error || 'network-error'));
-        finish(resolve, { status: Number(msg.status) || 0, text: String(msg.text == null ? '' : msg.text) });
-      }, 40);
     });
   }
 
   async function phHttpGist(method, url, headers, bodyText) {
-    if (phGistHelperReady()) {
+    if (gmXhr()) {
       try {
-        return await phGmRpc(method, url, headers, bodyText);
+        return await gmFetch(method, url, headers, bodyText);
       } catch (e) {
         throw new Error('网络错误：' + ((e && e.message) || String(e)));
       }
@@ -2950,29 +2905,6 @@
     try { return text ? JSON.parse(text) : {}; } catch (e) { return {}; }
   }
 
-  async function phGistCreate() {
-    await phInit();
-    await phFlushSaves();
-    const cfg = getGistCfg();
-    if (!cfg.token) throw new Error('未填写 GitHub Token');
-    const content = JSON.stringify(phSerialize());
-    const cfgTs = cfgDocTimestamp();
-    const body = {
-      description: 'mesos.watch 成交价历史、监控配置与成本统计（新上架监控脚本自动同步，请勿手动改）',
-      public: false,
-      files: {},
-    };
-    body.files[PH_GIST_FILE] = { content: content };
-    body.files[CFG_GIST_FILE] = { content: JSON.stringify(cfgSerializeDoc(cfgTs)) };
-    body.files[PURCH_GIST_FILE] = { content: JSON.stringify(purchSerializeDoc(purchLocalCore())) };
-    const j = await phGistFetch('POST', '/gists', body);
-    if (!j || !j.id) throw new Error('创建 Gist 失败：返回里没有 id');
-    saveGistCfg({ gistId: String(j.id), lastSyncAt: Date.now(), lastResult: 'ok', lastError: '' });
-    saveCfgSyncMeta({ updatedAt: cfgTs, dirty: false, lastSyncAt: Date.now(), lastResult: 'ok', lastError: '' });
-    phFillGistInputs();
-    return { ok: true, gistId: String(j.id), url: j.html_url || ('https://gist.github.com/' + j.id), bytes: content.length };
-  }
-
   // 从 Gist API 返回的 files 里读某个文件；被截断（文件过大）时自动走 raw_url 取全文
   async function phGistReadFile(j, fileName) {
     const cfg = getGistCfg();
@@ -2988,108 +2920,8 @@
     return content;
   }
 
-  async function phGistPull() {
-    const cfg = getGistCfg();
-    if (!cfg.gistId) throw new Error('还没有 Gist（先点「新建 Gist」或填入已有 Gist ID）');
-    const j = await phGistFetch('GET', '/gists/' + encodeURIComponent(cfg.gistId));
-    const pricesContent = await phGistReadFile(j, PH_GIST_FILE);
-    let data = null;
-    if (pricesContent != null) {
-      try { data = JSON.parse(pricesContent); } catch (e) { throw new Error('Gist 内容不是有效的 JSON'); }
-    }
-    // 监控配置文件损坏/不存在都不影响成交价同步（按“云端还没有配置”处理）
-    let config = null;
-    try {
-      const cfgContent = await phGistReadFile(j, CFG_GIST_FILE);
-      if (cfgContent != null) config = JSON.parse(cfgContent);
-    } catch (e) { config = null; }
-    // 成本统计文件不存在/损坏都不影响成交价同步
-    let purchases = null;
-    try {
-      const purchContent = await phGistReadFile(j, PURCH_GIST_FILE);
-      if (purchContent != null) purchases = JSON.parse(purchContent);
-    } catch (e) { purchases = null; }
-    if (pricesContent == null) return { ok: true, empty: true, data: null, config: config, purchases: purchases, updatedAt: j.updated_at || '' };
-    return { ok: true, data: data, config: config, purchases: purchases, updatedAt: j.updated_at || '' };
-  }
-
-  async function phGistSync() {
-    await phInit();
-    const cfg = getGistCfg();
-    if (!cfg.token) throw new Error('未填写 GitHub Token');
-    if (!cfg.gistId) return await phGistCreate();
-    await phFlushSaves();
-    let merged = 0;
-    const pulled = await phGistPull();
-    if (pulled && pulled.data) {
-      const m = phMergeRemote(pulled.data);
-      merged = m.items;
-      if (m.changed) {
-        await phSaveRecords(m.puts, []);
-        await phFlushSaves();
-      }
-    }
-    const rep = phRepairData();
-    if (rep.changed) {
-      await phSaveRecords(rep.puts, rep.dels);
-      await phFlushSaves();
-    }
-    await phRollup();
-    // 同一次同步里顺带合并/上传监控配置（先按 updatedAt 决定拉取还是回写）与成本统计（按 uid 逐条合并）
-    const cfgRes = cfgResolve(pulled ? pulled.config : null);
-    const purchRes = purchResolve(pulled ? pulled.purchases : null);
-    const content = JSON.stringify(phSerialize());
-    const body = { files: {} };
-    body.files[PH_GIST_FILE] = { content: content };
-    if (cfgRes.needPush && cfgRes.doc) body.files[CFG_GIST_FILE] = { content: JSON.stringify(cfgRes.doc) };
-    if (purchRes.needPush && purchRes.doc) body.files[PURCH_GIST_FILE] = { content: JSON.stringify(purchRes.doc) };
-    await phGistFetch('PATCH', '/gists/' + encodeURIComponent(cfg.gistId), body);
-    if (cfgRes.needPush && cfgRes.doc) saveCfgSyncMeta({ updatedAt: cfgRes.updatedAt, dirty: false });
-    saveGistCfg({ lastSyncAt: Date.now(), lastResult: 'ok', lastError: '' });
-    saveCfgSyncMeta({ lastSyncAt: Date.now(), lastResult: 'ok', lastError: '' });
-    phRenderGistUI();
-    return { ok: true, merged: merged, bytes: content.length, gistId: cfg.gistId, config: cfgRes.action, purchases: purchRes.action };
-  }
-
-  // 设置页按钮统一入口：出错不抛，把失败原因记到配置并显示在状态里
-  async function phGistAction(kind, silent) {
-    if (phSyncBusy || cfgSyncBusy) return { ok: false, error: '同步进行中，请稍候' };
-    phSyncBusy = true;
-    try {
-      await phInit();
-      let res;
-      if (kind === 'create') res = await phGistCreate();
-      else res = await phGistSync();
-      if (!silent) { try { setMsg(kind === 'create' ? '已新建私有 Gist 并上传本地成交历史、监控配置与成本统计。' : '成交价历史、监控配置与成本统计已同步到 Gist。'); } catch (e) { /* ignore */ } }
-      return res;
-    } catch (e) {
-      let msg = (e && e.message) || String(e);
-      if (/Failed to fetch|NetworkError|Load failed/i.test(msg) && !phGistHelperReady()) {
-        msg += '（站点 CSP 拦截了页面直连 GitHub：请安装「mesos.watch 成交价 Gist 同步助手」油猴脚本）';
-      }
-      saveGistCfg({ lastResult: 'err', lastError: msg });
-      saveCfgSyncMeta({ lastResult: 'err', lastError: msg });
-      if (!silent) { try { setMsg('Gist 同步失败：' + msg); } catch (e2) { /* ignore */ } }
-      return { ok: false, error: msg };
-    } finally {
-      phSyncBusy = false;
-      phRenderGistUI();
-    }
-  }
-
-  function phGistClear() {
-    gistCfgCache = null;
-    try { localStorage.removeItem(PH_GIST_LS); localStorage.setItem(PH_GIST_OFF_LS, '1'); } catch (e) { /* ignore */ }
-    gistCfgCache = null;
-    saveCfgSyncMeta({ lastSyncAt: 0, lastResult: '', lastError: '' });
-    phFillGistInputs();
-    phRenderGistUI();
-    try { setMsg('已断开 Gist：本机保存的 Token 和 Gist ID 已清除（本地历史、配置和云端 Gist 都没删）。'); } catch (e) { /* ignore */ }
-    return true;
-  }
-
   // ======================= 监控配置云同步（与成交价共用私有 Gist，文件 mw-config.json） =======================
-  // 同步内容：检查间隔、标签页勾选、逐物品条件、配色、提示音、买入价配置。
+  // 同步内容：检查间隔、标签页勾选、逐物品条件、提示音、买入价配置。
   // 不同步：面板位置/大小（跟屏幕有关）、监控开关、推送历史、Gist Token / Gist ID。
   // 冲突策略：按文档 updatedAt 后写覆盖（本地修改取 max(当前时间, 上次 + 1) 保证单调递增）；
   //   每次同步先拉取云端配置，云端更新则应用到本地，否则把本地回写云端。
@@ -3134,7 +2966,6 @@
     m.updatedAt = Math.max(Date.now(), (m.updatedAt || 0) + 1);
     m.dirty = true;
     saveCfgSyncMeta(m);
-    try { phRenderGistUI(); } catch (e) { /* ignore */ }
     const g = getGistCfg();
     if (g.token && g.gistId) cfgScheduleSync(CFG_SYNC_DEBOUNCE_MS);
   }
@@ -3175,7 +3006,6 @@
       tabSel: { def: !!state.tabDefault, map: tabMap },
       watchTabs: watchTabs,
       itemFilters: filters,
-      theme: themeColor,
       soundOn: !!state.soundOn,
       buyCfg: { targetPct: buy.targetPct, feePct: buy.feePct },
     };
@@ -3188,6 +3018,7 @@
   function cfgDocTimestamp() {
     const m = getCfgSyncMeta();
     let ts = m.updatedAt || 0;
+
     if (!(ts > 0)) {
       ts = Date.now();
       saveCfgSyncMeta({ updatedAt: ts });
@@ -3266,10 +3097,6 @@
     // 远端有该字段（含空表=清空列表）→ 归一化整表
     out.watchTabs = (src.watchTabs && typeof src.watchTabs === 'object') ? cfgNormWatchTabs(src.watchTabs, {}) : null;
     out.itemFilters = cfgNormItemFilters(src.itemFilters, b.itemFilters);
-    if (typeof src.theme === 'string') {
-      const p = parseHexColor(src.theme);
-      out.theme = p ? p.hex : b.theme;
-    } else out.theme = b.theme;
     out.soundOn = (typeof src.soundOn === 'boolean') ? src.soundOn : b.soundOn;
     if (src.buyCfg && typeof src.buyCfg === 'object') {
       const bc = { targetPct: b.buyCfg.targetPct, feePct: b.buyCfg.feePct };
@@ -3336,7 +3163,6 @@
         }
         saveItemFilters();
       }
-      if (c.theme) setTheme(c.theme);
       if (typeof c.soundOn === 'boolean') setSound(c.soundOn, false);
       if (c.buyCfg) setBuyConfig(c.buyCfg);
     } finally {
@@ -3395,7 +3221,7 @@
   async function cfgSyncNow() {
     const g = getGistCfg();
     if (!g.token || !g.gistId) return { ok: false, skipped: true, error: '未连接 Gist' };
-    if (phSyncBusy || cfgSyncBusy) return { ok: false, busy: true, error: '同步进行中，请稍候' };
+    if (cfgSyncBusy) return { ok: false, busy: true, error: '同步进行中，请稍候' };
     cfgSyncBusy = true;
     try {
       const pulled = await cfgGistPull();
@@ -3409,13 +3235,11 @@
         if (res.needPush && res.doc) saveCfgSyncMeta({ updatedAt: res.updatedAt, dirty: false });
       }
       saveCfgSyncMeta({ lastSyncAt: Date.now(), lastResult: 'ok', lastError: '' });
-      try { phRenderGistUI(); } catch (e) { /* ignore */ }
-      return { ok: true, action: res.action, purchases: purchRes.action, updatedAt: res.updatedAt };
+        return { ok: true, action: res.action, purchases: purchRes.action, updatedAt: res.updatedAt };
     } catch (e) {
       const msg = (e && e.message) || String(e);
       saveCfgSyncMeta({ lastResult: 'err', lastError: msg });
-      try { phRenderGistUI(); } catch (e2) { /* ignore */ }
-      return { ok: false, error: msg };
+        return { ok: false, error: msg };
     } finally {
       cfgSyncBusy = false;
     }
@@ -3598,84 +3422,11 @@
 
   // 本地标记变化后触发防抖云同步（复用配置同步的 2.5 秒防抖与 busy 重试）
   function purchTouch() {
-    try { phRenderGistUI(); } catch (e) { /* ignore */ }
     const g = getGistCfg();
     if (g.token && g.gistId) cfgScheduleSync(CFG_SYNC_DEBOUNCE_MS);
   }
   // ======================= 成本统计云同步（结束） =======================
 
-  function phFillGistInputs() {
-    if (!panel) return;
-    const cfg = getGistCfg();
-    const tk = panel.querySelector('[data-el="gistToken"]');
-    const gi = panel.querySelector('[data-el="gistId"]');
-    const ae = (panel.ownerDocument || document).activeElement;
-    if (tk && ae !== tk) tk.value = cfg.token || '';
-    if (gi && ae !== gi) gi.value = cfg.gistId || '';
-  }
-
-  function phRenderGistUI() {
-    if (!panel) return;
-    const stEl = panel.querySelector('[data-el="histStat"]');
-    const gsEl = panel.querySelector('[data-el="gistStat"]');
-    if (stEl) {
-      const stats = phAllStats();
-      let line;
-      if (!stats.items) {
-        line = '本地：暂无成交记录（打开带「最近成交」的物品页会自动记录）';
-      } else {
-        line = '本地：' + stats.items + ' 个物品 · ' + stats.n.toLocaleString('en-US') + ' 笔成交';
-        if (stats.un) line += '（秒售 ' + stats.un.toLocaleString('en-US') + ' 笔）';
-        line += ' · 最近 ' + (stats.lastTs ? phClock(stats.lastTs) : '—');
-        if (stats.firstTs) line += ' · 起 ' + phClock(stats.firstTs);
-      }
-      stEl.textContent = line;
-    }
-    if (gsEl) {
-      const cfg = getGistCfg();
-      let line, st;
-      if (!cfg.token) {
-        st = 'off';
-        line = '未连接：填 GitHub 细粒度 Token（只勾 gist 权限）→ 点「新建 Gist」；之后每 15 分钟自动同步一次。';
-      } else if (!cfg.gistId) {
-        st = 'wait';
-        line = '已填 Token，还没有 Gist：点「新建 Gist」创建一个私有 Gist 并上传本地历史；已有 Gist 可直接填 Gist ID。';
-      } else {
-        st = cfg.lastResult === 'err' ? 'err' : 'on';
-        line = '已连接 Gist ' + cfg.gistId.slice(0, 8) + '…';
-        if (cfg.lastSyncAt) line += ' · 上次同步 ' + phClock(cfg.lastSyncAt) + (cfg.lastResult === 'err' ? ' 失败' : ' 成功');
-        if (cfg.lastResult === 'err' && cfg.lastError) line += '：' + cfg.lastError;
-        line += ' · 每 15 分钟自动同步';
-      }
-      gsEl.textContent = line;
-      gsEl.setAttribute('data-state', st);
-    }
-    const csEl = panel.querySelector('[data-el="cfgStat"]');
-    if (csEl) {
-      const cfg = getGistCfg();
-      const m = getCfgSyncMeta();
-      let line, st;
-      if (!cfg.token || !cfg.gistId) {
-        st = 'off';
-        line = '监控配置同步（含成本统计）：连接 Gist 后自动同步（监控物品、逐物品条件、检查间隔、配色、提示音、买入价参数、买到/没买到与买入价记录）；面板位置/大小、监控开关、推送历史和 Token 不同步。';
-      } else {
-        st = m.lastResult === 'err' ? 'err' : (m.lastSyncAt ? 'on' : 'wait');
-        line = '监控配置同步（含成本统计）：';
-        if (m.lastSyncAt) line += '上次同步 ' + phClock(m.lastSyncAt) + (m.lastResult === 'err' ? ' 失败' : ' 成功') + ' · ';
-        if (m.lastResult === 'err' && m.lastError) line += '错误：' + m.lastError + ' · ';
-        if (m.dirty) line += '有未上传修改 · ';
-        line += '本地修改自动上传，每 5 分钟检查云端更新';
-      }
-      csEl.textContent = line;
-      csEl.setAttribute('data-state', st);
-    }
-    const conEl = panel.querySelector('[data-el="histConsole"]');
-    if (conEl) {
-      const cfg = getGistCfg();
-      conEl.href = PH_CONSOLE_URL + (cfg.gistId ? '?gist=' + encodeURIComponent(cfg.gistId) : '');
-    }
-    if (phLastWriteErr && stEl) stEl.title = '存储异常：' + phLastWriteErr;
-  }
 
   function toCounts(rows) {
     const m = new Map();
@@ -6063,6 +5814,8 @@
     }
   }
 
+
+  // 仅调试/测试用：发一条测试通知（走真实通知管线，含提示音与重复响铃；无 UI 按钮）
   async function testNotification() {
     const p = await ensurePermission();
     updateUI();
@@ -6076,7 +5829,6 @@
       icon: iconUrl(),
       tag: 'mw-nm-test-' + Date.now(),
     });
-    // 发送成功时不再在面板消息条里提示（避免多余文案）；只有失败才提示
     if (!ok) setMsg('测试通知发送失败。');
   }
 
@@ -6453,7 +6205,7 @@
     updateUI();
   }
 
-  // ======================= 面板配色 =======================
+  // ======================= 面板外观 =======================
   function parseHexColor(raw) {
     let s = String(raw == null ? '' : raw).trim().toLowerCase();
     if (!s) return null;
@@ -6553,9 +6305,9 @@
     }
   }
 
-  // 把当前配色换算成 CSS 变量写到根元素（面板、收起胶囊、新上架高亮共用）
+  // 把默认主色换算成 CSS 变量写到根元素（面板、收起胶囊、新上架高亮共用）；随外观浅色/深色调整强调色明暗
   function applyTheme() {
-    const p = parseHexColor(themeColor) || parseHexColor(DEFAULT_THEME);
+    const p = parseHexColor(DEFAULT_THEME);
     const ap = resolvedAppearance();
     // 浅色外观下强调色文字压深才够对比；深色外观下提亮
     const ink = ap === 'light' ? mixRgb([p.r, p.g, p.b], [0, 0, 0], 0.34) : mixRgb([p.r, p.g, p.b], [255, 255, 255], 0.62);
@@ -6597,42 +6349,8 @@
     syncA11yMedia();
   }
 
-  // 设置面板配色：预设 key（如 'sky'）、#rrggbb / #rgb、null / '' / 'default' = 恢复默认；非法值返回 false
-  function setTheme(raw) {
-    const s = String(raw == null ? '' : raw).trim().toLowerCase();
-    let hex;
-    if (s === '' || s === 'default' || s === 'reset') hex = DEFAULT_THEME;
-    else {
-      const preset = THEME_PRESETS.find(function (t) { return t.key === s || t.color.toLowerCase() === s; });
-      const parsed = parseHexColor(preset ? preset.color : s);
-      if (!parsed) return false;
-      hex = parsed.hex;
-    }
-    themeColor = hex;
-    try {
-      if (themeColor === DEFAULT_THEME) localStorage.removeItem(LS_THEME);
-      else localStorage.setItem(LS_THEME, themeColor);
-    } catch (e) { /* ignore */ }
-    applyTheme();
-    cfgTouch();
-    return true;
-  }
-
-  function loadTheme() {
-    themeColor = DEFAULT_THEME;
-    try {
-      const raw = localStorage.getItem(LS_THEME);
-      if (raw) {
-        const parsed = parseHexColor(raw);
-        if (parsed) themeColor = parsed.hex;
-      }
-    } catch (e) { /* ignore */ }
-  }
-
   function syncThemeUI() {
     if (!panel) return;
-    const sws = panel.querySelectorAll('.mw-nm-swatch');
-    for (const b of sws) b.classList.toggle('on', String(b.getAttribute('data-color') || '').toLowerCase() === themeColor);
     const segs = panel.querySelectorAll('[data-act="appearancePick"]');
     for (const s of segs) {
       const val = String(s.getAttribute('data-val') || '');
@@ -6640,40 +6358,6 @@
       s.classList.toggle('on', on);
       s.setAttribute('aria-pressed', on ? 'true' : 'false');
     }
-    const doc = panel.ownerDocument || document;
-    const ci = panel.querySelector('[data-el="themeColor"]');
-    if (ci && doc.activeElement !== ci && ci.value !== themeColor) ci.value = themeColor;
-  }
-
-  // 打开 / 关闭配色浮层；不传参数 = 切换
-  function setThemePop(open) {
-    if (!panel) return;
-    const pop = panel.querySelector('[data-el="themePop"]');
-    const btn = panel.querySelector('[data-act="theme"]');
-    if (!pop) return;
-    const next = open == null ? !!pop.hidden : !!open;
-    pop.hidden = !next;
-    if (btn) btn.setAttribute('aria-expanded', next ? 'true' : 'false');
-    if (next) syncThemeUI();
-  }
-
-  function buildThemeSwatches(el) {
-    const box = el.querySelector('[data-el="swatches"]');
-    if (!box) return;
-    const doc = el.ownerDocument || uiDoc();
-    box.innerHTML = '';
-    THEME_PRESETS.forEach(function (t) {
-      const b = doc.createElement('button');
-      b.type = 'button';
-      b.className = 'mw-nm-swatch';
-      b.setAttribute('data-act', 'themePick');
-      b.setAttribute('data-color', t.color);
-      b.setAttribute('data-key', t.key);
-      b.title = t.name;
-      b.setAttribute('aria-label', '面板颜色：' + t.name);
-      b.style.background = t.color;
-      box.appendChild(b);
-    });
   }
 
   // ======================= 界面 =======================
@@ -6716,7 +6400,6 @@
       '#mw-nm-panel[data-on="1"][data-err="1"] .mw-nm-led{background:#ff9f0a;box-shadow:inset 0 0 0 .5px rgba(0,0,0,.28),inset 0 1px .5px rgba(255,255,255,.22),0 0 0 2px rgba(255,159,10,.22)}',
       '#mw-nm-panel .mw-nm-title{position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);max-width:calc(100% - 236px);overflow:hidden;text-overflow:ellipsis;font-weight:600;font-size:13px;letter-spacing:-.01em;color:rgba(255,255,255,.92);white-space:nowrap;pointer-events:none}',
       '#mw-nm-panel .mw-nm-sub{position:relative;z-index:2;margin-left:0;font-size:11px;font-weight:600;color:rgba(255,255,255,.6);background:rgba(255,255,255,.09);border:1px solid rgba(255,255,255,.07);border-radius:5px;padding:1px 6px;font-variant-numeric:tabular-nums;line-height:1.5}',
-      '#mw-nm-panel .mw-nm-theme-dot{display:inline-block;width:11px;height:11px;border-radius:50%;background:var(--mw-nm-acc);box-shadow:inset 0 0 0 .5px rgba(0,0,0,.3),0 0 0 1px rgba(255,255,255,.1)}',
       '#mw-nm-panel .mw-nm-snd{appearance:none;-webkit-appearance:none;position:relative;z-index:2;display:inline-flex;align-items:center;justify-content:center;width:24px;height:22px;padding:0;border:1px solid rgba(255,255,255,.07);border-radius:5px;background:rgba(255,255,255,.09);color:rgba(255,255,255,.78);cursor:pointer}',
       '#mw-nm-panel .mw-nm-snd:hover{background:rgba(255,255,255,.15);color:#fff}',
       '#mw-nm-panel .mw-nm-snd:active{background:rgba(255,255,255,.06)}',
@@ -6727,21 +6410,6 @@
       '#mw-nm-panel .mw-nm-snd.off .mw-nm-snd-slash{display:inline}',
       '#mw-nm-panel .mw-nm-snd.ringing{color:var(--mw-nm-acc-ink);border-color:rgba(var(--mw-nm-acc-rgb),.75);background:rgba(var(--mw-nm-acc-rgb),.2);animation:mw-nm-ring-pulse .9s ease-in-out infinite}',
       '@keyframes mw-nm-ring-pulse{0%,100%{box-shadow:0 0 0 0 rgba(var(--mw-nm-acc-rgb),.55)}50%{box-shadow:0 0 0 5px rgba(var(--mw-nm-acc-rgb),0)}}',
-      '#mw-nm-panel .mw-nm-theme-pop{position:absolute;bottom:58px;right:10px;z-index:20;width:236px;padding:12px 12px 10px;border-radius:10px;background:rgb(var(--mw-nm-bg-rgb));border:1px solid rgba(255,255,255,.14);box-shadow:0 0 0 .5px rgba(0,0,0,.5),0 16px 40px rgba(0,0,0,.5),inset 0 1px 0 rgba(255,255,255,.08)}',
-      '#mw-nm-panel .mw-nm-theme-pop[hidden]{display:none!important}',
-      '#mw-nm-panel .mw-nm-theme-tt{display:flex;align-items:baseline;justify-content:space-between;gap:8px;margin-bottom:10px;font-size:12.5px;font-weight:600;color:rgba(255,255,255,.92)}',
-      '#mw-nm-panel .mw-nm-theme-tt em{font-style:normal;font-weight:400;font-size:10.5px;color:rgba(235,235,245,.5)}',
-      '#mw-nm-panel .mw-nm-swatches{display:grid;grid-template-columns:repeat(6,1fr);gap:8px;margin-bottom:11px;justify-items:center}',
-      '#mw-nm-panel .mw-nm-swatch{appearance:none;-webkit-appearance:none;width:26px;height:26px;min-width:0;padding:0;border-radius:50%;border:0;cursor:pointer;box-shadow:inset 0 0 0 1px rgba(255,255,255,.24),0 1px 2px rgba(0,0,0,.35)}',
-      '#mw-nm-panel .mw-nm-swatch:hover{filter:brightness(1.12)}',
-      '#mw-nm-panel .mw-nm-swatch.on{box-shadow:0 0 0 2px rgb(var(--mw-nm-bg-rgb)),0 0 0 4px #fff,inset 0 0 0 1px rgba(255,255,255,.24)}',
-      '#mw-nm-panel .mw-nm-theme-custom{display:flex;align-items:center;justify-content:space-between;gap:8px;padding-top:9px;border-top:1px solid rgba(255,255,255,.08)}',
-      '#mw-nm-panel .mw-nm-theme-custom label{display:flex;align-items:center;gap:6px;font-size:11.5px;color:rgba(235,235,245,.7);cursor:pointer}',
-      '#mw-nm-panel .mw-nm-theme-custom input[type="color"]{appearance:none;-webkit-appearance:none;width:28px;height:22px;padding:0;border:1px solid rgba(255,255,255,.2);border-radius:5px;background:transparent;cursor:pointer}',
-      '#mw-nm-panel .mw-nm-theme-custom input[type="color"]::-webkit-color-swatch-wrapper{padding:0}',
-      '#mw-nm-panel .mw-nm-theme-custom input[type="color"]::-webkit-color-swatch{border:0;border-radius:4px}',
-      '#mw-nm-panel .mw-nm-theme-custom button{appearance:none;-webkit-appearance:none;height:22px;border:1px solid rgba(255,255,255,.14);background:rgba(255,255,255,.1);color:rgba(255,255,255,.86);font:500 11px/1 -apple-system,BlinkMacSystemFont,sans-serif;padding:0 8px;border-radius:5px;cursor:pointer}',
-      '#mw-nm-panel .mw-nm-theme-custom button:hover{background:rgba(255,255,255,.16);color:#fff}',
       '#mw-nm-panel .mw-nm-body{flex:1 1 auto;min-height:0;overflow:auto;padding:12px 14px 12px;display:flex;flex-direction:column;gap:10px}',
       '#mw-nm-panel:not([data-geom]) .mw-nm-body{min-height:280px}',
       '#mw-nm-panel .mw-nm-grid{display:grid;grid-template-columns:78px minmax(0,1fr);row-gap:0;column-gap:10px;margin-bottom:12px;padding:4px 10px;border-radius:10px;background:rgba(255,255,255,.05);border:1px solid rgba(255,255,255,.07);font-size:12.5px}',
@@ -6838,19 +6506,6 @@
       '#mw-nm-panel .mw-nm-set-row .mw-nm-int input{width:78px;height:26px;font-size:12.5px}',
       '#mw-nm-panel .mw-nm-set-tip{margin-top:8px;font-size:10.5px;line-height:1.5;color:rgba(235,235,245,.42)}',
       '#mw-nm-panel .mw-nm-set-card .mw-nm-tabs{max-height:none;overflow:visible;margin-bottom:0}',
-      '#mw-nm-panel .mw-nm-hist-stat{margin:0 0 4px;font-size:11.5px;line-height:1.5;color:rgba(235,235,245,.74);word-break:break-word}',
-      '#mw-nm-panel .mw-nm-sync-wrap{max-width:560px;margin:0 auto;display:flex;flex-direction:column;gap:12px}',
-      '#mw-nm-panel .mw-nm-gist-acts.labeled .mw-nm-btn{width:auto;min-width:0;height:28px;padding:0 10px;gap:5px;border-radius:7px}',
-      '#mw-nm-panel .mw-nm-gist-acts.labeled .mw-nm-sr{position:static!important;width:auto!important;height:auto!important;margin:0;clip:auto!important;overflow:visible;white-space:nowrap}',
-      '#mw-nm-panel .mw-nm-set-row .mw-nm-hist-in{flex:1 1 auto;display:flex;justify-content:flex-end;min-width:0}',
-      '#mw-nm-panel .mw-nm-set-row .mw-nm-hist-in input{width:100%;max-width:190px;height:26px;padding:0 8px;border-radius:6px;border:1px solid rgba(255,255,255,.12);background:rgba(0,0,0,.22);box-shadow:inset 0 1px 2px rgba(0,0,0,.22);color:#f5f5f7;font:400 11.5px/1 -apple-system,BlinkMacSystemFont,"SF Pro Text",sans-serif;outline:none}',
-      '#mw-nm-panel .mw-nm-set-row .mw-nm-hist-in input::placeholder{color:rgba(235,235,245,.38)}',
-      '#mw-nm-panel .mw-nm-set-row .mw-nm-hist-in input:focus{border-color:rgba(var(--mw-nm-acc-rgb),.8);box-shadow:0 0 0 3px rgba(var(--mw-nm-acc-rgb),.28)}',
-      '#mw-nm-panel .mw-nm-gist-acts{display:flex;flex-wrap:wrap;gap:6px;margin:8px 0 0}',
-      '#mw-nm-panel .mw-nm-gist-acts .mw-nm-btn{display:inline-flex;align-items:center;justify-content:center;width:28px;height:26px;padding:0;font-size:11.5px;flex:0 0 auto}',
-      '#mw-nm-panel .mw-nm-gist-acts a.mw-nm-btn{text-decoration:none}',
-      '#mw-nm-panel .mw-nm-gist-stat[data-state="err"]{color:#ff6961}',
-      '#mw-nm-panel .mw-nm-gist-stat[data-state="on"]{color:#5fd68a}',
       '#mw-nm-panel .mw-nm-set-foot{display:flex;align-items:center;justify-content:flex-end;gap:10px;flex:0 0 auto;padding:10px 16px 14px;border-top:1px solid rgba(255,255,255,.08);background:rgb(var(--mw-nm-bg-rgb))}',
       '#mw-nm-panel .mw-nm-set-hint{margin-right:auto;font-size:11px;color:rgba(235,235,245,.42)}',
       '#mw-nm-panel .mw-nm-set-foot .mw-nm-btn.primary{flex:0 0 auto;min-width:0;width:32px;height:30px;padding:0}',
@@ -7044,22 +6699,10 @@
       '#mw-nm-panel .mw-nm-snd{width:28px;height:28px;border:0;border-radius:6px;background:transparent;color:var(--mw-nm-sec)}',
       '#mw-nm-panel .mw-nm-snd:hover{background:var(--mw-nm-fill);color:var(--mw-nm-txt)}',
       '#mw-nm-panel .mw-nm-snd:active{background:var(--mw-nm-fill2)}',
-      '#mw-nm-panel .mw-nm-theme-dot{width:12px;height:12px;box-shadow:inset 0 0 0 .5px rgba(0,0,0,.14)}',
       '#mw-nm-panel .mw-nm-snd svg{width:14px;height:14px}',
       '#mw-nm-panel .mw-nm-snd.off{color:var(--mw-nm-ter)}',
       '#mw-nm-panel .mw-nm-snd.ringing{color:var(--mw-nm-acc);border-color:rgba(var(--mw-nm-acc-rgb),.55);background:rgba(var(--mw-nm-acc-rgb),.14)}',
       '#mw-nm-panel .mw-nm-sub{display:inline-flex;align-items:center;height:22px;padding:0 7px;border-radius:6px;background:var(--mw-nm-fill);border:.5px solid var(--mw-nm-hair);box-shadow:none;color:var(--mw-nm-txt);font-size:11.5px;font-weight:500;line-height:1;letter-spacing:-.05px}',
-      // 配色浮层
-      '#mw-nm-panel .mw-nm-theme-pop{bottom:58px;right:16px;padding:12px;border-radius:12px;background:var(--mw-nm-frost) var(--mw-nm-pop);border:.5px solid var(--mw-nm-pop-bd);box-shadow:0 0 0 .5px var(--mw-nm-pop-bd),0 16px 40px rgba(0,0,0,.2)}',
-      '#mw-nm-panel .mw-nm-theme-tt{font-size:12.5px;font-weight:600;color:var(--mw-nm-txt)}',
-      '#mw-nm-panel .mw-nm-theme-tt em{font-size:10.5px;color:var(--mw-nm-ter)}',
-      '#mw-nm-panel .mw-nm-swatch{box-shadow:inset 0 0 0 .5px rgba(0,0,0,.18),0 1px 2px rgba(0,0,0,.12)}',
-      '#mw-nm-panel .mw-nm-swatch.on{box-shadow:0 0 0 2px var(--mw-nm-pop),0 0 0 4px var(--mw-nm-acc)}',
-      '#mw-nm-panel .mw-nm-theme-custom{border-top:.5px solid var(--mw-nm-hair)}',
-      '#mw-nm-panel .mw-nm-theme-custom label{color:var(--mw-nm-sec)}',
-      '#mw-nm-panel .mw-nm-theme-custom input[type="color"]{width:28px;height:24px;padding:0;border:.5px solid var(--mw-nm-input-bd);border-radius:6px}',
-      '#mw-nm-panel .mw-nm-theme-custom button.mw-nm-btn{width:28px;height:24px;padding:0;border:.5px solid var(--mw-nm-hair);border-radius:6px;background:var(--mw-nm-btn-bg);color:var(--mw-nm-btntx);box-shadow:var(--mw-nm-btn-sh)}',
-      '#mw-nm-panel .mw-nm-theme-custom button:hover{background:var(--mw-nm-btn-bg-h);color:var(--mw-nm-txt)}',
       // 内容区
       '#mw-nm-panel .mw-nm-body{padding:12px 16px 14px;gap:10px}',
       '#mw-nm-panel .mw-nm-body > *{flex-shrink:0}',
@@ -7111,11 +6754,6 @@
       '#mw-nm-panel .mw-nm-btns .mw-nm-btn.primary:hover,#mw-nm-panel .mw-nm-btns .mw-nm-btn.stop:hover{background:var(--mw-nm-acc);filter:brightness(1.04)}',
       '#mw-nm-panel .mw-nm-btns .mw-nm-btn.primary .mw-nm-sr,#mw-nm-panel .mw-nm-btns .mw-nm-btn.stop .mw-nm-sr{position:static!important;width:auto!important;height:auto!important;margin:0;clip:auto!important;overflow:visible;white-space:nowrap}',
       '#mw-nm-panel .mw-nm-btn.primary svg,#mw-nm-panel .mw-nm-btn.stop svg{width:12px;height:12px}',
-      // 底部工具栏配色按钮：调色板图标 + 右下角实时主色小圆点，浮层向上弹出
-      '#mw-nm-panel .mw-nm-btns .mw-nm-theme-btn{position:relative;color:var(--mw-nm-sec)}',
-      '#mw-nm-panel .mw-nm-btns .mw-nm-theme-btn:hover{color:var(--mw-nm-txt)}',
-      '#mw-nm-panel .mw-nm-btns .mw-nm-theme-btn[aria-expanded="true"]{background:var(--mw-nm-btn-bg-h);color:var(--mw-nm-txt);border-color:rgba(var(--mw-nm-acc-rgb),.5)}',
-      '#mw-nm-panel .mw-nm-btns .mw-nm-theme-btn .mw-nm-theme-dot{position:absolute;right:1.5px;bottom:1.5px;width:8px;height:8px;border-radius:50%;background:var(--mw-nm-acc);box-shadow:0 0 0 1.5px var(--mw-nm-btn-bg)}',
       '#mw-nm-panel .mw-nm-resize::before,#mw-nm-panel .mw-nm-resize::after{border-color:var(--mw-nm-ter)}',
       // 设置页（面板内浮层）：浅色纸面 + 白色分组卡片 + 白色输入框
       '#mw-nm-panel .mw-nm-set{top:52px;border-radius:0 0 12px 12px;background:var(--mw-nm-sheet)}',
@@ -7163,13 +6801,6 @@
       '#mw-nm-panel .mw-nm-itemfilter input:focus{border-color:rgba(var(--mw-nm-acc-rgb),.8);background:var(--mw-nm-input);box-shadow:0 0 0 2.5px rgba(var(--mw-nm-acc-rgb),.2)}',
       '#mw-nm-panel .mw-nm-tabcur{color:var(--mw-nm-acc);background:rgba(var(--mw-nm-acc-rgb),.12);border:.5px solid rgba(var(--mw-nm-acc-rgb),.26)}',
       '#mw-nm-panel .mw-nm-tabs-empty{color:var(--mw-nm-ter)}',
-      '#mw-nm-panel .mw-nm-hist-stat{color:var(--mw-nm-sec)}',
-      '#mw-nm-panel .mw-nm-set-row .mw-nm-hist-in input{border:.5px solid var(--mw-nm-input-bd);border-radius:6px;background:var(--mw-nm-input);box-shadow:none;color:var(--mw-nm-txt)}',
-      '#mw-nm-panel .mw-nm-set-row .mw-nm-hist-in input::placeholder{color:var(--mw-nm-ter)}',
-      '#mw-nm-panel .mw-nm-set-row .mw-nm-hist-in input:focus{border-color:rgba(var(--mw-nm-acc-rgb),.8);box-shadow:0 0 0 3px rgba(var(--mw-nm-acc-rgb),.2)}',
-      '#mw-nm-panel .mw-nm-gist-acts a.mw-nm-btn{color:var(--mw-nm-btntx)}',
-      '#mw-nm-panel .mw-nm-gist-stat[data-state="err"]{color:var(--mw-nm-bad)}',
-      '#mw-nm-panel .mw-nm-gist-stat[data-state="on"]{color:var(--mw-nm-ok)}',
       '#mw-nm-panel .mw-nm-set-foot{padding:11px 26px 13px 16px;border-top:.5px solid var(--mw-nm-hair);background:var(--mw-nm-sheet)}',
       '#mw-nm-panel .mw-nm-set-hint{color:var(--mw-nm-ter)}',
       '#mw-nm-panel .mw-nm-set-foot .mw-nm-btn.primary{display:inline-flex;align-items:center;justify-content:center;gap:5px;width:auto;height:28px;padding:0 15px;border:.5px solid rgba(0,0,0,.12);border-radius:7px;background:var(--mw-nm-acc);color:var(--mw-nm-acc-on);font-weight:600;box-shadow:0 1px 2px rgba(0,0,0,.16),inset 0 .5px 0 rgba(255,255,255,.28)}',
@@ -7242,7 +6873,6 @@
       '#mw-nm-panel[data-appearance="dark"][data-reduced-transparency="1"]{background:var(--mw-nm-panel-bg)}',
       '#mw-nm-panel[data-appearance="light"][data-reduced-transparency="1"],#mw-nm-panel[data-reduced-transparency="1"]:not([data-appearance]){--mw-nm-card:#ffffff;--mw-nm-sheet:#f7f7fa;--mw-nm-pop:#fafafc}',
       '#mw-nm-panel[data-appearance="dark"][data-reduced-transparency="1"]{--mw-nm-card:#2a2a2d;--mw-nm-sheet:#1e1e20;--mw-nm-pop:#26262a}',
-      '#mw-nm-panel[data-reduced-transparency="1"] .mw-nm-theme-pop{background:var(--mw-nm-pop);-webkit-backdrop-filter:none;backdrop-filter:none}',
       '#mw-nm-fab[data-reduced-transparency="1"]{background:var(--mw-nm-panel-bg);-webkit-backdrop-filter:none;backdrop-filter:none}',
       '#mw-nm-fab[data-appearance="dark"][data-reduced-transparency="1"]{background:var(--mw-nm-panel-bg)}',
       '#mw-nm-locpop[data-reduced-transparency="1"]{--mw-nm-card:#ffffff}',
@@ -7655,6 +7285,23 @@
     row.title = itemRowTitle(id, nm) + '\n点击行尾铅笔按钮展开 / 收起条件输入。';
   }
 
+  // 设置页「运行状态」卡片底部的一行云同步状态（无任何操作入口，仅提示；凭据/同步状态变化时刷新）
+  function syncCloudTip() {
+    if (!panel) return;
+    const cloudTip = panel.querySelector('[data-el="cloudTip"]');
+    if (!cloudTip) return;
+    const g = getGistCfg();
+    const m = getCfgSyncMeta();
+    if (g.token && g.gistId) {
+      let line = '监控配置与成本记录已自动云同步（新设备装脚本自动拉取）';
+      if (m.lastSyncAt) line += ' · 上次 ' + (m.lastResult === 'err' ? '同步失败' : phClock(m.lastSyncAt));
+      cloudTip.textContent = line;
+      cloudTip.title = m.lastResult === 'err' && m.lastError ? '同步失败：' + m.lastError : '私有 Gist 云端自动同步，无需任何操作';
+    } else {
+      cloudTip.textContent = '监控配置与成本记录保存在本机浏览器';
+    }
+  }
+
   function updateUI(rowCount) {
     if (!panel) return;
     // 同步「监控中的标签页」持久列表：新打开且勾选的加入；已关闭页面标签页的保留（直到用户主动取消勾选）
@@ -7679,6 +7326,7 @@
     else if (state.lastError) stateTxt = '监控中（有异常）';
     else stateTxt = '监控中 · ' + items.length + ' 个';
     st.textContent = stateTxt;
+    syncCloudTip();
     st.className = state.enabled ? (state.lastError ? 'mw-nm-bad' : 'mw-nm-ok') : '';
 
     const it = q('items');
@@ -7913,7 +7561,6 @@
   }
 
   function setMinimized(v, silent) {
-    if (v) setThemePop(false);
     state.minimized = !!v;
     if (!silent) {
       try { localStorage.setItem(LS_MIN, v ? '1' : '0'); } catch (e) { /* ignore */ }
@@ -7926,9 +7573,7 @@
   // 红点：关闭面板（本次页面内隐藏，不写入本地存储，刷新页面即恢复）
   function closePanel() {
     if (!panel) return;
-    setThemePop(false);
     setSettingsOpen(false);
-    setSyncOpen(false);
     state.closed = true;
     panel.setAttribute('data-closed', '1');
     if (fab) fab.hidden = true;
@@ -7956,15 +7601,12 @@
     if (next) {
       if (!wasOpen) state.tabEditIds.clear();
       if (state.minimized) setMinimized(false, true);
-      setThemePop(false);
-      if (state.syncOpen) setSyncOpen(false);
       panel.setAttribute('data-settings', '1');
       page.scrollTop = 0;
       const sc = page.querySelector('.mw-nm-set-scroll');
       if (sc) sc.scrollTop = 0;
       updateUI();
       syncTabEditUI();
-      try { phFillGistInputs(); phRenderGistUI(); } catch (e) { /* ignore */ }
     } else {
       state.tabEditIds.clear();
       if (state.addOpen) setAddOpen(false);
@@ -7989,38 +7631,6 @@
     return true;
   }
 
-  // 「成交价历史与 Gist 同步」独立配置页：底部工具栏云按钮打开，覆盖标题栏以下区域（与设置页互斥）
-  function setSyncOpen(open) {
-    if (!panel) return false;
-    const page = panel.querySelector('[data-el="syncPage"]');
-    if (!page) return false;
-    const next = open == null ? !!page.hidden : !!open;
-    state.syncOpen = next;
-    page.hidden = !next;
-    if (next) {
-      if (state.minimized) setMinimized(false, true);
-      setThemePop(false);
-      if (state.settingsOpen) setSettingsOpen(false);
-      panel.setAttribute('data-sync', '1');
-      const sc = page.querySelector('.mw-nm-set-scroll');
-      if (sc) sc.scrollTop = 0;
-      try { phFillGistInputs(); phRenderGistUI(); } catch (e) { /* ignore */ }
-    } else {
-      panel.removeAttribute('data-sync');
-    }
-    const btns = panel.querySelectorAll('[data-act="sync"]');
-    for (const b of btns) {
-      b.setAttribute('aria-expanded', next ? 'true' : 'false');
-      b.classList.toggle('on', next);
-    }
-    return next;
-  }
-
-  function closeSyncSettings() {
-    // Token / Gist ID 的修改在输入 change 时已保存；关闭页本身不额外触发一次全量配置拉取
-    return setSyncOpen(false);
-  }
-
   // 设置页「添加监控商品」弹层：盖在设置页上面（列出当前打开的、尚未监控的物品标签页）
   function setAddOpen(open) {
     if (!panel) return false;
@@ -8031,7 +7641,6 @@
     page.hidden = !next;
     if (next) {
       if (state.minimized) setMinimized(false, true);
-      setThemePop(false);
       panel.setAttribute('data-addopen', '1');
       const sc = page.querySelector('.mw-nm-set-scroll');
       if (sc) sc.scrollTop = 0;
@@ -8113,11 +7722,6 @@
       '  </button>',
       '  <span class="mw-nm-sub">30s</span>',
       '</div>',
-      '<div class="mw-nm-theme-pop" data-el="themePop" hidden>',
-      '  <div class="mw-nm-theme-tt">面板颜色<em>选个跟网站不一样的</em></div>',
-      '  <div class="mw-nm-swatches" data-el="swatches"></div>',
-      '  <div class="mw-nm-theme-custom"><label>自定义<input type="color" data-el="themeColor" value="#007aff" aria-label="自定义面板颜色"></label><button type="button" class="mw-nm-btn mw-nm-icobtn" data-act="themeReset" title="恢复默认配色" aria-label="恢复默认配色">' + icoSvg('reset', 12) + '<span class="mw-nm-sr">恢复默认</span></button></div>',
-      '</div>',
       '<div class="mw-nm-body">',
       '  <div class="mw-nm-msg" data-el="msg" hidden></div>',
       '  <div class="mw-nm-locs" data-el="locs" hidden>',
@@ -8129,10 +7733,7 @@
       '<div class="mw-nm-btns">',
       '  <button type="button" class="mw-nm-btn primary mw-nm-icobtn" data-act="toggle" title="开启监控：开始定时刷新并通知新上架" aria-label="开启监控">' + icoSvg('play') + '<span class="mw-nm-sr">开启监控</span></button>',
       '  <button type="button" class="mw-nm-btn mw-nm-icobtn" data-act="check" title="立即检查：马上查一轮当前监控的物品" aria-label="立即检查" hidden>' + icoSvg('refresh') + '<span class="mw-nm-sr">立即检查</span></button>',
-      '  <button type="button" class="mw-nm-btn mw-nm-icobtn" data-act="test" title="测试通知：发一条浏览器通知试试" aria-label="测试通知">' + icoSvg('bell') + '<span class="mw-nm-sr">测试通知</span></button>',
       '  <button type="button" class="mw-nm-btn mw-nm-icobtn" data-act="openStats" data-el="statsBtn" title="查看已买到记录与成本统计" aria-label="成本统计">' + icoSvg('chart') + '<span class="mw-nm-sr">成本统计</span></button>',
-      '  <button type="button" class="mw-nm-btn mw-nm-icobtn mw-nm-theme-btn" data-act="theme" title="配色：换个面板颜色" aria-label="配色" aria-expanded="false">' + icoSvg('palette') + '<i class="mw-nm-theme-dot" aria-hidden="true"></i><span class="mw-nm-sr">配色</span></button>',
-      '  <button type="button" class="mw-nm-btn mw-nm-icobtn mw-nm-syncbtn" data-act="sync" title="成交价历史与 Gist 同步：本地成交归档、私有 Gist 云同步与配置同步" aria-label="成交价历史与 Gist 同步" aria-expanded="false">' + icoSvg('cloud') + '<span class="mw-nm-sr">成交价历史与 Gist 同步</span></button>',
       '  <button type="button" class="mw-nm-btn mw-nm-icobtn mw-nm-setbtn" data-act="settings" title="打开设置：运行状态、检查间隔、监控的标签页与逐物品条件" aria-label="设置" aria-expanded="false">' + icoSvg('gear') + '<span class="mw-nm-sr">设置</span></button>',
       '</div>',
       '<div class="mw-nm-set" data-el="setPage" hidden>',
@@ -8151,6 +7752,7 @@
       '            <span>检查间隔</span><b data-el="intSum">30 秒</b>',
       '            <span>监控物品</span><b data-el="items">—</b>',
       '          </div>',
+      '          <div class="mw-nm-set-tip" data-el="cloudTip"></div>',
       '        </section>',
       '        <section class="mw-nm-set-card">',
       '          <div class="mw-nm-set-tt">检查频率</div>',
@@ -8162,7 +7764,7 @@
       '        <section class="mw-nm-set-card mw-nm-appearcard">',
       '          <div class="mw-nm-set-tt">外观</div>',
       '          <div class="mw-nm-set-row"><span>模式</span><span class="mw-nm-seg" role="group" aria-label="外观模式"><button type="button" class="mw-nm-seg-btn" data-act="appearancePick" data-val="light" aria-pressed="false">浅色</button><button type="button" class="mw-nm-seg-btn" data-act="appearancePick" data-val="dark" aria-pressed="false">深色</button><button type="button" class="mw-nm-seg-btn" data-act="appearancePick" data-val="auto" aria-pressed="false">自动</button></span></div>',
-      '          <div class="mw-nm-set-tip">模式选「自动」时跟随系统浅色 / 深色；面板配色统一用底部工具栏的配色按钮修改。</div>',
+      '          <div class="mw-nm-set-tip">模式选「自动」时跟随系统浅色 / 深色。</div>',
       '        </section>',
       '        <section class="mw-nm-set-card mw-nm-remindcard">',
       '          <div class="mw-nm-set-tt">提醒</div>',
@@ -8177,24 +7779,6 @@
       '    </div>',
       '  </div>',
       '  <div class="mw-nm-set-foot"><span class="mw-nm-set-hint">修改会实时生效并自动保存</span><button type="button" class="mw-nm-btn primary mw-nm-icobtn" data-act="saveSettings" title="保存并收起设置（Esc）" aria-label="保存">' + icoSvg('save') + '<span class="mw-nm-sr">保存</span></button></div>',
-      '</div>',
-      '<div class="mw-nm-set mw-nm-syncset" data-el="syncPage" role="dialog" aria-label="成交价历史与 Gist 同步" hidden>',
-      '  <div class="mw-nm-set-head"><b>成交价历史与 Gist 同步</b><em>本地归档 · 私有 Gist 云同步</em><button type="button" class="mw-nm-set-x" data-act="closeSync" title="关闭（Esc）" aria-label="关闭成交价历史与 Gist 同步">' + icoSvg('x', 12) + '<span class="mw-nm-sr">关闭</span></button></div>',
-      '  <div class="mw-nm-set-scroll">',
-      '    <div class="mw-nm-sync-wrap">',
-      '      <section class="mw-nm-set-card mw-nm-histcard">',
-      '        <div class="mw-nm-set-tt">Gist 云同步</div>',
-      '        <div class="mw-nm-hist-stat" data-el="histStat">本地：暂无成交记录</div>',
-      '        <div class="mw-nm-set-row"><span>Token</span><b class="mw-nm-hist-in"><input type="password" data-el="gistToken" value="" placeholder="github_pat_…（只勾 gist）" autocomplete="off" spellcheck="false" aria-label="GitHub 细粒度 Token（gist 权限）"></b></div>',
-      '        <div class="mw-nm-set-row"><span>Gist ID</span><b class="mw-nm-hist-in"><input type="text" data-el="gistId" value="" placeholder="留空 = 新建时自动填" autocomplete="off" spellcheck="false" aria-label="Gist ID 或链接（可留空）"></b></div>',
-      '        <div class="mw-nm-gist-acts labeled"><button type="button" class="mw-nm-btn mw-nm-icobtn" data-act="gistSync" title="拉取云端 Gist → 与本地合并 → 回写 Gist" aria-label="立即同步">' + icoSvg('refresh') + '<span class="mw-nm-sr">立即同步</span></button><button type="button" class="mw-nm-btn mw-nm-icobtn" data-act="gistCreate" title="用上面的 Token 新建一个私有 Gist 并上传本地历史、监控配置与成本统计" aria-label="新建 Gist">' + icoSvg('plus') + '<span class="mw-nm-sr">新建 Gist</span></button><button type="button" class="mw-nm-btn mw-nm-icobtn" data-act="histExport" title="把本地成交历史下载成 JSON 文件" aria-label="导出">' + icoSvg('download') + '<span class="mw-nm-sr">导出</span></button><a class="mw-nm-btn mw-nm-icobtn" data-el="histConsole" href="https://refanbanzhang.github.io/mesos-userscript/console/" target="_blank" rel="noopener" title="打开成交价图表控制台（新标签页；只读展示，不会修改数据）" aria-label="图表">' + icoSvg('chart') + '<span class="mw-nm-sr">图表</span></a><button type="button" class="mw-nm-btn mw-nm-icobtn" data-act="gistClear" title="清除本机保存的 Token 和 Gist ID（本地历史与云端 Gist 都不删）" aria-label="断开">' + icoSvg('unlink') + '<span class="mw-nm-sr">断开</span></button></div>',
-      '        <div class="mw-nm-set-tip mw-nm-gist-stat" data-el="gistStat">未连接：填 GitHub 细粒度 Token（只勾 gist 权限）→ 点「新建 Gist」；之后每 15 分钟自动同步一次。</div>',
-      '        <div class="mw-nm-set-tip mw-nm-gist-stat" data-el="cfgStat">监控配置同步（含成本统计）：连接 Gist 后自动同步（监控物品、逐物品条件、检查间隔、配色、提示音、买入价参数、买到/没买到与买入价记录）；面板位置/大小、监控开关、推送历史和 Token 不同步。</div>',
-      '        <div class="mw-nm-set-tip">Token 只保存在本机浏览器（localStorage），不会上传进 Gist。跨域访问 GitHub 依赖「成交价 Gist 同步助手」油猴脚本转发请求。</div>',
-      '      </section>',
-      '    </div>',
-      '  </div>',
-      '  <div class="mw-nm-set-foot"><span class="mw-nm-set-hint">输入后自动保存 · 同步结果见上方状态</span><button type="button" class="mw-nm-btn primary mw-nm-icobtn" data-act="closeSync" title="完成并关闭（Esc）" aria-label="完成">' + icoSvg('save') + '<span class="mw-nm-sr">完成</span></button></div>',
       '</div>',
       '<div class="mw-nm-set mw-nm-addset" data-el="addPage" role="dialog" aria-label="添加监控商品" hidden>',
       '  <div class="mw-nm-set-head"><b>添加监控商品</b><em>从当前打开的物品标签页里选择；已在监控的不会出现</em><button type="button" class="mw-nm-set-x" data-act="closeAdd" title="关闭（Esc）" aria-label="关闭添加监控商品">' + icoSvg('x', 12) + '<span class="mw-nm-sr">关闭</span></button></div>',
@@ -8214,7 +7798,6 @@
     el.setAttribute('data-min', '0');
     el.setAttribute('data-locs', '0');
     el.innerHTML = panelHTML();
-    buildThemeSwatches(el);
     bindPanel(el);
     attachPanelDrag(el);
     return el;
@@ -8223,12 +7806,6 @@
   // 给面板元素绑定交互
   function bindPanel(el) {
     el.addEventListener('click', function (ev) {
-      const pop = el.querySelector('[data-el="themePop"]');
-      if (pop && !pop.hidden) {
-        const inPop = ev.target.closest ? ev.target.closest('[data-el="themePop"]') : null;
-        const onThemeBtn = ev.target.closest ? ev.target.closest('[data-act="theme"]') : null;
-        if (!inPop && !onThemeBtn) setThemePop(false);
-      }
       const b = ev.target.closest ? ev.target.closest('[data-act]') : null;
       if (!b) {
         const rowEl = ev.target.closest ? ev.target.closest('.mw-nm-tabrow') : null;
@@ -8236,9 +7813,6 @@
         return;
       }
       const act = b.getAttribute('data-act');
-      if (act === 'theme') { setThemePop(); return; }
-      if (act === 'themePick') { setTheme(b.getAttribute('data-color')); setThemePop(false); return; }
-      if (act === 'themeReset') { setTheme(null); setThemePop(false); return; }
       if (act === 'appearancePick') { setAppearance(b.getAttribute('data-val')); return; }
       if (act === 'step') {
         const target = b.getAttribute('data-target');
@@ -8250,7 +7824,6 @@
       }
       if (act === 'toggle') { if (state.enabled) disable(); else enable(); }
       else if (act === 'check') { if (state.enabled) tick({ manual: true }); }
-      else if (act === 'test') { testNotification(); }
       else if (act === 'sound') { setSound(!state.soundOn, true); }
       else if (act === 'soundSwitch') { setSound(!state.soundOn, true); }
       else if (act === 'close') { if (isPopout()) closePopout(); else closePanel(); }
@@ -8279,49 +7852,21 @@
       else if (act === 'clearLocs') { clearAlerts(); }
       else if (act === 'settings') { setSettingsOpen(true); }
       else if (act === 'saveSettings') { saveSettings(); }
-      else if (act === 'sync') { setSyncOpen(); }
-      else if (act === 'closeSync') { closeSyncSettings(); }
-      else if (act === 'gistSync') { phGistAction('sync'); }
-      else if (act === 'gistCreate') { phGistAction('create'); }
-      else if (act === 'gistClear') { phGistClear(); }
-      else if (act === 'histExport') { phExport(); }
     });
     el.addEventListener('keydown', function (ev) {
       const t = ev.target;
-      if (ev.key === 'Escape' && state.syncOpen) { ev.preventDefault(); closeSyncSettings(); return; }
       if (ev.key === 'Escape' && state.addOpen) { ev.preventDefault(); setAddOpen(false); return; }
       if (ev.key === 'Escape' && state.settingsOpen && state.tabEditIds.size) { ev.preventDefault(); state.tabEditIds.clear(); syncTabEditUI(); return; }
       if (ev.key === 'Escape' && state.settingsOpen) { ev.preventDefault(); saveSettings(); return; }
       if (ev.key === 'Enter' && t && t.getAttribute) {
         const k = t.getAttribute('data-el');
-        if (k === 'interval' || k === 'gistToken' || k === 'gistId') { ev.preventDefault(); t.blur(); }
+        if (k === 'interval') { ev.preventDefault(); t.blur(); }
         else if (t.getAttribute('data-item-id') != null && (t.getAttribute('data-kind') === 'p' || t.getAttribute('data-kind') === 'q' || t.getAttribute('data-kind') === 's' || t.getAttribute('data-kind') === 'a')) { ev.preventDefault(); t.blur(); }
       }
-    });
-    el.addEventListener('input', function (ev) {
-      const t = ev.target;
-      if (!t || !t.getAttribute) return;
-      const k = t.getAttribute('data-el');
-      if (k === 'themeColor') setTheme(t.value);
     });
     el.addEventListener('change', function (ev) {
       const t = ev.target;
       if (!t || !t.getAttribute) return;
-      if (t.getAttribute('data-el') === 'themeColor') { setTheme(t.value); return; }
-      if (t.getAttribute('data-el') === 'gistToken') {
-        const v = String(t.value == null ? '' : t.value).trim();
-        saveGistCfg({ token: v });
-        t.value = v;
-        phRenderGistUI();
-        return;
-      }
-      if (t.getAttribute('data-el') === 'gistId') {
-        const id = phNormGistId(t.value);
-        saveGistCfg({ gistId: id });
-        t.value = id;
-        phRenderGistUI();
-        return;
-      }
       if (t.getAttribute('data-el') === 'interval') {
         const raw = String(t.value == null ? '' : t.value).trim();
         let v = parseInt(raw, 10);
@@ -8375,7 +7920,6 @@
     if (isPopout()) { try { popWin.focus(); } catch (e) { /* ignore */ } return true; }
     if (popWin) popWin = null;
     closeLocationPop();
-    setThemePop(false);
     let w = null;
     try {
       const aw = (typeof screen !== 'undefined' && screen.availWidth) || 1440;
@@ -8424,9 +7968,7 @@
       applyGeom();
       syncZoomUI();
       if (state.settingsOpen) setSettingsOpen(true);
-      if (state.syncOpen) setSyncOpen(true);
       updateUI();
-      try { phFillGistInputs(); phRenderGistUI(); } catch (e) { /* ignore */ }
       try { w.focus(); } catch (e) { /* ignore */ }
     } catch (e) {
       popWin = null;
@@ -8489,7 +8031,6 @@
     applyTheme();
     syncZoomUI();
     if (state.settingsOpen) setSettingsOpen(true);
-    if (state.syncOpen) setSyncOpen(true);
 
     // 面板挂载后，“收起”用的小胶囊按钮
     const oldFab = document.getElementById('mw-nm-fab');
@@ -8579,14 +8120,12 @@
     loadTabSel();
     // 恢复监控中的标签页物品（关闭页面标签页后仍保留）
     loadWatchTabs();
-    // 全局数量下限设置与手动添加物品已移除：清理旧版本留下的本地键
-    try { localStorage.removeItem('mw-nm-minqty-v1'); localStorage.removeItem('mw-nm-ids-v1'); } catch (e) { /* ignore */ }
+    // 全局数量下限设置与手动添加物品已移除：清理旧版本留下的本地键（含已下线的面板配色）
+    try { localStorage.removeItem('mw-nm-minqty-v1'); localStorage.removeItem('mw-nm-ids-v1'); localStorage.removeItem('mw-nm-theme-v1'); } catch (e) { /* ignore */ }
     // 恢复每个物品独立设置的价格上限 / 数量下限
     loadItemFilters();
     // 恢复上次拖动/缩放后的面板位置和大小（没有记录就用默认右下角）
     loadGeom();
-    // 恢复上次选择的面板配色（默认系统蓝）
-    loadTheme();
     // 恢复面板外观（默认浅色；auto 跟随系统深浅色）
     loadAppearance();
     try {
@@ -8626,14 +8165,14 @@
     // 监控配置同步：启动后如果已连接 Gist，稍等助手就绪后拉取一次（同时同步成交价）；之后每 5 分钟检查云端配置更新
     setTimeout(function () {
       try {
-        if (phSyncBusy || cfgSyncBusy) return;
+        if (cfgSyncBusy) return;
         const cfg = getGistCfg();
-        if (cfg.token && cfg.gistId) phGistAction('sync', true);
+        if (cfg.token && cfg.gistId) cfgSyncNow();
       } catch (e) { /* ignore */ }
     }, 1500);
     setInterval(function () {
       try {
-        if (phSyncBusy || cfgSyncBusy) return;
+        if (cfgSyncBusy) return;
         const cfg = getGistCfg();
         if (!cfg.token || !cfg.gistId) return;
         const now = Date.now();
@@ -8646,7 +8185,7 @@
     document.addEventListener('visibilitychange', function () {
       try {
         if (document.visibilityState !== 'visible') return;
-        if (phSyncBusy || cfgSyncBusy) return;
+        if (cfgSyncBusy) return;
         const cfg = getGistCfg();
         if (!cfg.token || !cfg.gistId) return;
         const now = Date.now();
@@ -8655,24 +8194,9 @@
         cfgSyncNow();
       } catch (e) { /* ignore */ }
     });
-    // Gist 自动同步：配好 Token + Gist ID 后每 15 分钟一次（成功或失败后都隔 15 分钟再试）
-    let phLastAutoTry = 0;
-    setInterval(function () {
-      try {
-        if (!phLoaded || phSyncBusy) return;
-        const cfg = getGistCfg();
-        if (!cfg.token || !cfg.gistId) return;
-        const now = Date.now();
-        const lastOk = cfg.lastSyncAt || 0;
-        if (cfg.lastResult !== 'err' && now - lastOk < PH_SYNC_MS) return;
-        if (now - phLastAutoTry < PH_SYNC_MS) return;
-        phLastAutoTry = now;
-        phGistAction('sync', true);
-      } catch (e) { /* ignore */ }
-    }, 20000);
     // 每小时把旧的 15 分钟桶并成日桶（加载时也会做一次）
     setInterval(function () {
-      try { if (phLoaded && !phSyncBusy) phRollup(); } catch (e) { /* ignore */ }
+      try { if (phLoaded) phRollup(); } catch (e) { /* ignore */ }
     }, 60 * 60 * 1000);
 
     window.addEventListener('hashchange', function () {
@@ -8751,8 +8275,8 @@
   }
   whenBody(bootSafe);
 
-  // 调试/测试用接口（不影响正常使用）
-  window.__mwNM = {
+  // 调试/测试用接口（不影响正常使用；挂到页面真实 window 上，油猴沙箱里用 unsafeWindow）
+  pageWin().__mwNM = {
     version: VERSION,
     state: state,
     tick: tick,
@@ -8773,8 +8297,6 @@
     items: getMonitoredItems,
     fetchItemRows: fetchItemRows,
     setIntervalSec: setIntervalSec,
-    setTheme: setTheme,
-    resetTheme: function () { return setTheme(null); },
     setAppearance: setAppearance,
     appearance: appearance,
     resetAppearance: function () { return setAppearance(null); },
@@ -8790,24 +8312,14 @@
     closeSettings: saveSettings,
     saveSettings: saveSettings,
     settingsOpen: function () { return !!state.settingsOpen; },
-    openSync: function () { return setSyncOpen(true); },
-    closeSync: closeSyncSettings,
-    syncOpen: function () { return !!state.syncOpen; },
     toggleZoom: toggleZoom,
     zoomed: function () { return state.zoomed; },
     setSound: setSound,
     sound: function () { return state.soundOn; },
     playSound: playNotifySound,
+    testNotify: testNotification,
     stopRing: stopRingRepeat,
     ringing: function () { return { active: !!ringTimer || ringLeft > 0, repeatsLeft: ringLeft }; },
-    theme: function () {
-      return {
-        color: themeColor,
-        defaultColor: DEFAULT_THEME,
-        presets: THEME_PRESETS.map(function (t) { return { key: t.key, name: t.name, color: t.color }; }),
-      };
-    },
-    parseThemeColor: function (raw) { const p = parseHexColor(raw); return p ? p.hex : null; },
     parseQtyText: parseQtyText,
     setItemFilter: setItemFilter,
     getItemFilter: getItemFilter,
@@ -8897,13 +8409,7 @@
     priceExport: phExport,
     clearPriceHistory: phClearHistory,
     gistConfig: getGistCfg,
-    gistHelperReady: phGistHelperReady,
-    setGistConfig: function (patch) { const c = saveGistCfg(patch || {}); phFillGistInputs(); phRenderGistUI(); return c; },
-    gistCreate: phGistCreate,
-    gistPull: phGistPull,
-    gistSync: phGistSync,
-    gistAction: phGistAction,
-    gistClear: phGistClear,
+    setGistConfig: function (patch) { const c = saveGistCfg(patch || {}); try { syncCloudTip(); } catch (e) { /* ignore */ } return c; },
     // 监控配置同步（与成交价共用 Gist，文件 mw-config.json）；成本统计同步（同 Gist 的 mw-purchases.json）
     configData: cfgCollect,
     configSyncMeta: getCfgSyncMeta,
