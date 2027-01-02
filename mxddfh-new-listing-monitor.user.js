@@ -6,8 +6,8 @@
 // @match        https://mxddfh.com/*
 // @match        https://www.mxddfh.com/*
 // @match        https://*.mxddfh.com/*
-// @updateURL    https://raw.githubusercontent.com/refanbanzhang/mesos-userscript/main/mxddfh-new-listing-monitor.user.js
-// @downloadURL  https://raw.githubusercontent.com/refanbanzhang/mesos-userscript/main/mxddfh-new-listing-monitor.user.js
+// @updateURL    https://cdn.jsdelivr.net/gh/refanbanzhang/mesos-userscript@main/mxddfh-new-listing-monitor.user.js
+// @downloadURL  https://cdn.jsdelivr.net/gh/refanbanzhang/mesos-userscript@main/mxddfh-new-listing-monitor.user.js
 // @run-at       document-idle
 // @grant        none
 // @noframes
@@ -18,7 +18,6 @@
   if (window.top !== window.self) return;
 
   const VERSION = '0.6.1';
-  const LS_THEME = 'mw-nm-theme-v1';   // 与 mesos 新上架监控相同的面板配色键
   const LS_APPEAR = 'mw-nm-appearance-v1'; // 与 mesos 新上架监控相同的外观键：light（浅色，默认）/ dark（深色）/ auto（跟随系统）
   const LS_SETTINGS = 'mdh-nm-settings-v1';
   const LS_HISTORY = 'mdh-nm-history-v1';
@@ -475,9 +474,6 @@
       if (rec && rec.id !== TAB_ID && isLeaderFresh(rec)) state.isLeader = false;
     } else if (e.key === LS_STOP_ALARM) {
       if (alarm.active) stopAlarm();
-    } else if (e.key === LS_THEME) {
-      loadTheme();
-      applyTheme();
     } else if (e.key === LS_APPEAR) {
       loadAppearance();
       applyTheme();
@@ -986,22 +982,12 @@
   let fabEl = null;
   let panelGeom = null;       // { left, top, width, height }；null = 默认右下角、自适应高度
   let zoomRestore = null;     // 最大化前的 panelGeom
-  let themeColor = '#007aff';
   let appearancePref = 'light'; // 面板外观偏好：light / dark / auto（与 mesos 新上架监控共用存储键与语义）
 
   const DEFAULT_THEME = '#007aff';
   const DEFAULT_APPEAR = 'light';
-  const THEME_PRESETS = [
-    { key: 'blue', name: '系统蓝（默认）', color: '#007aff' },
-    { key: 'amber', name: '琥珀金', color: '#ffc65c' },
-    { key: 'green', name: '翠绿', color: '#34d399' },
-    { key: 'pink', name: '玫红', color: '#f472b6' },
-    { key: 'violet', name: '紫罗兰', color: '#a78bfa' },
-    { key: 'orange', name: '亮橙', color: '#fb923c' },
-  ];
 
   const UI_ICONS = {
-    reset: '<path d="M3.2 8a4.8 4.8 0 1 0 1.5-3.5"/><path d="M3 2.8v2.6h2.6"/>',
     history: '<path d="M3 8a5 5 0 1 0 1.5-3.6"/><path d="M3 2.9v2.6h2.6"/><path d="M8 5.2V8l1.9 1.1"/>',
     trash: '<path d="M3 4.5h10"/><path d="M6.2 4.5V3.2h3.6v1.3"/><path d="M4.3 4.5l.6 7.2h6.2l.6-7.2"/><path d="M6.8 7v2.7M9.2 7v2.7"/>',
     play: '<path d="M5 3.2v9.6l7.2-4.8z" fill="currentColor" stroke="none"/>',
@@ -1051,9 +1037,6 @@
 #mdh-nm-panel[data-on="1"] .mw-nm-led{background:#28c840;box-shadow:inset 0 0 0 .5px rgba(0,0,0,.28),inset 0 1px .5px rgba(255,255,255,.22),0 0 0 2px rgba(40,200,64,.2)}
 #mdh-nm-panel[data-on="1"][data-err="1"] .mw-nm-led{background:#ff9f0a;box-shadow:inset 0 0 0 .5px rgba(0,0,0,.28),inset 0 1px .5px rgba(255,255,255,.22),0 0 0 2px rgba(255,159,10,.22)}
 #mdh-nm-panel .mw-nm-sub{position:relative;z-index:2;margin-left:0;font-size:11px;font-weight:600;color:rgba(255,255,255,.6);background:rgba(255,255,255,.09);border:1px solid rgba(255,255,255,.07);border-radius:5px;padding:1px 6px;font-variant-numeric:tabular-nums;line-height:1.5}
-#mdh-nm-panel .mw-nm-theme-btn{appearance:none;-webkit-appearance:none;position:relative;z-index:2;display:inline-flex;align-items:center;justify-content:center;gap:0;width:24px;height:22px;padding:0;border:1px solid rgba(255,255,255,.07);border-radius:5px;background:rgba(255,255,255,.09);color:rgba(255,255,255,.78);font:600 11px/1 -apple-system,BlinkMacSystemFont,sans-serif;cursor:pointer;white-space:nowrap}
-#mdh-nm-panel .mw-nm-theme-btn:hover{background:rgba(255,255,255,.15);color:#fff}
-#mdh-nm-panel .mw-nm-theme-dot{display:inline-block;width:11px;height:11px;border-radius:50%;background:var(--mw-nm-acc);box-shadow:inset 0 0 0 .5px rgba(0,0,0,.3),0 0 0 1px rgba(255,255,255,.1)}
 #mdh-nm-panel .mw-nm-snd{appearance:none;-webkit-appearance:none;position:relative;z-index:2;display:inline-flex;align-items:center;justify-content:center;width:24px;height:22px;padding:0;border:1px solid rgba(255,255,255,.07);border-radius:5px;background:rgba(255,255,255,.09);color:rgba(255,255,255,.78);cursor:pointer}
 #mdh-nm-panel .mw-nm-snd:hover{background:rgba(255,255,255,.15);color:#fff}
 #mdh-nm-panel .mw-nm-snd svg{display:block}
@@ -1063,20 +1046,6 @@
 #mdh-nm-panel .mw-nm-snd.off .mw-nm-snd-slash{display:inline}
 #mdh-nm-panel .mw-nm-snd.ringing{color:var(--mw-nm-acc-ink);border-color:rgba(var(--mw-nm-acc-rgb),.75);background:rgba(var(--mw-nm-acc-rgb),.2);animation:mw-nm-ring-pulse .9s ease-in-out infinite}
 @keyframes mw-nm-ring-pulse{0%,100%{box-shadow:0 0 0 0 rgba(var(--mw-nm-acc-rgb),.55)}50%{box-shadow:0 0 0 5px rgba(var(--mw-nm-acc-rgb),0)}}
-#mdh-nm-panel .mw-nm-theme-pop{position:absolute;top:44px;right:10px;z-index:30;width:236px;padding:12px 12px 10px;border-radius:10px;background:rgb(var(--mw-nm-bg-rgb));border:1px solid rgba(255,255,255,.14);box-shadow:0 0 0 .5px rgba(0,0,0,.5),0 16px 40px rgba(0,0,0,.5),inset 0 1px 0 rgba(255,255,255,.08)}
-#mdh-nm-panel .mw-nm-theme-pop[hidden]{display:none!important}
-#mdh-nm-panel .mw-nm-theme-tt{display:flex;align-items:baseline;justify-content:space-between;gap:8px;margin-bottom:10px;font-size:12.5px;font-weight:600;color:rgba(255,255,255,.92)}
-#mdh-nm-panel .mw-nm-theme-tt em{font-style:normal;font-weight:400;font-size:10.5px;color:rgba(235,235,245,.5)}
-#mdh-nm-panel .mw-nm-swatches{display:grid;grid-template-columns:repeat(6,1fr);gap:8px;margin-bottom:11px;justify-items:center}
-#mdh-nm-panel .mw-nm-swatch{appearance:none;-webkit-appearance:none;width:26px;height:26px;min-width:0;padding:0;border-radius:50%;border:0;cursor:pointer;box-shadow:inset 0 0 0 1px rgba(255,255,255,.24),0 1px 2px rgba(0,0,0,.35)}
-#mdh-nm-panel .mw-nm-swatch:hover{filter:brightness(1.12)}
-#mdh-nm-panel .mw-nm-swatch.on{box-shadow:0 0 0 2px rgb(var(--mw-nm-bg-rgb)),0 0 0 4px #fff,inset 0 0 0 1px rgba(255,255,255,.24)}
-#mdh-nm-panel .mw-nm-theme-custom{display:flex;align-items:center;justify-content:space-between;gap:8px;padding-top:9px;border-top:1px solid rgba(255,255,255,.08)}
-#mdh-nm-panel .mw-nm-theme-custom label{display:flex;align-items:center;gap:6px;font-size:11.5px;color:rgba(235,235,245,.7);cursor:pointer}
-#mdh-nm-panel .mw-nm-theme-custom input[type="color"]{appearance:none;-webkit-appearance:none;width:28px;height:22px;padding:0;border:1px solid rgba(255,255,255,.2);border-radius:5px;background:transparent;cursor:pointer}
-#mdh-nm-panel .mw-nm-theme-custom input[type="color"]::-webkit-color-swatch-wrapper{padding:0}
-#mdh-nm-panel .mw-nm-theme-custom input[type="color"]::-webkit-color-swatch{border:0;border-radius:4px}
-#mdh-nm-panel .mw-nm-theme-custom button{appearance:none;-webkit-appearance:none;height:22px;border:1px solid rgba(255,255,255,.14);background:rgba(255,255,255,.1);color:rgba(255,255,255,.86);font:500 11px/1 -apple-system,BlinkMacSystemFont,sans-serif;padding:0 8px;border-radius:5px;cursor:pointer;display:inline-flex;align-items:center;justify-content:center}
 #mdh-nm-panel .mw-nm-body{flex:1 1 auto;min-height:0;overflow:auto;padding:12px 14px 12px;display:flex;flex-direction:column;gap:10px}
 #mdh-nm-panel:not([data-geom]) .mw-nm-body{min-height:220px}
 #mdh-nm-panel .mw-nm-msg{font-size:12.5px;line-height:1.55;color:rgba(235,235,245,.82);background:rgba(255,255,255,.05);border:1px solid rgba(255,255,255,.07);border-left:3px solid rgba(var(--mw-nm-acc-rgb),.6);border-radius:8px;padding:8px 10px;max-height:132px;overflow:auto;word-break:break-word}
@@ -1235,25 +1204,13 @@
 #mdh-nm-panel .mw-nm-led{width:7px;height:7px;flex:0 0 7px;border-radius:50%;background:#8e8e93;box-shadow:0 0 0 2px rgba(142,142,147,.18);margin:0 6px 0 auto;cursor:default}
 #mdh-nm-panel[data-on="1"] .mw-nm-led{background:#30d158;box-shadow:0 0 0 2px rgba(48,209,88,.2)}
 #mdh-nm-panel[data-on="1"][data-err="1"] .mw-nm-led{background:#ff9f0a;box-shadow:0 0 0 2px rgba(255,159,10,.22)}
-#mdh-nm-panel .mw-nm-theme-btn,#mdh-nm-panel .mw-nm-snd{width:28px;height:28px;border:0;border-radius:6px;background:transparent;color:var(--mw-nm-sec)}
-#mdh-nm-panel .mw-nm-theme-btn:hover,#mdh-nm-panel .mw-nm-snd:hover{background:var(--mw-nm-fill);color:var(--mw-nm-txt)}
-#mdh-nm-panel .mw-nm-theme-btn:active,#mdh-nm-panel .mw-nm-snd:active{background:var(--mw-nm-fill2)}
-#mdh-nm-panel .mw-nm-theme-dot{width:12px;height:12px;box-shadow:inset 0 0 0 .5px rgba(0,0,0,.14)}
+#mdh-nm-panel .mw-nm-snd{width:28px;height:28px;border:0;border-radius:6px;background:transparent;color:var(--mw-nm-sec)}
+#mdh-nm-panel .mw-nm-snd:hover{background:var(--mw-nm-fill);color:var(--mw-nm-txt)}
+#mdh-nm-panel .mw-nm-snd:active{background:var(--mw-nm-fill2)}
 #mdh-nm-panel .mw-nm-snd svg{width:14px;height:14px}
 #mdh-nm-panel .mw-nm-snd.off{color:var(--mw-nm-ter)}
 #mdh-nm-panel .mw-nm-snd.ringing{color:var(--mw-nm-acc);border-color:rgba(var(--mw-nm-acc-rgb),.55);background:rgba(var(--mw-nm-acc-rgb),.14)}
 #mdh-nm-panel .mw-nm-sub{display:inline-flex;align-items:center;height:22px;padding:0 7px;border-radius:6px;background:var(--mw-nm-fill);border:.5px solid var(--mw-nm-hair);box-shadow:none;color:var(--mw-nm-txt);font-size:11.5px;font-weight:500;line-height:1;letter-spacing:-.05px}
-/* 配色浮层：玻璃卡片 + 色点 + 自定义色 */
-#mdh-nm-panel .mw-nm-theme-pop{top:60px;right:16px;padding:12px;border-radius:12px;background:var(--mw-nm-pop);border:.5px solid var(--mw-nm-pop-bd);box-shadow:0 0 0 .5px var(--mw-nm-pop-bd),0 16px 40px rgba(0,0,0,.2);-webkit-backdrop-filter:blur(30px) saturate(180%);backdrop-filter:blur(30px) saturate(180%)}
-#mdh-nm-panel .mw-nm-theme-tt{font-size:12.5px;font-weight:600;color:var(--mw-nm-txt)}
-#mdh-nm-panel .mw-nm-theme-tt em{font-size:10.5px;color:var(--mw-nm-ter)}
-#mdh-nm-panel .mw-nm-swatch{box-shadow:inset 0 0 0 .5px rgba(0,0,0,.18),0 1px 2px rgba(0,0,0,.12)}
-#mdh-nm-panel .mw-nm-swatch.on{box-shadow:0 0 0 2px var(--mw-nm-pop),0 0 0 4px var(--mw-nm-acc)}
-#mdh-nm-panel .mw-nm-theme-custom{border-top:.5px solid var(--mw-nm-hair)}
-#mdh-nm-panel .mw-nm-theme-custom label{color:var(--mw-nm-sec)}
-#mdh-nm-panel .mw-nm-theme-custom input[type="color"]{width:28px;height:24px;padding:0;border:.5px solid var(--mw-nm-input-bd);border-radius:6px}
-#mdh-nm-panel .mw-nm-theme-custom button{width:28px;height:24px;padding:0;border:.5px solid var(--mw-nm-hair);border-radius:6px;background:var(--mw-nm-btn-bg);color:var(--mw-nm-btntx);box-shadow:var(--mw-nm-btn-sh)}
-#mdh-nm-panel .mw-nm-theme-custom button:hover{background:var(--mw-nm-btn-bg-h);color:var(--mw-nm-txt)}
 /* 内容区 */
 #mdh-nm-panel .mw-nm-body{padding:12px 16px 14px;gap:10px}
 #mdh-nm-panel .mw-nm-body > *{flex-shrink:0}
@@ -1407,7 +1364,7 @@
     return b;
   }
 
-  // ---------------------------------------------------------------- 主题配色（与 mesos 相同的算法与存储键）
+  // ---------------------------------------------------------------- 面板外观（与 mesos 相同的算法与存储键）
 
   function parseHexColor(raw) {
     let s = String(raw == null ? '' : raw).trim().toLowerCase();
@@ -1465,7 +1422,7 @@
   }
 
   function applyTheme() {
-    const p = parseHexColor(themeColor) || parseHexColor(DEFAULT_THEME);
+    const p = parseHexColor(DEFAULT_THEME);
     const ap = resolvedAppearance();
     // 浅色外观下强调色文字压深才够对比；深色外观下提亮
     const ink = ap === 'light' ? mixRgb([p.r, p.g, p.b], [0, 0, 0], 0.34) : mixRgb([p.r, p.g, p.b], [255, 255, 255], 0.62);
@@ -1488,66 +1445,6 @@
     if (els && els.panel) els.panel.setAttribute('data-appearance', ap);
     if (fabEl) fabEl.setAttribute('data-appearance', ap);
     if (mapPopMask) mapPopMask.setAttribute('data-appearance', ap);
-    syncThemeUI();
-  }
-
-  function loadTheme() {
-    themeColor = DEFAULT_THEME;
-    try {
-      const raw = localStorage.getItem(LS_THEME);
-      if (raw) {
-        const parsed = parseHexColor(raw);
-        if (parsed) themeColor = parsed.hex;
-      }
-    } catch (e) { /* ignore */ }
-  }
-
-  function setTheme(raw) {
-    const s = String(raw == null ? '' : raw).trim().toLowerCase();
-    let hex;
-    if (s === '' || s === 'default' || s === 'reset') hex = DEFAULT_THEME;
-    else {
-      const preset = THEME_PRESETS.find((t) => t.key === s || t.color.toLowerCase() === s);
-      const parsed = parseHexColor(preset ? preset.color : s);
-      if (!parsed) return false;
-      hex = parsed.hex;
-    }
-    themeColor = hex;
-    try {
-      if (themeColor === DEFAULT_THEME) localStorage.removeItem(LS_THEME);
-      else localStorage.setItem(LS_THEME, themeColor);
-    } catch (e) { /* ignore */ }
-    applyTheme();
-    return true;
-  }
-
-  function syncThemeUI() {
-    if (!els || !els.panel) return;
-    els.panel.querySelectorAll('.mw-nm-swatch').forEach((b) => {
-      b.classList.toggle('on', String(b.getAttribute('data-color') || '').toLowerCase() === themeColor);
-    });
-    if (els.themeColor && document.activeElement !== els.themeColor && els.themeColor.value !== themeColor) els.themeColor.value = themeColor;
-  }
-
-  function setThemePop(open) {
-    if (!els || !els.themePop) return;
-    const next = open == null ? !!els.themePop.hidden : !!open;
-    els.themePop.hidden = !next;
-    if (els.btnTheme) els.btnTheme.setAttribute('aria-expanded', next ? 'true' : 'false');
-    if (next) syncThemeUI();
-  }
-
-  function buildThemeSwatches() {
-    const box = els.swatches;
-    if (!box) return;
-    box.textContent = '';
-    THEME_PRESETS.forEach((t) => {
-      box.appendChild(h('button', {
-        type: 'button', class: 'mw-nm-swatch', title: t.name, 'aria-label': '面板颜色：' + t.name,
-        dataset: { color: t.color, key: t.key }, style: 'background:' + t.color,
-        onClick: (e) => { e.stopPropagation(); setTheme(t.key); setThemePop(false); },
-      }));
-    });
   }
 
   // ---------------------------------------------------------------- 面板位置与尺寸（与 mesos 一致的 {left,top,width,height} 模型）
@@ -1629,14 +1526,12 @@
   }
 
   function setMinimized(v) {
-    setThemePop(false);
     state.settings.minimized = !!v;
     persistSettings();
     render();
   }
 
   function closePanel() {
-    setThemePop(false);
     els.setPage.hidden = true;
     els.histPage.hidden = true;
     state.closed = true;
@@ -1656,18 +1551,8 @@
       lights,
       h('b', { class: 'mw-nm-title', 'data-el': 'itemName', text: '新上架监控' }),
       h('span', { class: 'mw-nm-light mw-nm-led', role: 'status', 'data-el': 'dot' }),
-      h('button', { type: 'button', class: 'mw-nm-theme-btn', 'data-el': 'btnTheme', title: '换个面板颜色', 'aria-expanded': 'false' }, h('i', { class: 'mw-nm-theme-dot' })),
       h('button', { type: 'button', class: 'mw-nm-snd', 'data-el': 'btnMute', title: '通知提示音：开（点击静音）', html: SOUND_SVG }),
       h('span', { class: 'mw-nm-sub', 'data-el': 'intervalPill', text: '30s' })
-    );
-
-    const themePop = h('div', { class: 'mw-nm-theme-pop', 'data-el': 'themePop', hidden: true },
-      h('div', { class: 'mw-nm-theme-tt' }, h('span', { text: '面板颜色' }), h('em', { text: '与 mesos 监控同款配色' })),
-      h('div', { class: 'mw-nm-swatches', 'data-el': 'swatches' }),
-      h('div', { class: 'mw-nm-theme-custom' },
-        h('label', { text: '自定义' }, h('input', { type: 'color', 'data-el': 'themeColor', value: '#007aff' })),
-        h('button', { type: 'button', 'data-el': 'btnThemeReset', title: '恢复默认配色', html: icoSvg('reset', 12) })
-      )
     );
 
     const statusbar = h('div', { class: 'mdh-statusbar' },
@@ -1785,7 +1670,7 @@
     );
 
     const panel = h('div', { id: 'mdh-nm-panel', 'data-el': 'panel', 'data-min': '0', 'data-closed': '0', 'data-on': '0', 'data-cols': '2' },
-      head, themePop, body, btns, setPage, histPage, h('div', { class: 'mw-nm-resize', 'data-el': 'resize', title: '拖动调整面板大小' })
+      head, body, btns, setPage, histPage, h('div', { class: 'mw-nm-resize', 'data-el': 'resize', title: '拖动调整面板大小' })
     );
 
     (document.body || document.documentElement).appendChild(panel);
@@ -1822,13 +1707,11 @@
     fillIco(els.setSave, 'save', '保存');
 
     // 修正状态表格引用顺序（gridPair 已生成 b[data-el]）
-    buildThemeSwatches();
 
     // 初始几何
     panelGeom = state.settings.geom ? Object.assign({}, state.settings.geom) : null;
     state.closed = false;
     state.zoomed = false;
-    loadTheme();
     applyTheme();
     applyGeom();
 
@@ -1893,11 +1776,6 @@
       render();
     });
 
-    els.btnTheme.addEventListener('click', (e) => { e.stopPropagation(); setThemePop(); });
-    els.btnThemeReset.addEventListener('click', (e) => { e.stopPropagation(); setTheme(null); setThemePop(false); });
-    els.themeColor.addEventListener('input', () => setTheme(els.themeColor.value));
-    els.themePop.addEventListener('click', (e) => e.stopPropagation());
-
     els.btnSettings.addEventListener('click', () => {
       if (!els.setPage.hidden) closeSettings();
       else openSettings();
@@ -1958,8 +1836,7 @@
         render();
       }
     };
-    document.addEventListener('pointerdown', (e) => {
-      if (!e.target.closest('#mdh-nm-panel [data-el="themePop"]') && !e.target.closest('#mdh-nm-panel [data-el="btnTheme"]')) setThemePop(false);
+    document.addEventListener('pointerdown', () => {
       stop();
     }, true);
     document.addEventListener('keydown', stop, true);
@@ -1969,7 +1846,6 @@
 
     document.addEventListener('keydown', (e) => {
       if (e.key !== 'Escape') return;
-      if (els.themePop && !els.themePop.hidden) { setThemePop(false); return; }
       if (!els.histPage.hidden) closeHistory();
       else if (!els.setPage.hidden) saveSettingsForm();
     });
@@ -2034,7 +1910,6 @@
   }
 
   function openSettings() {
-    setThemePop(false);
     els.histPage.hidden = true;
     els.setInterval.value = String(state.settings.interval);
     els.setPmax.value = state.settings.pmax || '';
@@ -2059,7 +1934,6 @@
   }
 
   function openHistory() {
-    setThemePop(false);
     els.setPage.hidden = true;
     state.draftItems = null;
     els.btnSettings.setAttribute('aria-expanded', 'false');
@@ -2406,6 +2280,8 @@
   }
 
   function init() {
+    // 已下线的面板配色：清理旧版本留下的本地键
+    try { localStorage.removeItem('mw-nm-theme-v1'); } catch (e) { /* ignore */ }
     loadSettings();
     state.history = loadHistory();
     syncPageContext();
@@ -2477,14 +2353,6 @@
       enable: () => enableMonitor(),
       disable: () => disableMonitor(),
       test: () => testNotify(),
-      setTheme: (c) => setTheme(c),
-      getTheme: () => themeColor,
-      resetTheme: () => setTheme(null),
-      theme: () => ({
-        color: themeColor,
-        defaultColor: DEFAULT_THEME,
-        presets: THEME_PRESETS.map((t) => ({ key: t.key, name: t.name, color: t.color })),
-      }),
       setAppearance: (m) => setAppearance(m),
       appearance: () => appearance(),
       resetAppearance: () => setAppearance(null),
