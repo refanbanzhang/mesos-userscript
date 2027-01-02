@@ -1,13 +1,13 @@
 // ==UserScript==
 // @name         大富豪 新上架监控
 // @namespace    https://github.com/refanbanzhang/mesos-userscript
-// @version      0.6.1
+// @version      0.6.2
 // @description  在 mxddfh.com 物品页监控在售挂单：多物品单标签页抓取、多标签页共享清单与同步卡片，发现新上架响铃 + 浏览器通知，支持价格上限过滤
 // @match        https://mxddfh.com/*
 // @match        https://www.mxddfh.com/*
 // @match        https://*.mxddfh.com/*
-// @updateURL    https://cdn.jsdelivr.net/gh/refanbanzhang/mesos-userscript@main/mxddfh-new-listing-monitor.user.js
-// @downloadURL  https://cdn.jsdelivr.net/gh/refanbanzhang/mesos-userscript@main/mxddfh-new-listing-monitor.user.js
+// @updateURL    https://refanbanzhang.github.io/mesos-userscript/mxddfh-new-listing-monitor.user.js
+// @downloadURL  https://refanbanzhang.github.io/mesos-userscript/mxddfh-new-listing-monitor.user.js
 // @run-at       document-idle
 // @grant        none
 // @noframes
@@ -17,7 +17,7 @@
   'use strict';
   if (window.top !== window.self) return;
 
-  const VERSION = '0.6.1';
+  const VERSION = '0.6.2';
   const LS_APPEAR = 'mw-nm-appearance-v1'; // 与 mesos 新上架监控相同的外观键：light（浅色，默认）/ dark（深色）/ auto（跟随系统）
   const LS_SETTINGS = 'mdh-nm-settings-v1';
   const LS_HISTORY = 'mdh-nm-history-v1';
@@ -1095,7 +1095,7 @@
 #mdh-nm-panel .mw-nm-set-foot{display:flex;align-items:center;justify-content:flex-end;gap:10px;flex:0 0 auto;padding:10px 16px 14px;border-top:1px solid rgba(255,255,255,.08);background:rgb(var(--mw-nm-bg-rgb))}
 #mdh-nm-panel .mw-nm-set-hint{margin-right:auto;font-size:11px;color:rgba(235,235,245,.42);min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 #mdh-nm-panel [data-el="setMsg"]:not(:empty){color:#ff6961}
-#mdh-nm-panel [data-el="setMsg"]:empty::before{content:"改好后点右下角 ✓ 或按 Esc 保存（Esc 保存并收起）";color:rgba(235,235,245,.42)}
+#mdh-nm-panel [data-el="setMsg"]:empty::before{content:"改好后点右下角保存；点 × 或按 Esc 收起设置";color:rgba(235,235,245,.42)}
 #mdh-nm-panel .mw-nm-set-foot .mw-nm-btn.primary{flex:0 0 auto;min-width:0;width:32px;height:30px;padding:0}
 #mdh-nm-panel .mw-nm-tabs-head{display:flex;align-items:center;justify-content:space-between;gap:6px;margin:0 0 8px;padding:0 2px;color:rgba(235,235,245,.52);font-size:11.5px;font-weight:600}
 #mdh-nm-panel .mw-nm-tabs{display:flex;flex-direction:column;gap:5px}
@@ -1302,6 +1302,7 @@
 #mdh-nm-panel .mw-nm-set-hint{color:var(--mw-nm-ter)}
 #mdh-nm-panel [data-el="setMsg"]:not(:empty){color:var(--mw-nm-bad)}
 #mdh-nm-panel [data-el="setMsg"]:empty::before{color:var(--mw-nm-ter)}
+#mdh-nm-panel .mw-nm-set-hint.mw-nm-saved [data-el="setMsg"]{color:var(--mw-nm-acc);font-weight:600}
 #mdh-nm-panel .mw-nm-set-foot .mw-nm-btn.primary{display:inline-flex;align-items:center;justify-content:center;gap:5px;flex:0 0 auto;width:auto;height:28px;padding:0 15px;border:.5px solid rgba(0,0,0,.12);border-radius:7px;background:var(--mw-nm-acc);color:var(--mw-nm-acc-on);font-size:12.5px;font-weight:600;box-shadow:0 1px 2px rgba(0,0,0,.16),inset 0 .5px 0 rgba(255,255,255,.28)}
 #mdh-nm-panel .mw-nm-set-foot .mw-nm-btn.primary:hover{background:var(--mw-nm-acc);color:var(--mw-nm-acc-on);filter:brightness(1.04)}
 #mdh-nm-panel .mw-nm-set-foot .mw-nm-btn.primary .mw-nm-sr{position:static!important;width:auto!important;height:auto!important;margin:0;clip:auto!important;overflow:visible;white-space:nowrap}
@@ -1590,8 +1591,8 @@
     const setPage = h('div', { class: 'mw-nm-set', 'data-el': 'setPage', hidden: true },
       h('div', { class: 'mw-nm-set-head' },
         h('b', { text: '设置' }),
-        h('em', { text: '改好后点「✓」收起设置' }),
-        h('button', { type: 'button', class: 'mw-nm-set-x', 'data-el': 'setClose', title: '关闭设置（不保存本次未保存修改）' }, '×')
+        h('em', { text: '改好后点「保存」；点 × 或按 Esc 收起设置' }),
+        h('button', { type: 'button', class: 'mw-nm-set-x', 'data-el': 'setClose', title: '关闭设置（Esc，不保存未保存的修改）' }, '×')
       ),
       h('div', { class: 'mw-nm-set-scroll' },
         h('div', { class: 'mw-nm-set-grid' },
@@ -1650,7 +1651,7 @@
       ),
       h('div', { class: 'mw-nm-set-foot' },
         h('span', { class: 'mw-nm-set-hint' }, h('span', { 'data-el': 'setMsg' })),
-        h('button', { type: 'button', class: 'mw-nm-btn primary mw-nm-icobtn', 'data-el': 'setSave', title: '保存并收起设置（Esc）' })
+        h('button', { type: 'button', class: 'mw-nm-btn primary mw-nm-icobtn', 'data-el': 'setSave', title: '保存设置（不收起设置页）' })
       )
     );
 
@@ -1847,7 +1848,7 @@
     document.addEventListener('keydown', (e) => {
       if (e.key !== 'Escape') return;
       if (!els.histPage.hidden) closeHistory();
-      else if (!els.setPage.hidden) saveSettingsForm();
+      else if (!els.setPage.hidden) closeSettings();
     });
   }
 
@@ -1915,7 +1916,7 @@
     els.setPmax.value = state.settings.pmax || '';
     els.setOnlyConfirmed.checked = !!state.settings.onlyConfirmed;
     els.setNotify.checked = !!state.settings.notify;
-    els.setMsg.textContent = '';
+    setFormMsg('', false);
     els.itemMsg.textContent = '';
     els.addItemInput.value = '';
     state.draftItems = state.settings.items.map((x) => Object.assign({}, x));
@@ -1946,10 +1947,17 @@
     render();
   }
 
+  // 设置页底部提示：ok=true 时用强调色显示保存成功，错误用警示色
+  function setFormMsg(text, ok) {
+    if (!els || !els.setMsg) return;
+    els.setMsg.textContent = text || '';
+    if (els.setMsg.parentNode) els.setMsg.parentNode.classList.toggle('mw-nm-saved', !!ok && !!text);
+  }
+
   function saveSettingsForm() {
     const iv = Math.round(Number(els.setInterval.value));
     if (!Number.isFinite(iv) || iv < 10 || iv > 3600) {
-      els.setMsg.textContent = '检查间隔请填 10–3600 秒之间的整数';
+      setFormMsg('检查间隔请填 10–3600 秒之间的整数', false);
       return;
     }
     const raw = String(els.setPmax.value || '').trim();
@@ -1957,7 +1965,7 @@
     if (raw) {
       num = parseMoney(raw);
       if (!Number.isFinite(num) || num < 1) {
-        els.setMsg.textContent = '价格上限看不懂，填 16000 / 16k / 1.6万 这种；留空 = 不限';
+        setFormMsg('价格上限看不懂，填 16000 / 16k / 1.6万 这种；留空 = 不限', false);
         return;
       }
     }
@@ -1967,7 +1975,7 @@
       if (it.pmax) {
         const n = parseMoney(it.pmax);
         if (!Number.isFinite(n) || n < 1) {
-          els.setMsg.textContent = `物品 #${it.id} 的价格上限看不懂（填 16000 / 16k / 1.6万 这种；留空 = 跟随全局）`;
+          setFormMsg(`物品 #${it.id} 的价格上限看不懂（填 16000 / 16k / 1.6万 这种；留空 = 跟随全局）`, false);
           return;
         }
       }
@@ -1982,7 +1990,8 @@
     syncMonitors();
     if (state.settings.enabled) state.nextCheckAt = Date.now() + iv * 1000;
     publishShared();
-    closeSettings();
+    // 保存后不收起设置页（点 × 或 Esc 才收起），底部提示已保存
+    setFormMsg('已保存', true);
     state.msg = '设置已保存';
     render();
   }
