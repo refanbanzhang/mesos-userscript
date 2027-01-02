@@ -10,8 +10,8 @@
 // @connect      api.github.com
 // @connect      gist.githubusercontent.com
 // @noframes
-// @updateURL    https://raw.githubusercontent.com/refanbanzhang/mesos-userscript/main/mesos-gist-helper.user.js
-// @downloadURL  https://raw.githubusercontent.com/refanbanzhang/mesos-userscript/main/mesos-gist-helper.user.js
+// @updateURL    https://cdn.jsdelivr.net/gh/refanbanzhang/mesos-userscript@main/mesos-gist-helper.user.js
+// @downloadURL  https://cdn.jsdelivr.net/gh/refanbanzhang/mesos-userscript@main/mesos-gist-helper.user.js
 // ==/UserScript==
 
 // 背景：mesos.watch 的 CSP（connect-src）不允许页面上下文直接请求 api.github.com，
